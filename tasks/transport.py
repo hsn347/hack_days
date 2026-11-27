@@ -389,8 +389,54 @@ class TransportTask(BaseTask):
             )
 
 
-        # 2. جلب معرف المملكة (kingdom_id / mapId)
+        # 2. جلب معرف المملكة (kingdom_id / mapId) وفحوصات السوق والتحالف ومستوى القلعتين
         kingdom_id = await self.get_kingdom_id()
+        init_data = getattr(self.conn, 'init_data', {}) if hasattr(self.conn, 'init_data') else {}
+        city = init_data.get('cityCtrl', {}) if isinstance(init_data, dict) else {}
+
+        # أ) التحقق من وجود مبنى السوق (bid 112) لمنع كود 8018
+        blist = city.get('blist', []) if isinstance(city, dict) else []
+        if isinstance(blist, list) and blist:
+            has_market = any(
+                isinstance(b, dict) and str((b.get('binfo', b) or {}).get('bid', '')) == '112'
+                for b in blist
+            )
+            if not has_market:
+                self.log.warning("🛑 لا يوجد مبنى السوق (bid=112) في القلعة — إيقاف النقل لمنع كود 8018.")
+                return TaskResult.fail("لا يوجد مبنى السوق في القلعة (كود 8018)", data={"sent": 0, "reason": "NO_MARKET"})
+
+        # ب) التحقق من التحالف المشترك إذا توفرت البيانات لمنع كود 8019
+        alliance_ctrl = init_data.get('allianceCtrl', {}) if isinstance(init_data, dict) else {}
+        my_aid = None
+        if isinstance(alliance_ctrl, dict) and alliance_ctrl:
+            my_aid = (
+                alliance_ctrl.get('allianceInfo', {}).get('aid')
+                if isinstance(alliance_ctrl.get('allianceInfo'), dict)
+                else alliance_ctrl.get('aid')
+            )
+            if my_aid is not None and str(my_aid) in ("", "0"):
+                self.log.warning("🛑 الحساب غير منضم إلى تحالف — إيقاف النقل لمنع كود 8019/8079.")
+                return TaskResult.fail("الحساب غير منضم إلى تحالف", data={"sent": 0, "reason": "NO_ALLIANCE"})
+        target_aid = castle_info.get('aid') or castle_info.get('allianceId')
+        if my_aid and target_aid and str(my_aid) != str(target_aid):
+            self.log.warning(f"🛑 القلعة الهدف في تحالف مختلف ({target_aid} != {my_aid}) — إيقاف النقل لمنع كود 8019.")
+            return TaskResult.fail("القلعة الهدف ليست في نفس التحالف", data={"sent": 0, "reason": "DIFFERENT_ALLIANCE"})
+
+        # ج) تصفية الموارد المسموحة وفق مستوى قلعة المرسل والهدف (marketView.lua:55-60 -> منع 8020)
+        sender_lv = self.get_castle_level()
+        target_castle_lv = int(c_lv) if str(c_lv).isdigit() else sender_lv
+        res_min_lv = {1002: 1, 1003: 1, 1004: 10, 1005: 15}
+        allowed_res_ids = [
+            int(rid) for rid in res_ids
+            if sender_lv >= res_min_lv.get(int(rid), 1) and target_castle_lv >= res_min_lv.get(int(rid), 1)
+        ]
+        if len(allowed_res_ids) != len(res_ids):
+            self.log.info(
+                f"ℹ️ استبعاد موارد غير مفتوحة بمستوى القلعة (المرسل Lv={sender_lv} | الهدف Lv={target_castle_lv}) لمنع كود 8020."
+            )
+        res_ids = allowed_res_ids
+        if not res_ids:
+            return TaskResult.ok("⏭️ تم تخطي النقل: جميع الموارد المختارة تتطلب مستوى قلعة أعلى.", sent=0, reason="RES_LOCKED")
 
         # 3. حساب سعة الحمولة والضريبة بدقة
         if cfg.get('max_capacity'):
@@ -407,26 +453,42 @@ class TransportTask(BaseTask):
         sent_count = 0
         total_transported = 0
 
-        city = self.conn.init_data.get('cityCtrl', {}) if hasattr(self.conn, 'init_data') else {}
         reslist = city.get('reslist', {}) if isinstance(city, dict) else {}
+        saferes = city.get('saferes', {}) if isinstance(city, dict) else {}
 
-        # تشخيص: طباعة أرصدة الموارد الأولية
+        # تشخيص: طباعة أرصدة الموارد القابلة للنقل (بعد طرح المحمي saferes مثل cityCtrl:getNormalRes)
         for rid in res_ids:
             rid_str = str(rid)
-            tot = float(reslist.get(rid_str, 0))
+            tot = float(reslist.get(rid_str, 0) or 0)
+            safe = float(saferes.get(rid_str, 0) or 0)
+            normal_avail = max(0, int(tot - safe))
             r_name = RESOURCE_NAMES.get(int(rid), rid_str)
-            self.log.info(f"📦 رصيد {r_name}: {int(tot):,} (إجمالي)")
+            self.log.info(f"📦 رصيد {r_name}: {int(tot):,} (محمي: {int(safe):,} | متاح للنقل: {normal_avail:,})")
 
         cmd_opting_retries = 0
+        stopped_by_queue_full = False
         while sent_count < max_marches:
+            prev_active = await self.get_active_marches_count()
+            max_q = await self.get_max_marches_capacity()
+            if prev_active >= max_q:
+                self.log.info(f"🛑 طوابير المسيرات ممتلئة بالذاكرة الحية ({prev_active}/{max_q}) — إيقاف إرسال فيالق نقل إضافية لمنع كود 8004.")
+                if sent_count == 0:
+                    return TaskResult.queue_full()
+                stopped_by_queue_full = True
+                break
+
             self.log.info(f"⚔️ محاولة إرسال فيلق النقل رقم ({sent_count + 1}/{max_marches})...")
 
-            # النقل يرسل من كل الموارد — لا نخصم saferes (المحمي يحمي فقط من النهب)
+            # تحديث المراجع من الذاكرة الحية في كل دورة، وخصم المحمي (cityCtrl:getNormalRes = total - saferes) لمنع كود 8022
+            city = (self.conn.init_data.get('cityCtrl', {}) if hasattr(self.conn, 'init_data') else {}) or {}
+            reslist = city.get('reslist', reslist) if isinstance(city, dict) else reslist
+            saferes = city.get('saferes', saferes) if isinstance(city, dict) else saferes
             avail_dict = {}
             for rid in res_ids:
                 rid_str = str(rid)
-                tot = float(reslist.get(rid_str, 0))
-                avail_dict[int(rid)] = max(0, int(tot))
+                tot = float(reslist.get(rid_str, 0) or 0)
+                safe = float(saferes.get(rid_str, 0) or 0)
+                avail_dict[int(rid)] = max(0, int(tot - safe))
 
             current_march_resources = calculate_dynamic_resource_allocation(
                 available_dict=avail_dict,
@@ -435,11 +497,11 @@ class TransportTask(BaseTask):
             )
 
             if not current_march_resources:
-                self.log.warning("⚠️ لا توجد موارد كافية قابلة للنقل لإرسال فيلق جديد.")
+                self.log.warning("⚠️ لا توجد موارد غير محمية كافية للنقل لإرسال فيلق جديد.")
                 for rid in res_ids:
                     rid_str = str(rid)
                     r_name = RESOURCE_NAMES.get(int(rid), rid_str)
-                    self.log.warning(f"   📦 {r_name}: متاح={avail_dict.get(int(rid), 0):,}")
+                    self.log.warning(f"   📦 {r_name}: متاح للنقل={avail_dict.get(int(rid), 0):,}")
                 break
 
             current_payload_units = sum(r['num'] for r in current_march_resources)
@@ -449,15 +511,11 @@ class TransportTask(BaseTask):
             if current_payload_weight < max_cap * 0.95:  # أقل من 95% من السعة
                 self.log.warning(f"⚠️ الحمولة ({current_payload_weight:,} وزن) أقل من سعة السوق ({max_cap:,}) — الموارد المتاحة محدودة")
 
-            self.log.info(f"{int(kingdom_id)}🎀🎀🎀🎀🎀🎀")
-            self.log.info(f"{int(actual_x)}🎉🎉🎉🎉🎉🎉")
-            self.log.info(f"{int(actual_y)}🧨🧨🧨🧨🧨🧨")
-            self.log.info(f"{str(target_id)}🎨🎨🎨🎨🎨🎨")
-            self.log.info(f"{current_march_resources}🎫🎫🎫🎫🎫🎫")
+            pre_res_snapshot = {str(k): str(v) for k, v in reslist.items()} if isinstance(reslist, dict) else {}
             march_payload = {
                 "matrixType": 4,      # 4 = نقل موارد
                 "moveLineType": 5,    # 5 = مسار خط النقل
-                "mapId": 4,
+                "mapId": int(kingdom_id) if kingdom_id else 4,
                 "data": {
                     "to": {
                         "x": int(actual_x),
@@ -480,16 +538,22 @@ class TransportTask(BaseTask):
                 sent_count += 1
                 cmd_opting_retries = 0
                 total_transported += current_payload_weight
+                await self.wait_for_march_sync_after_dispatch(prev_active)
                 res_detail = " + ".join([f"{RESOURCE_NAMES.get(r['id'], r['id'])}:{r['num']:,}" for r in current_march_resources])
                 self.log.info(f"✅ تم إرسال فيلق النقل ({sent_count}) بنجاح! 🚚 وزن: {current_payload_weight:,}/{max_cap:,} | {res_detail}")
 
-                for itm in current_march_resources:
-                    r_str = str(itm['id'])
-                    if r_str in reslist:
-                        try:
-                            reslist[r_str] = max(0.0, float(reslist[r_str]) - float(itm['num']))
-                        except Exception:
-                            pass
+                # نخصم محلياً فقط إذا لم يصل إشعار NOTIFY_CITY (9) ويُحدّث reslist بعد (منعاً للخصم المزدوج)
+                cur_city = (self.conn.init_data.get('cityCtrl', {}) if hasattr(self.conn, 'init_data') else {}) or {}
+                cur_reslist = cur_city.get('reslist', reslist) if isinstance(cur_city, dict) else reslist
+                cur_res_snapshot = {str(k): str(v) for k, v in cur_reslist.items()} if isinstance(cur_reslist, dict) else {}
+                if cur_res_snapshot == pre_res_snapshot and isinstance(cur_reslist, dict):
+                    for itm in current_march_resources:
+                        r_str = str(itm['id'])
+                        if r_str in cur_reslist:
+                            try:
+                                cur_reslist[r_str] = max(0.0, float(cur_reslist[r_str]) - float(itm['num']))
+                            except Exception:
+                                pass
 
                 if sent_count < max_marches:
                     delay = round(random.uniform(10.0, 15.0), 2)
@@ -517,8 +581,11 @@ class TransportTask(BaseTask):
                 if sent_count == 0:
                     return TaskResult.queue_full()
                 break
-            elif err == '8009':
-                self.log.warning(f"⚠️ الموارد غير كافية بالقلعة لإرسال هذه الكمية (كود 8009).")
+            elif err in ('8009', '8022'):
+                self.log.warning(f"⚠️ الموارد غير المحمية غير كافية بالقلعة لإرسال هذه الكمية (كود {err}).")
+                break
+            elif err in ('8018', '8019', '8020', '8021', '8044', '8079'):
+                self.log.warning(f"🛑 تعذر تنفيذ النقل لسبب بروتوكولي (كود {err}) — إنهاء النقل.")
                 break
             elif err in ('8062', '8063', '8060'):
                 self.log.warning(f"⚠️ تعذر الإرسال للهدف (كود {err})")
@@ -547,7 +614,13 @@ class TransportTask(BaseTask):
 
         self.log.info(f"🏁 ملخص النقل: تم إرسال {sent_count} فيلق | إجمالي الموارد المنقولة: {total_transported:,} | سعة الفيلق: {max_cap:,}")
         if sent_count > 0:
-            return TaskResult.ok(f"✅ تم إرسال {sent_count} فيلق نقل", sent=sent_count, total=total_transported)
+            return TaskResult.ok(
+                f"✅ تم إرسال {sent_count} فيلق نقل",
+                sent=sent_count,
+                total=total_transported,
+                queue_full=stopped_by_queue_full,
+                reason="queue_full" if stopped_by_queue_full else None,
+            )
         return TaskResult.fail("لم يتم إرسال أي فيلق نقل", retry_after=180)
 
 

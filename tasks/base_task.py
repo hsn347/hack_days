@@ -6,9 +6,6 @@ tasks/base_task.py — العقد المشترك لجميع مهام البوت
 كل مهمة في مجلد tasks/ ترث من BaseTask وتُنفِّذ:
     - run()   : تنفيذ المهمة مرة واحدة، يعيد TaskResult
     - stop()  : إيقاف آمن للمهمة
-    - status(): حالة المهمة الحالية (للمراقبة والـ panel)
-
-TaskScheduler: يشغل run() بشكل دوري مع interval + offset
 """
 
 from __future__ import annotations
@@ -16,28 +13,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import random
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple ,Set
+from typing import TYPE_CHECKING, Any, Dict,Iterable, List, Optional, Tuple ,Set
 
 if TYPE_CHECKING:
     from game_client import GameConnection
-
-log = logging.getLogger("tasks")
-
-
-# ════════════════════════════════════════════════════════════════════
-#  حالات تشغيل المهمة
-# ════════════════════════════════════════════════════════════════════
-
-class TaskState(str, Enum):
-    IDLE      = "idle"       # لم تبدأ بعد
-    RUNNING   = "running"    # تعمل الآن
-    WAITING   = "waiting"    # تنتظر interval القادم
-    STOPPED   = "stopped"    # تم الإيقاف
-    ERROR     = "error"      # توقفت بسبب خطأ
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -75,7 +59,11 @@ class TaskResult:
 
     @classmethod
     def queue_full(cls) -> "TaskResult":
-        return cls(success=True, message="🛑 الطوابير ممتلئة", data={"reason": "queue_full"})
+        return cls(
+            success=True,
+            message="🛑 الطوابير ممتلئة",
+            data={"reason": "queue_full", "queue_full": True, "stop_reason": "QUEUE_FULL", "sent": 0},
+        )
 
     @classmethod
     def no_heroes(cls) -> "TaskResult":
@@ -86,18 +74,39 @@ class TaskResult:
         return self.success
 
 
-# ── المعرفات الرسمية لمهام الهيبة اليومية (meritoriousTaskCtrl) ──────
+# ── المعرفات الرسمية لمهام الهيبة اليومية (meritoriousTaskCtrl / daily_task_new.lua) ──
 PRESTIGE_QUEST_IDS: Dict[str, int] = {
     # مهام المسيرات الخارجية
-    "invaders":        4112004,  # قتل غزاة الهيبة (5 هجمات)
-    "stronghold":      4112019,  # الهجوم على معقل الهيبة (3 هجمات)
-    "gather":          4112006,  # جمع موارد الهيبة (25 ألف مورد)
+    "invaders":        4112004,  # قتل غزاة الهيبة (dailyTime=5, unlockLv=1)
+    "stronghold":      4112030,  # احتلال المعقل (dailyTime=2, unlockLv=5)
+    "gather":          4112000,  # مرجع جمع موارد الهيبة الافتراضي (القمح)
+    "gather_food":     4112000,  # جمع القمح (5000 × 5, unlockLv=5)
+    "gather_wood":     4112001,  # جمع الخشب (5000 × 5, unlockLv=5)
+    "gather_iron":     4112002,  # جمع الحديد (800 × 5, unlockLv=6)
+    "gather_mithril":  4112003,  # جمع الفضة/الكوارنز (400 × 5, unlockLv=6)
+    "gather_silver":   4112003,  # اسم بديل للكوارنز
     # مهام داخل المدينة
-    "smuggler":        4112022,  # متجر المهربين (10 مشتريات)
-    "watermill":       4112027,  # تعزيز إنتاج الساقية (مرة واحدة)
-    "badge_exchange":  4112024,  # استبدال وسام الحرب (مرة واحدة)
-    "train":           4112001,  # تدريب الجنود
-    "fortress":        4112015,  # تدريب الفخاخ
+    "smuggler":        4112022,  # متجر المهربين (dailyTime=10, unlockLv=5)
+    "watermill":       4112027,  # تعزيز إنتاج الساقية (dailyTime=8, unlockLv=6)
+    "badge_exchange":  4112024,  # استبدال وسام الحرب (dailyTime=1, unlockLv=5)
+    "train":           4112010,  # تدريب الجنود (المشاة كمرجع افتراضي)
+    "train_infantry":  4112010,  # تدريب المشاة (250 وحدة)
+    "train_cavalry":   4112011,  # تدريب الفرسان (250 وحدة)
+    "train_archers":   4112012,  # تدريب الرماة (250 وحدة)
+    "train_chariots":  4112013,  # تدريب العربات (250 وحدة)
+    "fortress":        4112014,  # تصنيع فخاخ حصن الحرب (250 وحدة)
+    "alliance_donate": 4112019,  # تبرع التحالف (dailyTime=20, unlockLv=2)
+    "tech_research":   4112006,  # البحث العلمي (dailyTime=1, unlockLv=3)
+    "harbor_ship":     4112015,  # سفينة الميناء (dailyTime=1, unlockLv=4)
+}
+
+DAILY_PRESTIGE_QUEST_SPECS: Dict[int, Dict[str, int]] = {
+    4112000: {"daily_time": 5, "per_num": 5000, "unlock_lv": 5},
+    4112001: {"daily_time": 5, "per_num": 5000, "unlock_lv": 5},
+    4112002: {"daily_time": 5, "per_num": 800,  "unlock_lv": 6},
+    4112003: {"daily_time": 5, "per_num": 400,  "unlock_lv": 6},
+    4112004: {"daily_time": 5, "per_num": 1,    "unlock_lv": 1},
+    4112030: {"daily_time": 2, "per_num": 1,    "unlock_lv": 5},
 }
 
 
@@ -119,33 +128,194 @@ RESOURCE_NODE_CAPACITIES: Dict[int, Dict[int, int]] = {
     5: {1: 5250, 2: 10500, 3: 15750, 4: 21000, 5: 26250, 6: 31500, 7: 36750, 8: 42000, 9: 47250, 10: 52500},
 }
 
-RESOURCE_TYPE_ALIASES: Dict[str, int] = {
-    "1": 1, "gold": 1, "ذهب": 1, "الذهب": 1, "mithril": 1,
-    "2": 2, "food": 2, "قمح": 2, "القمح": 2, "مزرعة": 2, "مزارع": 2,
-    "3": 3, "wood": 3, "خشب": 3, "الخشب": 3, "منشرة": 3, "مناشر": 3,
-    "4": 4, "iron": 4, "حديد": 4, "الحديد": 4, "منجم": 4, "مناجم": 4,
-    "5": 5, "silver": 5, "فضة": 5, "الفضة": 5, "كوارنز": 5, "الكوارنز": 5, "stone": 5, "حجر": 5, "الحجر": 5, "diamond": 5, "الماس": 5, "ألماس": 5,
+
+# ════════════════════════════════════════════════════════════════════
+#  استثناء قاطع الاتصال وجداول صناديق الموارد الرسمية للعبة (item.lua)
+# ════════════════════════════════════════════════════════════════════
+
+class ConnectionCircuitBreakerError(Exception):
+    """
+    استثناء قاطع الاتصال (Connection Circuit Breaker Exception):
+    يُطلق فور رصد انقطاع الاتصال بالسيرفر أو موت المقبس لمنع تكرار
+    الاستعلامات الفاشلة على مقبس ميت وحماية الحساب.
+    """
+    pass
+
+
+RESOURCE_KEY_MAP: Dict[str | int, str] = {
+    # 1. القمح (Food)
+    "food": "food", "wheat": "food", "قمح": "food", "القمح": "food", "1002": "food", 1002: "food",
+    # 2. الخشب (Wood)
+    "wood": "wood", "خشب": "wood", "الخشب": "wood", "1003": "wood", 1003: "wood",
+    # 3. الحديد (Iron)
+    "iron": "iron", "حديد": "iron", "الحديد": "iron", "1004": "iron", 1004: "iron",
+    # 4. الفضة / الكوارتز / الألماس (Silver / Mithril)
+    "silver": "silver", "فضة": "silver", "الفضة": "silver", "mithril": "silver",
+    "quartz": "silver", "كوارتز": "silver", "الكوارتز": "silver", "diamond": "silver",
+    "ألماس": "silver", "الماس": "silver", "1005": "silver", 1005: "silver",
+    # 5. البلور / الكريستال (Crystal)
+    "crystal": "crystal", "بلور": "crystal", "البلور": "crystal", "كريستال": "crystal",
+    "1027": "crystal", 1027: "crystal",
 }
 
-def get_resource_node_capacity(res_type: int | str, level: int) -> int:
-    """
-    استرجاع السعة القصوى لحقل المورد على الخريطة وفق كود اللعبة الأصلي (config_server/resource.lua).
-    
-    :param res_type: نوع المورد (1/gold, 2/food, 3/wood, 4/iron, 5/silver أو المسميات العربية/الإنجليزية).
-    :param level: مستوى الحقل (من 1 إلى 10).
-    :return: سعة الحقل الإجمالية، أو 0 إذا كان النوع أو المستوى غير صالح.
-    """
-    sub_type: Optional[int] = None
-    if isinstance(res_type, int):
-        sub_type = res_type
-    elif isinstance(res_type, str):
-        sub_type = RESOURCE_TYPE_ALIASES.get(res_type.strip().lower(), None)
-        if sub_type is None and res_type.strip().isdigit():
-            sub_type = int(res_type.strip())
+# جداول صناديق الموارد الرسمية المستخرجة حرفياً من item.lua للعبة العثمانية:
+# كل عنصر: (item_id, amount, min_castle_lv) مرتبة تنازلياً حسب القيمة
+# تقتصر الأولوية على: العادية ← الآمنة ← الاختيارية (809601–809605، آخر مصدر، تغطي العجز الأساسي فقط)
+# الصناديق الاختيارية CHOISE_GIFT (resultType 39) تُفتح عبر optionalPropsView بـ extra={group: ترتيب الخيار}
+# ترتيب الخيار حسب result في item.lua {1023,1022,1024,1025}: خشب=1، قمح=2، حديد=3، كوارتز=4
+RESOURCE_CATALOG: Dict[str, Dict[str, Any]] = {
+    "food": {
+        "name_ar": "القمح",
+        "res_id": "1002",
+        "unlock_level": 1,
+        "normal_boxes": [
+            (100308, 5_000_000, 20),
+            (100307, 1_500_000, 15),
+            (100306, 500_000, 10),
+            (100305, 150_000, 1),
+            (100304, 50_000, 1),
+            (100303, 30_000, 1),
+            (100302, 10_000, 1),
+            (100301, 1_000, 1),
+        ],
+        "safe_boxes": [
+            (110106, 5_000_000, 1),
+            (110105, 1_500_000, 1),
+            (110104, 500_000, 1),
+            (110103, 150_000, 1),
+            (110102, 50_000, 1),
+            (110108, 30_000, 1),
+            (110101, 10_000, 1),
+            (110107, 1_000, 1),
+        ],
+        "optional_group": 2,
+        "optional_boxes": [
+            (809605, 5_000_000, 1),
+            (809604, 1_500_000, 1),
+            (809603, 500_000, 1),
+            (809602, 150_000, 1),
+            (809601, 50_000, 1),
+        ],
+    },
+    "wood": {
+        "name_ar": "الخشب",
+        "res_id": "1003",
+        "unlock_level": 1,
+        "normal_boxes": [
+            (100208, 5_000_000, 20),
+            (100207, 1_500_000, 15),
+            (100206, 500_000, 10),
+            (100205, 150_000, 1),
+            (100204, 50_000, 1),
+            (100203, 30_000, 1),
+            (100202, 10_000, 1),
+            (100201, 1_000, 1),
+        ],
+        "safe_boxes": [
+            (110006, 5_000_000, 1),
+            (110005, 1_500_000, 1),
+            (110004, 500_000, 1),
+            (110003, 150_000, 1),
+            (110002, 50_000, 1),
+            (110008, 30_000, 1),
+            (110001, 10_000, 1),
+            (110007, 1_000, 1),
+        ],
+        "optional_group": 1,
+        "optional_boxes": [
+            (809605, 5_000_000, 1),
+            (809604, 1_500_000, 1),
+            (809603, 500_000, 1),
+            (809602, 150_000, 1),
+            (809601, 50_000, 1),
+        ],
+    },
+    "iron": {
+        "name_ar": "الحديد",
+        "res_id": "1004",
+        "unlock_level": 10,
+        "normal_boxes": [
+            (100508, 800_000, 20),
+            (100507, 250_000, 15),
+            (100506, 80_000, 10),
+            (100505, 25_000, 10),
+            (100504, 8_000, 10),
+            (100503, 5_000, 10),
+            (100502, 1_600, 10),
+            (100501, 150, 10),
+        ],
+        "safe_boxes": [
+            (110206, 800_000, 10),
+            (110205, 250_000, 10),
+            (110204, 80_000, 10),
+            (110203, 25_000, 10),
+            (110202, 8_000, 10),
+            (110208, 5_000, 10),
+            (110201, 1_600, 10),
+            (110207, 150, 10),
+        ],
+        "optional_group": 3,
+        "optional_boxes": [
+            (809605, 800_000, 1),
+            (809604, 250_000, 1),
+            (809603, 80_000, 1),
+            (809602, 25_000, 1),
+            (809601, 8_000, 1),
+        ],
+    },
+    "silver": {
+        "name_ar": "الكوارتز/الفضة",
+        "res_id": "1005",
+        "unlock_level": 15,
+        "normal_boxes": [
+            (100608, 200_000, 20),
+            (100607, 62_500, 15),
+            (100606, 20_000, 15),
+            (100605, 6_250, 15),
+            (100604, 2_000, 15),
+            (100603, 400, 15),
+            (100602, 160, 15),
+            (100601, 80, 15),
+            (100600, 40, 15),
+        ],
+        "safe_boxes": [
+            (110306, 200_000, 15),
+            (110305, 62_500, 15),
+            (110304, 20_000, 15),
+            (110303, 6_250, 15),
+            (110302, 2_000, 15),
+            (110301, 400, 15),
+            (110309, 160, 15),
+            (110308, 80, 15),
+            (110307, 40, 15),
+        ],
+        "optional_group": 4,
+        "optional_boxes": [
+            (809605, 200_000, 1),
+            (809604, 62_500, 1),
+            (809603, 20_000, 1),
+            (809602, 6_250, 1),
+            (809601, 2_000, 1),
+        ],
+    },
+    "crystal": {
+        "name_ar": "البلور",
+        "res_id": "1027",
+        "unlock_level": 60,
+        "normal_boxes": [
+            (102706, 50_000, 60),
+            (102705, 15_000, 60),
+            (102704, 5_000, 60),
+            (102703, 1_500, 60),
+            (102702, 500, 60),
+            (102701, 100, 60),
+        ],
+        "safe_boxes": [],
+    },
+}
 
-    if sub_type not in RESOURCE_NODE_CAPACITIES:
-        return 0
-    return RESOURCE_NODE_CAPACITIES[sub_type].get(int(level), 0)
+# سقف عدد الصناديق الاختيارية في الطلب الواحد = useMax في item.lua
+OPTIONAL_BOX_USE_CAP: Dict[int, int] = {809601: 99999, 809602: 9999, 809603: 9999, 809604: 9999, 809605: 9999}
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -175,10 +345,6 @@ class BaseTask(ABC):
         self.uid    = conn.uid
         self.log    = logging.getLogger(f"task.{self.name}[{self.email}]")
 
-        self._state      : TaskState       = TaskState.IDLE
-        self._last_run   : Optional[float] = None   # timestamp
-        self._last_result: Optional[TaskResult] = None
-        self._run_count  : int             = 0
         self._stop_event : asyncio.Event   = asyncio.Event()
 
     # ── الواجهة الإلزامية ─────────────────────────────────────────
@@ -194,17 +360,11 @@ class BaseTask(ABC):
         """يُستدعى مرة واحدة عند أول تشغيل للمهمة (للتهيئة)."""
         pass
 
-    async def on_stop(self):
-        """يُستدعى عند الإيقاف الآمن للمهمة."""
-        pass
-
     # ── الإيقاف ───────────────────────────────────────────────────
 
     async def stop(self):
         """إيقاف المهمة بشكل آمن."""
         self._stop_event.set()
-        self._state = TaskState.STOPPED
-        await self.on_stop()
         self.log.info(f"🛑 تم إيقاف مهمة [{self.name}]")
 
     def is_stopped(self) -> bool:
@@ -218,77 +378,14 @@ class BaseTask(ABC):
     async def get_active_marches_count(self, force_sync: bool = False) -> int:
         """
         حساب عدد الفيالق والمسيرات النشطة حالياً خارج القلعة بدقة بالاعتماد على الذاكرة الحية (LiveMemory):
-        - قراءة فورية خالية من الاستعلامات (Zero-Request) عبر _read_live_local_queues ومحرك LiveMemoryEngine.
-        - استعلام مزامنة 1007/1000 مشروط عند طلب force_sync أو عندما تكون الذاكرة خالية ولم تُزامن بعد.
-        - عزل تام عن الحزم القديمة cached_packets لمنع احتساب مسيرات شبحية منتهية.
-        - فلترة صارمة لمعرّف القلعة (uid) لمنع احتساب مسيرات لاعبين آخرين أو تعزيزات قادمة.
+        - قراءة فورية خالية من الاستعلامات (Zero-Request) عبر محرك LiveMemoryEngine.
+        - استعلام مزامنة 1007/1000 لمرة واحدة فقط إذا لم تُزامن الذاكرة بعد، مع ختم المزامنة حتى لو كانت القلعة بـ 0 مسيرات.
+        - استثناء قوافل الزيارة غير القتالية (GuestVisit: moveLineType=19 / queueType=48) طبقاً لـ gameFunctions_dec.lua.
+        - منع الازدواج اللحظي (orgQueueId) عند التفاف المسيرة وعزل مسيرات التحالف واللاعبين الآخرين.
         """
-        conn = getattr(self, "conn", None)
-        if conn is None:
-            return 0
-
-        mem_engine = getattr(conn, "memory_engine", None)
-        is_synced = bool(getattr(mem_engine, "local_queues_synced", False))
-        queues = self._read_live_local_queues(conn)
-
-        # استعلام المزامنة إذا طُلبت إجبارياً أو إذا كانت الذاكرة خالية تماماً ولم تُزامن بعد
-        if (not queues and not is_synced or force_sync) and getattr(conn, "is_connected", False) and hasattr(conn, "query"):
-            sync_reason = "force_sync=True (طلب مزامنة إجباري)" if force_sync else "local_queues فارغة في الذاكرة (تهيئة أولى)"
-            self.log.info(f"🔄 [QUEUE_SYNC] استعلام مزامنة طوابير الفيالق 1007/1000 من السيرفر | السبب: {sync_reason}")
-            resp = None
-            try:
-                resp = await conn.query("1007", "1000", {}, timeout=2)
-            except Exception:
-                resp = None
-
-            # انتظار قصير (حتى 0.5 ثانية) لوصول إشعار NOTIFY_LOCAL_QUEUE_SYNC (cmd 202) وتحديث الذاكرة الحية
-            for _ in range(5):
-                queues = self._read_live_local_queues(conn)
-                if queues or bool(getattr(mem_engine, "local_queues_synced", False)):
-                    break
-                await asyncio.sleep(0.1)
-
-            # احتياطي: إذا لم يصل الإشعار بعد، نأخذ البيانات مباشرة من استجابة الاستعلام
-            if not queues and isinstance(resp, dict) and isinstance(resp.get("data"), list):
-                queues = list(resp["data"])
-
-        if not queues:
-            return 0
-
+        queues = await self._ensure_local_queues_synced(force_sync=force_sync)
         my_uid = str(getattr(self, "uid", "") or "").strip()
-        active_statuses = (0, 1, 2, 3, 4, 7)
-        seen_ids = set()
-        active = 0
-
-        for q in queues:
-            if not isinstance(q, dict):
-                continue
-
-            # فلترة صاحب المسيرة لضمان احتساب مسيرات هذه القلعة حصراً
-            q_uid = q.get("uid")
-            if my_uid and q_uid not in (None, "", 0, "0") and str(q_uid).strip() != my_uid:
-                continue
-
-            # فحص الحالة النشطة (0=حشد بتجمع, 1=سير, 2=جمع/تمركز, 3=عودة, 4=انتظار, 7=حشد منطلق)
-            raw_status = q.get("status")
-            if raw_status is None:
-                continue
-            try:
-                status = int(raw_status)
-            except (TypeError, ValueError):
-                continue
-            if status not in active_statuses:
-                continue
-
-            qid = str(q.get("id") or q.get("queueId") or "").strip()
-            if qid:
-                if qid not in seen_ids:
-                    seen_ids.add(qid)
-                    active += 1
-            else:
-                active += 1
-
-        return active
+        return len(self._filter_own_active_queues(queues, my_uid))
 
     async def get_max_marches_capacity(self, allow_network: bool = True) -> int:
         """
@@ -402,64 +499,16 @@ class BaseTask(ABC):
         """
         فحص أنواع الموارد التي تجمعها مسيرات نشطة بالخارج حالياً لقلعة هذا الحساب
         (1=ذهب, 2=قمح, 3=خشب, 4=حديد, 5=فضة):
-        - قراءة فورية من الذاكرة الحية (LiveMemoryEngine) عبر _read_live_local_queues (Zero-Request).
-        - استعلام 1007/1000 مشروط إذا كانت الذاكرة خالية أو طُلبت المزامنة force_sync=True.
+        - قراءة فورية من الذاكرة الحية (LiveMemoryEngine) دون أي استعلام شبكي متكرر (Zero-Request).
+        - استعلام 1007/1000 لمرة واحدة فقط إذا لم تُزامن الذاكرة بعد أو عند طلب force_sync=True.
         - فلترة صارمة لمعرّف القلعة (uid) لضمان عدم احتساب مسيرات لاعبين آخرين.
         """
-        conn = getattr(self, "conn", None)
-        if conn is None:
-            return set()
-
-        mem_engine = getattr(conn, "memory_engine", None)
-        is_synced = bool(getattr(mem_engine, "local_queues_synced", False))
-        queues = self._read_live_local_queues(conn)
-
-        # استعلام المزامنة إذا طُلبت إجبارياً أو إذا كانت الذاكرة خالية تماماً ولم تُزامن بعد
-        if (not queues and not is_synced or force_sync) and getattr(conn, "is_connected", False) and hasattr(conn, "query"):
-            sync_reason = "force_sync=True (طلب مزامنة إجباري)" if force_sync else "local_queues فارغة في الذاكرة (تهيئة أولى)"
-            self.log.info(f"🔄 [QUEUE_SYNC] استعلام مزامنة طوابير الفيالق 1007/1000 من السيرفر | السبب: {sync_reason}")
-            resp = None
-            try:
-                resp = await conn.query("1007", "1000", {}, timeout=2)
-            except Exception:
-                resp = None
-
-            # انتظار قصير (حتى 0.5 ثانية) لوصول إشعار NOTIFY_LOCAL_QUEUE_SYNC (cmd 202) وتحديث الذاكرة الحية
-            for _ in range(5):
-                queues = self._read_live_local_queues(conn)
-                if queues or bool(getattr(mem_engine, "local_queues_synced", False)):
-                    break
-                await asyncio.sleep(0.1)
-
-            # احتياطي: إذا لم يصل الإشعار بعد، نأخذ البيانات مباشرة من استجابة الاستعلام
-            if not queues and isinstance(resp, dict) and isinstance(resp.get("data"), list):
-                queues = list(resp["data"])
-
-        if not queues:
-            return set()
-
+        queues = await self._ensure_local_queues_synced(force_sync=force_sync)
         my_uid = str(getattr(self, "uid", "") or "").strip()
+        own_queues = self._filter_own_active_queues(queues, my_uid)
         active: Set[int] = set()
 
-        for q in queues:
-            if not isinstance(q, dict):
-                continue
-
-            # فلترة صاحب المسيرة لضمان احتساب مسيرات هذه القلعة حصراً
-            q_uid = q.get("uid")
-            if my_uid and q_uid not in (None, "", 0, "0") and str(q_uid).strip() != my_uid:
-                continue
-
-            raw_status = q.get("status")
-            if raw_status is None:
-                continue
-            try:
-                status = int(raw_status)
-            except (TypeError, ValueError):
-                continue
-            if status not in (0, 1, 2, 3, 4, 7):
-                continue
-
+        for q in own_queues:
             res_sub = None
             for loc_key in ("to", "from"):
                 info = q.get(loc_key, {})
@@ -477,10 +526,18 @@ class BaseTask(ABC):
                 if isinstance(data_obj, dict):
                     code = data_obj.get("resourceType")
                     if code:
-                        res_sub = {1001: 1, 1002: 2, 1003: 3, 1004: 4, 1005: 5}.get(int(code))
+                        try:
+                            res_sub = {1001: 1, 1002: 2, 1003: 3, 1004: 4, 1005: 5}.get(int(code))
+                        except (TypeError, ValueError):
+                            res_sub = None
 
-            if res_sub and int(res_sub) in (1, 2, 3, 4, 5):
-                active.add(int(res_sub))
+            if res_sub:
+                try:
+                    r_int = int(res_sub)
+                    if r_int in (1, 2, 3, 4, 5):
+                        active.add(r_int)
+                except (TypeError, ValueError):
+                    pass
 
         return active
 
@@ -491,70 +548,19 @@ class BaseTask(ABC):
     async def is_ruins_march_active(self, force_sync: bool = False) -> bool:
         """
         فحص هل يوجد فيلق مشغول باستكشاف الأطلال حالياً (سواء في الذهاب أو الاستكشاف أو العودة):
-        - قراءة فورية من الذاكرة الحية (LiveMemoryEngine) عبر _read_live_local_queues (Zero-Request).
-        - استعلام مزامنة 1007/1000 مشروط إذا كانت الذاكرة خالية أو طُلبت المزامنة force_sync=True.
+        - قراءة فورية من الذاكرة الحية (LiveMemoryEngine) دون أي استعلام شبكي متكرر (Zero-Request).
+        - استعلام مزامنة 1007/1000 لمرة واحدة فقط إذا لم تُزامن الذاكرة بعد أو عند طلب force_sync=True.
         - فلترة صارمة لمعرّف القلعة (uid) لضمان احتساب مسيرات هذا الحساب فقط.
         - التحقق من نوع المسار (moveLineType = 4) أو نوع خريطة الأطلال (mapType = 7) في الهدف (to) أو نقطة الانطلاق (from).
         """
-        conn = getattr(self, "conn", None)
-        if conn is None:
-            return False
-
-        mem_engine = getattr(conn, "memory_engine", None)
-        is_synced = bool(getattr(mem_engine, "local_queues_synced", False))
-        queues = self._read_live_local_queues(conn)
-
-        # استعلام المزامنة إذا طُلبت إجبارياً أو إذا كانت الذاكرة خالية تماماً ولم تُزامن بعد
-        if (not queues and not is_synced or force_sync) and getattr(conn, "is_connected", False) and hasattr(conn, "query"):
-            sync_reason = "force_sync=True (طلب مزامنة إجباري)" if force_sync else "local_queues فارغة في الذاكرة (تهيئة أولى)"
-            self.log.info(f"🔄 [QUEUE_SYNC] استعلام مزامنة طوابير الفيالق 1007/1000 من السيرفر | السبب: {sync_reason}")
-            resp = None
-            try:
-                resp = await conn.query("1007", "1000", {}, timeout=2)
-            except Exception:
-                resp = None
-
-            # انتظار قصير (حتى 0.5 ثانية) لوصول إشعار NOTIFY_LOCAL_QUEUE_SYNC (cmd 202) وتحديث الذاكرة الحية
-            for _ in range(5):
-                queues = self._read_live_local_queues(conn)
-                if queues or bool(getattr(mem_engine, "local_queues_synced", False)):
-                    break
-                await asyncio.sleep(0.1)
-
-            # احتياطي: إذا لم يصل الإشعار بعد، نأخذ البيانات مباشرة من استجابة الاستعلام
-            if not queues and isinstance(resp, dict) and isinstance(resp.get("data"), list):
-                queues = list(resp["data"])
-
-        if not queues:
-            return False
-
+        queues = await self._ensure_local_queues_synced(force_sync=force_sync)
         my_uid = str(getattr(self, "uid", "") or "").strip()
-        active_statuses = (0, 1, 2, 3, 4, 7)
+        own_queues = self._filter_own_active_queues(queues, my_uid)
 
-        for q in queues:
-            if not isinstance(q, dict):
-                continue
-
-            # فلترة صاحب المسيرة لضمان احتساب مسيرات هذه القلعة حصراً
-            q_uid = q.get("uid")
-            if my_uid and q_uid not in (None, "", 0, "0") and str(q_uid).strip() != my_uid:
-                continue
-
-            raw_status = q.get("status")
-            if raw_status is None:
-                continue
-            try:
-                status = int(raw_status)
-            except (TypeError, ValueError):
-                continue
-            if status not in active_statuses:
-                continue
-
-            # 1. فحص نوع مسار المسيرة (moveLineType = 4 مخصص للأطلال)
+        for q in own_queues:
             if q.get("moveLineType") == 4:
                 return True
 
-            # 2. فحص الهدف (to) أو نقطة الانطلاق (from في حال العودة) للأطلال (mapType = 7)
             for loc_key in ("to", "from"):
                 info = q.get(loc_key, {})
                 if isinstance(info, dict):
@@ -567,58 +573,9 @@ class BaseTask(ABC):
 
         return False
 
-    async def _get_castle_army(self) -> Dict[int, int]:
-        """جلب قوات القلعة المتاحة من الذاكرة الحية (armyCtrl) أو عبر استعلام 1005/1 احتياطياً."""
-        available: Dict[int, int] = {}
-        army_ctrl = self.conn.init_data.get('armyCtrl', {}) if hasattr(self.conn, 'init_data') else {}
-        if isinstance(army_ctrl, dict):
-            for k, v in army_ctrl.get('totalArmy', {}).items():
-                if str(k).isdigit() and str(v).isdigit():
-                    available[int(k)] = int(v)
-
-        if not available:
-            try:
-                self.log.debug("🛑🛑🛑🛑🛑🛑🛑")
-                r_army = await self.conn.query('1005', '1', {}, timeout=5)
-                if r_army and 'data' in r_army:
-                    for k, v in r_army['data'].get('totalArmy', {}).items():
-                        if str(k).isdigit() and str(v).isdigit():
-                            available[int(k)] = int(v)
-            except Exception as e:
-                self.log.debug(f"استعلام قوات القلعة 1005/1 لم يكتمل: {e}")
-
-        return available
-
-
     async def has_active_ruins_march(self, force_sync: bool = False) -> bool:
         """اسم بديل للدالة للتوافق مع مختلف التسميات."""
         return await self.is_ruins_march_active(force_sync=force_sync)
-
-    def print_local_queues(self, label: str = "") -> List[Any]:
-        """دالة تجريبية لطباعة كامل محتوى local_queues من الذاكرة الحية."""
-        conn = getattr(self, "conn", None)
-        local_queues = list(getattr(conn, "local_queues", None) or [])
-        init_data = getattr(conn, "init_data", None)
-        init_queues = init_data.get("local_queues") if isinstance(init_data, dict) else None
-        mem_engine = getattr(conn, "memory_engine", None)
-        raw_map = getattr(mem_engine, "local_queues_map", None)
-        synced = getattr(mem_engine, "local_queues_synced", None)
-
-        payload = {
-            "label": label or self.name,
-            "uid": self.uid,
-            "synced": synced,
-            "conn_local_queues_count": len(local_queues),
-            "conn_local_queues": local_queues,
-            "init_data_local_queues": init_queues,
-            "local_queues_map_count": len(raw_map) if isinstance(raw_map, dict) else None,
-            "local_queues_map": raw_map,
-        }
-        text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-        header = f"\n===== [local_queues dump | {self.email} | {label or self.name}] ====="
-        footer = "=" * len(header.strip())
-        print(f"{header}\n{text}\n{footer}", flush=True)
-        return local_queues
 
     def get_lord_stamina(self) -> int:
         """
@@ -640,17 +597,6 @@ class BaseTask(ABC):
             return 100
         except Exception:
             return 100
-
-    def _get_lord_stamina(self) -> int:
-        """اسم بديل للتوافق مع المهام القائمة."""
-        return self.get_lord_stamina()
-
-    def get_resource_capacity(self, res_type: int | str, level: int) -> int:
-        """
-        استرجاع سعة حقل المورد الإجمالية وفق كود اللعبة الأصلي (resource.lua).
-        متاح لكافة المهام المشتقة من BaseTask.
-        """
-        return get_resource_node_capacity(res_type, level)
 
     def get_castle_level(self) -> int:
         """
@@ -678,24 +624,69 @@ class BaseTask(ABC):
     def get_prestige_quest_info(self, quest_key_or_id: str | int) -> Dict[str, Any]:
         """
         جلب تفاصيل وحالة مهمة الهيبة اليومية من الذاكرة الحية (Zero-Request / 0ms):
-        - يبحث في meritoriousTaskCtrl -> taskData أو tasks أو daily_task
-        - يعيد dict موحد:
-          {"found": bool, "task_id": int, "c_num": int, "l_num": int, "status": int, "is_done": bool, "remaining": int}
+        - يبحث في meritoriousTaskCtrl -> daily_task و taskData و tasks مع مراعاة nextDayTime
+        - يطابق meritCtrl_dec.lua و daily_task_new.lua لتكرار المهام اليومية
         """
         qid = quest_key_or_id if isinstance(quest_key_or_id, int) else PRESTIGE_QUEST_IDS.get(str(quest_key_or_id).strip().lower(), 0)
         merit_ctrl = getattr(self.conn, 'init_data', {}).get("meritoriousTaskCtrl", {}) if hasattr(self, 'conn') and self.conn else {}
         if not isinstance(merit_ctrl, dict):
             return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "status": 0, "is_done": False, "remaining": 0}
 
-        # 1. فحص taskData (القاموس الأساسي لمهام الهيبة اليومية)
+        try:
+            next_day_ts = int(merit_ctrl.get("nextDayTime", 0) or 0)
+        except (TypeError, ValueError):
+            next_day_ts = 0
+        day_reset_passed = (next_day_ts > 0 and time.time() >= next_day_ts)
+
         task_data = merit_ctrl.get("taskData", {})
-        if isinstance(task_data, dict) and str(qid) in task_data:
+        daily_task = merit_ctrl.get("daily_task", {})
+        spec = DAILY_PRESTIGE_QUEST_SPECS.get(qid)
+
+        if spec is not None:
+            daily_time = spec["daily_time"]
+            per_num = spec["per_num"]
+            in_daily = isinstance(daily_task, dict) and str(qid) in daily_task
+            t_obj = task_data.get(str(qid)) if isinstance(task_data, dict) else None
+            in_task = isinstance(t_obj, dict)
+
+            if in_daily or in_task:
+                completed_rounds = 0 if day_reset_passed else (int(daily_task.get(str(qid), 0) or 0) if in_daily else 0)
+                cur_c = 0
+                status = 2
+                if in_task and not day_reset_passed:
+                    cur_c = int(t_obj.get("cNum", t_obj.get("cnum", t_obj.get("c_num", 0))) or 0)
+                    status = int(t_obj.get("status", 2) or 2)
+
+                is_done = completed_rounds >= daily_time
+                remaining_rounds = max(0, daily_time - completed_rounds)
+                total_target = daily_time * per_num
+                partial_c = min(per_num, max(0, cur_c)) if (not is_done and status not in (3, 4, 5)) else 0
+                total_done = min(total_target, completed_rounds * per_num + partial_c)
+                remaining = max(0, total_target - total_done)
+
+                return {
+                    "found": True,
+                    "task_id": qid,
+                    "c_num": completed_rounds if per_num == 1 else total_done,
+                    "l_num": daily_time if per_num == 1 else total_target,
+                    "status": 4 if is_done else status,
+                    "is_done": is_done,
+                    "remaining": remaining,
+                    "completed_rounds": completed_rounds,
+                    "daily_time": daily_time,
+                    "remaining_rounds": remaining_rounds,
+                    "unlock_lv": spec["unlock_lv"],
+                }
+
+        # 1. فحص taskData (القاموس الأساسي لمهام الهيبة اليومية)
+        if isinstance(task_data, dict) and str(qid) in task_data and not day_reset_passed:
             t = task_data[str(qid)]
             if isinstance(t, dict):
-                c = int(t.get("cNum", t.get("c_num", 0)))
-                l = int(t.get("lNum", t.get("l_num", 0)))
-                s = int(t.get("status", 0))
-                is_done = (s == 4) or (l > 0 and c >= l)
+                c = int(t.get("cNum", t.get("cnum", t.get("c_num", 0))) or 0)
+                l = int(t.get("lNum", t.get("l_num", 0)) or 0)
+                s = int(t.get("status", 0) or 0)
+                # gTaskStatus (wholeDefine.lua): 1=PREAPER, 2=PROCESS, 3=COMPLETE, 4=REWARD, 5=OVER
+                is_done = (s in (3, 4, 5)) or (l > 0 and c >= l)
                 remaining = max(0, l - c) if l > 0 else 0
                 return {"found": True, "task_id": qid, "c_num": c, "l_num": l, "status": s,
                         "is_done": is_done, "remaining": remaining}
@@ -704,68 +695,49 @@ class BaseTask(ABC):
         tasks = merit_ctrl.get("tasks", [])
         if isinstance(tasks, dict):
             tasks = list(tasks.values())
-        if isinstance(tasks, list):
+        if isinstance(tasks, list) and not day_reset_passed:
             for t in tasks:
                 if isinstance(t, dict):
                     t_id = t.get("id") or t.get("taskId")
                     if t_id and int(t_id) == qid:
-                        c = int(t.get("cNum", t.get("c_num", 0)))
-                        l = int(t.get("lNum", t.get("l_num", 0)))
-                        s = int(t.get("status", t.get("is_finish", 0)))
-                        is_done = (s in (1, 4)) or (l > 0 and c >= l)
+                        c = int(t.get("cNum", t.get("cnum", t.get("c_num", 0))) or 0)
+                        l = int(t.get("lNum", t.get("l_num", 0)) or 0)
+                        s = int(t.get("status", 0) or 0)
+                        is_finish = int(t.get("is_finish", t.get("isFinish", 0)) or 0)
+                        is_done = (s in (3, 4, 5)) or (is_finish == 1) or (l > 0 and c >= l)
                         remaining = max(0, l - c) if l > 0 else 0
                         return {"found": True, "task_id": qid, "c_num": c, "l_num": l, "status": s,
                                 "is_done": is_done, "remaining": remaining}
 
-        # 3. فحص daily_task (العدادات اليومية)
-        daily_task = merit_ctrl.get("daily_task", {})
-        if isinstance(daily_task, dict) and str(qid) in daily_task:
-            c = int(daily_task[str(qid)])
-            return {"found": True, "task_id": qid, "c_num": c, "l_num": 1, "status": 4 if c >= 1 else 0,
+        # 3. فحص daily_task (العدادات اليومية) للمهام غير المدرجة في الجدول التفصيلي
+        if isinstance(daily_task, dict) and str(qid) in daily_task and not day_reset_passed:
+            c = int(daily_task[str(qid)] or 0)
+            return {"found": True, "task_id": qid, "c_num": c, "l_num": 1, "status": 3 if c >= 1 else 2,
                     "is_done": c >= 1, "remaining": 0 if c >= 1 else 1}
 
         return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "status": 0, "is_done": False, "remaining": 0}
 
-    def _get_quest_info(self, quest_key_or_id: str | int) -> Dict[str, Any]:
-        """اسم بديل للتوافق مع المهام القائمة."""
-        return self.get_prestige_quest_info(quest_key_or_id)
-
     async def refresh_prestige_data(self, force: bool = False, min_interval: float = 30.0) -> bool:
         """
-        تحديث بيانات مهام الهيبة اليومية (meritoriousTaskCtrl) من السيرفر:
-        - قراءة فورية من الذاكرة الحية إذا كانت البيانات حديثة (Zero-Request).
-        - استعلام 1000/1 (CMD_LOGIN_DATA_INIT) المعتمد بروتوكولياً إذا طُلب force=True أو انقضت min_interval ثانية.
+        التحقق من توفر بيانات مهام الهيبة اليومية (meritoriousTaskCtrl) في الذاكرة الحية (Zero-Request):
+        - تصل البيانات تلقائياً عند تسجيل الدخول الأولي (1000/1) وتتحدث لحظياً عبر إشعاري
+          NOTIFY_MERITORIOUS_TASK (1070) و NOTIFY_UNIVERSAL_TASK (1025) دون إعادة إرسال 1000/1 أبداً.
         """
         if not hasattr(self, 'conn') or not self.conn or not getattr(self.conn, 'is_connected', False):
             return False
 
-        now = time.time()
-        last_sync = getattr(self.conn, '_last_merit_sync_time', 0.0)
-        has_merit = "meritoriousTaskCtrl" in getattr(self.conn, 'init_data', {})
-
-        if not force and has_merit and (now - last_sync < min_interval):
+        init_data = getattr(self.conn, 'init_data', {})
+        if isinstance(init_data, dict) and isinstance(init_data.get("meritoriousTaskCtrl"), dict):
             return True
 
-        try:
-            r = await self.conn.query("1000", "1", {}, timeout=6)
-            if r and isinstance(r, dict):
-                data_obj = r.get("data", {})
-                retdata = data_obj.get("retdata", {}) if isinstance(data_obj, dict) else (r.get("retdata", {}) if isinstance(r.get("retdata"), dict) else {})
-                if isinstance(retdata, dict) and "meritoriousTaskCtrl" in retdata:
-                    merit = retdata["meritoriousTaskCtrl"]
-                    if isinstance(merit, dict):
-                        self.conn.init_data["meritoriousTaskCtrl"] = merit
-                        setattr(self.conn, '_last_merit_sync_time', now)
-                        return True
-        except Exception as e:
-            if hasattr(self, 'log'):
-                self.log.debug(f"استعلام 1000/1 لتجديد مهام الهيبة: {e}")
+        # انتظار قصير فقط إن كان الاتصال في ثوانيه الأولى ولم يصل تدفق الدخول بعد
+        for _ in range(5):
+            await asyncio.sleep(0.3)
+            init_data = getattr(self.conn, 'init_data', {})
+            if isinstance(init_data, dict) and isinstance(init_data.get("meritoriousTaskCtrl"), dict):
+                return True
 
-        return has_merit
-
-    async def _refresh_merit_data(self, force: bool = False) -> bool:
-        """اسم بديل للتوافق مع المهام القائمة."""
-        return await self.refresh_prestige_data(force=force)
+        return False
 
     async def get_castle_coords(self, allow_network: bool = True) -> Tuple[int, int]:
         """
@@ -865,6 +837,45 @@ class BaseTask(ABC):
 
         return int(kid) if (kid and str(kid).isdigit()) else 0
 
+    def snapshot_raw_total_army(self) -> Dict[str, str]:
+        """أخذ لقطة لخريطة armyCtrl.totalArmy الخام بالذاكرة الحية لكشف وصول إشعار NOTIFY_ARMY (15)."""
+        init_data = getattr(self.conn, 'init_data', {}) if hasattr(self, 'conn') and self.conn else {}
+        if not isinstance(init_data, dict):
+            return {}
+        raw_total = init_data.get('armyCtrl', {}).get('totalArmy', {})
+        if not isinstance(raw_total, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw_total.items()}
+
+    def record_dispatched_army(
+        self,
+        army_list: List[Dict[str, Any]],
+        pre_snapshot: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """
+        تسجيل الجيش المنطلق بأمان دون خصم مزدوج:
+        - إذا تغيّرت لقطة totalArmy عن pre_snapshot فهذا يعني أن NOTIFY_ARMY (15) وصل وخصم الجيش فعلاً،
+          لذا نمسح self._used_army ولا نكرر الخصم.
+        - وإلا (تأخر الإشعار لحظياً) نسجل الفارق مؤقتاً مع حفظ اللقطة لمسحه فور وصول الإشعار.
+        """
+        if not hasattr(self, '_used_army') or not isinstance(self._used_army, dict):
+            return
+        cur_snapshot = self.snapshot_raw_total_army()
+        if pre_snapshot and cur_snapshot != pre_snapshot:
+            self._used_army.clear()
+            self._used_army_base_snapshot = None
+            return
+        self._used_army_base_snapshot = cur_snapshot
+        for item in army_list or []:
+            if isinstance(item, dict) and item.get('id') is not None:
+                try:
+                    tid = int(item['id'])
+                    num = int(item.get('num', 0) or 0)
+                    if num > 0:
+                        self._used_army[tid] = self._used_army.get(tid, 0) + num
+                except (TypeError, ValueError):
+                    pass
+
     async def get_available_troops(
         self,
         exclude_used: Optional[Dict[int, int]] = None,
@@ -910,7 +921,14 @@ class BaseTask(ABC):
             except Exception as e:
                 self.log.debug(f"استعلام قوات القلعة 1005/1: {e}")
 
-        # 3. خصم القوات المشغولة في المسيرات
+        # 3. مسح الحجز المؤقت تلقائياً إذا تم تحديث totalArmy عبر NOTIFY_ARMY (15)
+        if exclude_used is None and hasattr(self, '_used_army') and isinstance(self._used_army, dict) and self._used_army:
+            base_snap = getattr(self, '_used_army_base_snapshot', None)
+            if base_snap is not None and self.snapshot_raw_total_army() != base_snap:
+                self._used_army.clear()
+                self._used_army_base_snapshot = None
+
+        # 4. خصم القوات المشغولة في المسيرات (إذا لم يصل التحديث الشبكي بعد)
         used_map: Dict[int, int] = {}
         if isinstance(exclude_used, dict):
             used_map.update(exclude_used)
@@ -1019,13 +1037,15 @@ class BaseTask(ABC):
            - الأولوية للأعلى مستوى ونجوماً (lv * 10 + star * 50).
            - استبعاد أبطال الجمع (5502xxx) وأبطال الدعم (5503xxx) تماماً من القتال.
         """
-        # 1. تجميع قائمة المشغولين
-        busy: Set[int] = set()
+        # 1. تجميع قائمة المشغولين (شاملة أبطال المسيرات النشطة في الذاكرة الحية لحظياً لمنع 9007020)
+        busy: Set[int] = await self.get_live_busy_hero_ids()
         if isinstance(exclude_busy, (set, list, tuple)):
             busy.update(int(x) for x in exclude_busy if str(x).isdigit())
         if hasattr(self, '_busy') and isinstance(self._busy, (set, list)):
             busy.update(int(x) for x in self._busy if str(x).isdigit())
-
+        if hasattr(self, '_busy_heroes') and isinstance(self._busy_heroes, (set, list)):
+            busy.update(int(x) for x in self._busy_heroes if str(x).isdigit())
+            
         # 2. جلب بيانات أبطال الحساب
         account_heroes: List[Dict[str, Any]] = []
         init_data = getattr(self.conn, 'init_data', {}) if hasattr(self, 'conn') and self.conn else {}
@@ -1073,10 +1093,10 @@ class BaseTask(ABC):
                 if hid in busy or hid in chosen_heroes:
                     continue
                 h_data = hero_map.get(hid)
-                # فحص حالة البطل: state == 0 تعني متاح وغير مشغول بمسيرة أو تكليف
+                # فحص حالة البطل طبقاً لـ heroDef.lua: فقط state == 1 (battle) محظور؛ الحراسة (2) والخمول (0) متاحان
                 if h_data:
                     state = h_data.get('status', {}).get('state', 0)
-                    if state == 0:
+                    if str(state) != '1':
                         chosen_heroes.append(hid)
                         busy.add(hid)
                 else:
@@ -1106,9 +1126,9 @@ class BaseTask(ABC):
             if hid in busy or hid in chosen_heroes:
                 continue
 
-            # استبعاد المشغولين حتماً
+            # استبعاد المشغولين بمسيرة قتال فقط (state == 1)
             state = h.get('status', {}).get('state', 0)
-            if state != 0:
+            if str(state) == '1':
                 continue
 
             hid_str = str(hid)
@@ -1155,7 +1175,7 @@ class BaseTask(ABC):
                     if hid_raw and str(hid_raw).isdigit():
                         hid = int(hid_raw)
                         if hid not in busy and hid not in chosen_heroes:
-                            if h.get('status', {}).get('state', 0) == 0:
+                            if str(h.get('status', {}).get('state', 0)) != '1':
                                 chosen_heroes.append(hid)
                                 busy.add(hid)
                                 if len(chosen_heroes) >= max_count:
@@ -1341,12 +1361,7 @@ class BaseTask(ABC):
                 f"WEAK_ARMY: قوة الجيش ({actual_power:.0f} = {actual_pct:.0f}%) دون 50% من التشكيلة ({target_power:.0f})"
             )
 
-        # تحديث القوات المحجوزة في self._used_army لتتبع المسيرات المتتالية
-        if hasattr(self, '_used_army') and isinstance(self._used_army, dict):
-            for tid, count in army_map.items():
-                if count > 0:
-                    self._used_army[tid] = self._used_army.get(tid, 0) + count
-
+        # ملاحظة: يتم تسجيل القوات المنطلقة عبر record_dispatched_army() بعد نجاح 1007/2 فقط لتجنب الخصم المزدوج.
         return [{"id": tid, "num": num} for tid, num in army_map.items() if num > 0]
 
     def _get_unit_combat_power(self, tid: int) -> float:
@@ -1607,38 +1622,6 @@ class BaseTask(ABC):
 
         return False, "", node_data
 
-    # ── الحالة للمراقبة ───────────────────────────────────────────
-
-    def status(self) -> Dict[str, Any]:
-        """حالة المهمة الحالية — تُرسَل إلى Firebase/panel."""
-        return {
-            "name":        self.name,
-            "email":       self.email,
-            "state":       self._state.value,
-            "run_count":   self._run_count,
-            "last_run":    self._last_run,
-            "last_result": self._last_result.message if self._last_result else None,
-            "config":      self.config,
-        }
-
-    # ── تشغيل داخلي (يستخدمه TaskScheduler) ─────────────────────
-
-    async def _execute(self) -> TaskResult:
-        """تغليف run() مع تتبع الحالة والإحصائيات."""
-        self._state    = TaskState.RUNNING
-        self._last_run = time.time()
-        try:
-            result = await self.run()
-            self._last_result = result
-            self._run_count  += 1
-            self._state       = TaskState.WAITING
-            return result
-        except Exception as e:
-            self.log.exception(f"❌ خطأ غير متوقع في المهمة [{self.name}]: {e}")
-            self._state = TaskState.ERROR
-            return TaskResult.fail(f"خطأ: {e}", retry_after=60)
-
-
     # ════════════════════════════════════════════════════════════════
     #  دوال التعامل مع ذاكرة الحية حق المسيرات
     # ════════════════════════════════════════════════════════════════
@@ -1646,6 +1629,8 @@ class BaseTask(ABC):
     @staticmethod
     def _read_live_local_queues(conn: Any) -> List[Any]:
         """قراءة طوابير المسيرات الحالية من مراجع الذاكرة الحية دون استعلام شبكي."""
+        if conn is None:
+            return []
         queues = getattr(conn, "local_queues", None)
         if queues:
             return list(queues)
@@ -1659,56 +1644,40 @@ class BaseTask(ABC):
                 return list(own_queues)
         return []
 
-    async def get_active_march_targets(
-        self,
-        force_sync: bool = False,
-        allow_network: bool = True,
-    ) -> List[Dict[str, Any]]:
+    @classmethod
+    def _filter_own_active_queues(cls, queues: Iterable[Any], my_uid: Any = None) -> List[Dict[str, Any]]:
         """
-        قراءة الأهداف التي تسير إليها أو تتعامل معها فيالق الحساب من الذاكرة الحية،
-        مع إرسال استعلام مزامنة (1007/1000) إذا كانت local_queues فارغة ولم تُزامن بعد.
+        تصفية موحدة لمسيرات القلعة النشطة حصراً:
+        - عزل مسيرات اللاعبين الآخرين عبر is_own_march_queue (فحص uid و from.uid وبادئة <uid>-<seq>).
+        - استثناء قوافل الزيارة غير الاستكشافية (GuestVisit: moveLineType=19 / queueType=48).
+        - إزالة ازدواجية orgQueueId اللحظية عند تحوّل المسيرة للعودة ومنع تكرار نفس المعرّف.
         """
-        conn = getattr(self, "conn", None)
-        if conn is None:
-            return []
+        from core.live_memory import is_own_march_queue
 
-        queues = self._read_live_local_queues(conn)
-        mem_engine = getattr(conn, "memory_engine", None)
-        is_synced = bool(getattr(mem_engine, "local_queues_synced", False))
-
-        if (not queues or force_sync) and allow_network and (force_sync or not is_synced):
-            if getattr(conn, "is_connected", False) and hasattr(conn, "query"):
-                resp = None
-                try:
-                    self.log.info(f"😎😎😎😎😎")
-                    resp = await conn.query("1007", "1000", {}, timeout=3)
-                except Exception:
-                    resp = None
-
-                # انتظار قصير لوصول إشعار NOTIFY_LOCAL_QUEUE_SYNC (202) وتحديث الذاكرة الحية
-                for _ in range(5):
-                    queues = self._read_live_local_queues(conn)
-                    if queues or bool(getattr(mem_engine, "local_queues_synced", False)):
-                        break
-                    await asyncio.sleep(0.1)
-
-                if not queues and isinstance(resp, dict) and isinstance(resp.get("data"), list):
-                    queues = list(resp["data"])
-
-        if not queues:
-            return []
-
-        my_uid = str(getattr(self, "uid", "") or "").strip()
+        my_uid_s = str(my_uid).strip() if my_uid not in (None, "", 0, "0") else ""
         active_statuses = (0, 1, 2, 3, 4, 7)
-        targets_by_id: Dict[str, float] = {}
 
-        for q in queues:
+        candidates: List[Dict[str, Any]] = []
+        replaced_org_ids: Set[str] = set()
+
+        for q in queues or ():
             if not isinstance(q, dict):
                 continue
-
-            q_uid = q.get("uid")
-            if my_uid and q_uid is not None and str(q_uid).strip() != my_uid:
+            if not is_own_march_queue(q, my_uid_s):
                 continue
+
+            # استثناء المسيرات غير الحاجزة للخانة طبقاً لـ SoraDEnoughTroops (gameFunctions_dec.lua:1764-1795)
+            try:
+                ml_type = int(q.get("moveLineType") or 0)
+                mx_type = int(q.get("matrixType") or 0)
+                q_type = q.get("queueType") if q.get("queueType") is not None else q.get("type")
+                q_status = int(q.get("status")) if q.get("status") is not None else -1
+                if mx_type == 14 or ml_type in (19, 20) or (q_type is not None and int(q_type) == 48):
+                    continue
+                if q_status == 1 and mx_type in (12, 13):
+                    continue
+            except (TypeError, ValueError):
+                pass
 
             raw_status = q.get("status")
             if raw_status is None:
@@ -1720,6 +1689,303 @@ class BaseTask(ABC):
             if status not in active_statuses:
                 continue
 
+            qid = str(q.get("id") or q.get("queueId") or "").strip()
+            raw_org = q.get("orgQueueId") or q.get("orgId")
+            org_id = str(raw_org).strip() if raw_org not in (None, "", 0, "0") else ""
+            if org_id and org_id != qid:
+                replaced_org_ids.add(org_id)
+
+            candidates.append(q)
+
+        result: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        for q in candidates:
+            qid = str(q.get("id") or q.get("queueId") or "").strip()
+            if qid:
+                if qid in replaced_org_ids or qid in seen_ids:
+                    continue
+                seen_ids.add(qid)
+            result.append(q)
+
+        return result
+
+    @classmethod
+    def extract_live_march_queues(cls, conn: Any, my_uid: Any = None) -> List[Dict[str, Any]]:
+        """استخراج قائمة مسيرات القلعة النشطة والمفلترة لحظياً من الذاكرة الحية دون أي استعلام شبكي."""
+        if conn is None:
+            return []
+        resolved_uid = my_uid
+        if resolved_uid in (None, "", 0, "0"):
+            resolved_uid = getattr(conn, "uid", None)
+        if resolved_uid in (None, "", 0, "0"):
+            mem_engine = getattr(conn, "memory_engine", None)
+            if mem_engine is not None:
+                resolved_uid = getattr(mem_engine, "owner_uid", None)
+        raw_queues = cls._read_live_local_queues(conn)
+        return cls._filter_own_active_queues(raw_queues, resolved_uid)
+
+    @staticmethod
+    def extract_queue_hero_ids(queue_item: Any, my_uid: Any = None) -> Set[int]:
+        """
+        استخراج معرّفات الأبطال المشاركين في المسيرة من كافة الحقول المحتملة:
+        - heros المباشر
+        - data.heros
+        - from.heros (سواء كانت قائمة أو قاموساً مفهرساً بـ uid كما في kingdomQueueObjCell_dec.lua:289)
+        """
+        heroes_out: Set[int] = set()
+        if not isinstance(queue_item, dict):
+            return heroes_out
+
+        my_uid_s = str(my_uid).strip() if my_uid not in (None, "", 0, "0") else ""
+
+        def _collect(container: Any) -> None:
+            if container is None:
+                return
+            if isinstance(container, int) and not isinstance(container, bool):
+                if container > 0:
+                    heroes_out.add(container)
+            elif isinstance(container, str):
+                s = container.strip()
+                if s.isdigit() and int(s) > 0:
+                    heroes_out.add(int(s))
+            elif isinstance(container, (list, tuple, set)):
+                for elem in container:
+                    _collect(elem)
+            elif isinstance(container, dict):
+                # إذا كان القاموس يمثل كائن بطل مفرد (له id أو heroId)
+                raw_hid = container.get("id") if container.get("id") is not None else container.get("heroId")
+                if raw_hid is not None and not isinstance(raw_hid, (dict, list)):
+                    _collect(raw_hid)
+                    return
+                # قاموس مفهرس بمعرّفات اللاعبين مثل from.heros = {"10939063": [{"id": 5501001}]}
+                if my_uid_s and my_uid_s in container:
+                    _collect(container[my_uid_s])
+                    return
+                for k, v in container.items():
+                    k_str = str(k).strip()
+                    if my_uid_s and k_str.isdigit() and k_str != my_uid_s:
+                        continue
+                    _collect(v)
+
+        _collect(queue_item.get("heros"))
+        data_obj = queue_item.get("data")
+        if isinstance(data_obj, dict):
+            _collect(data_obj.get("heros"))
+        from_obj = queue_item.get("from")
+        if isinstance(from_obj, dict):
+            _collect(from_obj.get("heros"))
+
+        return heroes_out
+
+    @staticmethod
+    def extract_queue_pet_ids(queue_item: Any, my_uid: Any = None) -> Set[int]:
+        """
+        استخراج معرّفات الحيوانات الأليفة في المسيرة طبقاً لـ kingdomQueueObjCell:getPetId (خط 299):
+        - pets المباشر
+        - data.pets
+        - from.pets[my_uid]
+        """
+        pets_out: Set[int] = set()
+        if not isinstance(queue_item, dict):
+            return pets_out
+
+        my_uid_s = str(my_uid).strip() if my_uid not in (None, "", 0, "0") else ""
+
+        def _collect(container: Any) -> None:
+            if container is None:
+                return
+            if isinstance(container, int) and not isinstance(container, bool):
+                if container > 0:
+                    pets_out.add(container)
+            elif isinstance(container, str):
+                s = container.strip()
+                if s.isdigit() and int(s) > 0:
+                    pets_out.add(int(s))
+            elif isinstance(container, (list, tuple, set)):
+                for elem in container:
+                    _collect(elem)
+            elif isinstance(container, dict):
+                raw_pid = container.get("id") if container.get("id") is not None else container.get("petId")
+                if raw_pid is not None and not isinstance(raw_pid, (dict, list)):
+                    _collect(raw_pid)
+                    return
+                if my_uid_s and my_uid_s in container:
+                    _collect(container[my_uid_s])
+                    return
+                for k, v in container.items():
+                    k_str = str(k).strip()
+                    if my_uid_s and k_str.isdigit() and k_str != my_uid_s:
+                        continue
+                    _collect(v)
+
+        _collect(queue_item.get("pets"))
+        data_obj = queue_item.get("data")
+        if isinstance(data_obj, dict):
+            _collect(data_obj.get("pets"))
+        from_obj = queue_item.get("from")
+        if isinstance(from_obj, dict):
+            _collect(from_obj.get("pets"))
+
+        return pets_out
+
+    async def _ensure_local_queues_synced(
+        self,
+        force_sync: bool = False,
+        allow_network: bool = True,
+        timeout: float = 2.0,
+    ) -> List[Any]:
+        """
+        بوابة المزامنة الموحدة لطوابير المسيرات (1007/1000):
+        - إذا كانت الذاكرة مزامَنة مسبقاً (local_queues_synced=True) ولم تُطلب force_sync، تعيد القوائم فوراً (0 طلب شبكي).
+        - عند أول تهيئة (أو force_sync)، ترسل 1007/1000 مرة واحدة محمية بقفل لمنع التوازي.
+        - تنتظر حتى 0.4 ثانية لوصول بث NOTIFY_LOCAL_QUEUE_SYNC (202)؛ وإذا اكتملت النافذة مع err=='0'
+          دون وصول إشعار (أي القلعة لديها 0 مسيرات نشطة)، تختم local_queues_synced=True لمنع تكرار الطلب مستقبلاً.
+        """
+        conn = getattr(self, "conn", None)
+        if conn is None:
+            return []
+
+        queues = self._read_live_local_queues(conn)
+        mem_engine = getattr(conn, "memory_engine", None)
+        is_synced = bool(getattr(mem_engine, "local_queues_synced", False))
+
+        need_sync = force_sync or (not queues and not is_synced)
+        if not (need_sync and allow_network and getattr(conn, "is_connected", False) and hasattr(conn, "query")):
+            return queues
+
+        # قفل خاص بالاتصال والحلقة الحالية لمنع إرسال 1007/1000 مرتين بالتوازي
+        sync_lock: Optional[asyncio.Lock] = None
+        try:
+            cur_loop = asyncio.get_running_loop()
+            lock_pair = getattr(conn, "_qsync_lock_pair", None)
+            if not (isinstance(lock_pair, tuple) and len(lock_pair) == 2 and lock_pair[0] is cur_loop):
+                lock_pair = (cur_loop, asyncio.Lock())
+                setattr(conn, "_qsync_lock_pair", lock_pair)
+            sync_lock = lock_pair[1]
+        except Exception:
+            sync_lock = None
+
+        async def _do_sync() -> List[Any]:
+            cur_queues = self._read_live_local_queues(conn)
+            cur_synced = bool(getattr(mem_engine, "local_queues_synced", False))
+            if not force_sync and (cur_queues or cur_synced):
+                return cur_queues
+
+            sync_reason = "force_sync=True (طلب مزامنة إجباري)" if force_sync else "local_queues غير مزامنة بعد (تهيئة أولى)"
+            self.log.info(f"🔄 [QUEUE_SYNC] استعلام مزامنة طوابير الفيالق 1007/1000 من السيرفر | السبب: {sync_reason}")
+            resp = None
+            try:
+                resp = await conn.query("1007", "1000", {}, timeout=timeout)
+            except Exception:
+                resp = None
+
+            # انتظار حتى 0.4 ثانية (8 × 0.05ث) لوصول إشعار NOTIFY_LOCAL_QUEUE_SYNC (202) غير المتزامن
+            for _ in range(8):
+                cur_queues = self._read_live_local_queues(conn)
+                if cur_queues or bool(getattr(mem_engine, "local_queues_synced", False)):
+                    break
+                await asyncio.sleep(0.05)
+
+            if not cur_queues and isinstance(resp, dict) and isinstance(resp.get("data"), list):
+                cur_queues = list(resp["data"])
+
+            # إذا نجح الاستعلام (err == '0') وانتهت مهلة الـ 0.4 ثانية دون إشعار 202، فالقلعة مؤكدة بـ 0 مسيرات
+            if isinstance(resp, dict) and str(resp.get("err", "")) == "0" and mem_engine is not None:
+                if not getattr(mem_engine, "local_queues_synced", False):
+                    mem_engine.local_queues_synced = True
+                    if isinstance(getattr(mem_engine, "init_data", None), dict) and "local_queues" not in mem_engine.init_data:
+                        mem_engine.init_data["local_queues"] = []
+
+            return cur_queues
+
+        if sync_lock is not None:
+            async with sync_lock:
+                return await _do_sync()
+        return await _do_sync()
+
+    async def get_live_busy_hero_ids(self, force_sync: bool = False) -> Set[int]:
+        """
+        استخراج كافة معرّفات الأبطال المشغولين حالياً للقلعة من الذاكرة الحية:
+        1. أبطال المسيرات النشطة بالخارج (بما في ذلك from.heros ومسيرات العودة والحشد).
+        2. أبطال القلعة ذوي الحالة غير المتاحة في heroCtrl (status.state != 0).
+        """
+        queues = await self._ensure_local_queues_synced(force_sync=force_sync)
+        my_uid = str(getattr(self, "uid", "") or "").strip()
+        own_queues = self._filter_own_active_queues(queues, my_uid)
+
+        busy: Set[int] = set()
+        for q in own_queues:
+            busy.update(self.extract_queue_hero_ids(q, my_uid))
+
+        conn = getattr(self, "conn", None)
+        init_data = getattr(conn, "init_data", None) if conn is not None else None
+        hctrl = init_data.get("heroCtrl") if isinstance(init_data, dict) else None
+        hero_list = hctrl if isinstance(hctrl, list) else (
+            hctrl.get("heroes", []) if isinstance(hctrl, dict) else []
+        )
+        for h in hero_list:
+            if isinstance(h, dict):
+                hid = h.get("id")
+                st_obj = h.get("status")
+                state = st_obj.get("state", 0) if isinstance(st_obj, dict) else 0
+                # فقط حالة 1 (battle) تعني أن البطل مشغول بمسيرة؛ حالة 2 (garrison على السور) وحالة 0 (idle) متاحتان
+                if hid is not None and str(hid).isdigit() and str(state) == "1":
+                    busy.add(int(hid))
+
+        return busy
+
+    async def get_live_busy_pet_ids(self, force_sync: bool = False) -> Set[int]:
+        """استخراج معرّفات الحيوانات الأليفة المرسلة في المسيرات النشطة حالياً من الذاكرة الحية."""
+        queues = await self._ensure_local_queues_synced(force_sync=force_sync)
+        my_uid = str(getattr(self, "uid", "") or "").strip()
+        own_queues = self._filter_own_active_queues(queues, my_uid)
+
+        busy_pets: Set[int] = set()
+        for q in own_queues:
+            busy_pets.update(self.extract_queue_pet_ids(q, my_uid))
+        return busy_pets
+
+    async def wait_for_march_sync_after_dispatch(self, prev_count: int, timeout: float = 0.4) -> int:
+        """
+        انتظار خفيف بدون أي طلب شبكي عقب نجاح إرسال مسيرة (1007/2) حتى يصل إشعار ADD (202)
+        إلى الذاكرة الحية، لمنع سباق القراءة الفورية قبل استلام دفعة السوكيت.
+        """
+        conn = getattr(self, "conn", None)
+        if conn is None:
+            return prev_count
+        my_uid = str(getattr(self, "uid", "") or "").strip()
+        steps = max(1, int(timeout / 0.05))
+        cur_count = len(self.extract_live_march_queues(conn, my_uid))
+        for _ in range(steps):
+            if cur_count > prev_count:
+                return cur_count
+            await asyncio.sleep(0.05)
+            cur_count = len(self.extract_live_march_queues(conn, my_uid))
+        return cur_count
+
+    async def get_active_march_targets(
+        self,
+        force_sync: bool = False,
+        allow_network: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        قراءة الأهداف التي تسير إليها أو تتعامل معها فيالق الحساب من الذاكرة الحية،
+        مع إرسال استعلام مزامنة (1007/1000) لمرة واحدة فقط إذا لم تُزامن الذاكرة بعد.
+        """
+        queues = await self._ensure_local_queues_synced(
+            force_sync=force_sync,
+            allow_network=allow_network,
+            timeout=3.0,
+        )
+        if not queues:
+            return []
+
+        my_uid = str(getattr(self, "uid", "") or "").strip()
+        own_queues = self._filter_own_active_queues(queues, my_uid)
+        targets_by_id: Dict[str, float] = {}
+
+        for q in own_queues:
+            status = int(q.get("status"))
             loc_order = (q.get("from"), q.get("to")) if status == 3 else (q.get("to"), q.get("from"))
             tid = ""
             for loc in loc_order:
@@ -1750,70 +2016,591 @@ class BaseTask(ABC):
             for tid, ts in sorted(targets_by_id.items(), key=lambda item: item[1])
         ]
 
+    # ════════════════════════════════════════════════════════════════
+    #  الدوال التأسيسية للذاكرة الحية و VIP والشبكة وتأمين الموارد
+    # ════════════════════════════════════════════════════════════════
 
-# ════════════════════════════════════════════════════════════════════
-#  المجدِّل الزمني للمهمة (TaskScheduler)
-# ════════════════════════════════════════════════════════════════════
+    @staticmethod
+    def _safe_int(v: Any, default: int = 0) -> int:
+        """تحويل آمن إلى عدد صحيح مع معالجة النصوص والقيم غير الصالحة دون استثناءات."""
+        if v is None or isinstance(v, bool):
+            return default
+        try:
+            if isinstance(v, str):
+                s = v.strip()
+                return int(float(s)) if s else default
+            return int(v)
+        except (ValueError, TypeError, OverflowError):
+            return default
 
-class TaskScheduler:
-    """
-    يشغّل مهمة (BaseTask) بشكل دوري مع:
-    - interval : فترة التكرار بالثواني (مثلاً: 1800 = كل 30 دقيقة)
-    - offset   : تأخير أولي بالثواني (لتفريق الحسابات)
+    @staticmethod
+    def _safe_float(v: Any, default: float = 0.0) -> float:
+        """تحويل آمن إلى عدد عشري مع معالجة النصوص والقيم غير الصالحة دون استثناءات."""
+        if v is None or isinstance(v, bool):
+            return default
+        try:
+            if isinstance(v, str):
+                s = v.strip()
+                return float(s) if s else default
+            return float(v)
+        except (ValueError, TypeError, OverflowError):
+            return default
 
-    مثال:
-        scheduler = TaskScheduler(task=gather_task, interval=1800, offset=120)
-        await scheduler.run_forever()
-    """
+    @staticmethod
+    def _is_resp_ok(resp: Any) -> bool:
+        """التحقق الموحّد من نجاح استجابة السيرفر (err == '0')."""
+        return isinstance(resp, dict) and str(resp.get("err", "-1")) == "0"
 
-    def __init__(self, task: BaseTask, interval: int, offset: int = 0):
-        self.task     = task
-        self.interval = interval
-        self.offset   = offset
-        self.log      = logging.getLogger(f"scheduler.{task.name}[{task.email}]")
+    @property
+    def init_data(self) -> Dict[str, Any]:
+        """الوصول الآمن إلى قاموس الذاكرة الحية init_data (0-Network)."""
+        if self.conn and hasattr(self.conn, "init_data") and isinstance(self.conn.init_data, dict):
+            return self.conn.init_data
+        return {}
 
-    async def run_forever(self):
-        """حلقة لا نهائية: تشغيل المهمة + انتظار interval."""
+    def get_ctrl(self, name: str) -> Any:
+        """
+        جلب بيانات متحكم معين بأمان من الذاكرة الحية بدون استثناءات (0-Network).
+        يدعم القواميس والمصفوفات ويعيد {} إذا لم يتوفر المتحكم.
+        """
+        if not self.conn:
+            return {}
+        if hasattr(self.conn, "get_ctrl") and callable(self.conn.get_ctrl):
+            c = self.conn.get_ctrl(name)
+            if isinstance(c, (dict, list)):
+                return c
+        val = self.init_data.get(name)
+        if isinstance(val, (dict, list)):
+            return val
+        return {}
 
-        # تهيئة المهمة مرة واحدة
-        await self.task.on_start()
-        self.log.info(
-            f"🕐 [{self.task.name}] بدء بعد {self.offset}s، "
-            f"يتكرر كل {self.interval}s"
-        )
+    @property
+    def castle_level(self) -> int:
+        """مستوى القلعة الحالي من الذاكرة الحية (0-Network)."""
+        city = self.get_ctrl("cityCtrl")
+        if isinstance(city, dict):
+            c_lv = self._safe_int(city.get("level"), 0)
+            if c_lv > 0:
+                return c_lv
+        return self.get_castle_level()
 
-        # انتظار الـ offset الأولي (يمكن إيقافه مبكراً)
-        if self.offset > 0:
-            try:
-                await asyncio.wait_for(
-                    self.task._stop_event.wait(),
-                    timeout=self.offset
+    @property
+    def resources(self) -> Dict[str, Any]:
+        """قاموس أرصدة الموارد الحالية بالقلعة من cityCtrl (0-Network)."""
+        city = self.get_ctrl("cityCtrl")
+        if isinstance(city, dict):
+            res = city.get("reslist")
+            if isinstance(res, dict) and res:
+                return res
+            res_alt = city.get("resList")
+            if isinstance(res_alt, dict):
+                return res_alt
+            if isinstance(res, dict):
+                return res
+        return {}
+
+    def get_backpack_item_count(self, item_id: int | str) -> int:
+        """
+        قراءة رصيد عنصر محدد من الحقيبة في الذاكرة الحية (0-Network).
+        يدعم جميع صيغ backpackCtrl: dict-of-dicts، dict-of-ints، أو list-of-dicts.
+        """
+        bag = self.get_ctrl("backpackCtrl")
+        s_id = str(item_id).strip()
+        if not s_id:
+            return 0
+        if isinstance(bag, dict):
+            entry = bag.get(s_id)
+            if entry is None and s_id.isdigit():
+                entry = bag.get(int(s_id))
+            if isinstance(entry, dict):
+                return max(0, self._safe_int(entry.get("count"), 0))
+            return max(0, self._safe_int(entry, 0))
+        if isinstance(bag, list):
+            for entry in bag:
+                if isinstance(entry, dict) and str(entry.get("id", entry.get("itemID", ""))).strip() == s_id:
+                    return max(0, self._safe_int(entry.get("count"), 0))
+        return 0
+
+    @property
+    def vip_level(self) -> int:
+        """
+        مستوى الـ VIP الفعلي للحساب من الذاكرة الحية (0-Network):
+        يقرأ من vipCtrl.vipLv أولاً (المرجع الرسمي في العثمانية vipCtrl_dec.lua)
+        ثم يسقط إلى lordInfoCtrl.vip احتياطياً.
+        """
+        vip_ctrl = self.get_ctrl("vipCtrl")
+        if isinstance(vip_ctrl, dict):
+            lv = self._safe_int(vip_ctrl.get("vipLv", vip_ctrl.get("level", 0)), 0)
+            if lv > 0:
+                return lv
+        lord = self.get_ctrl("lordInfoCtrl")
+        if isinstance(lord, dict):
+            vip_obj = lord.get("vip")
+            if isinstance(vip_obj, dict):
+                return self._safe_int(vip_obj.get("level", vip_obj.get("vipLv", 0)), 0)
+            if isinstance(vip_obj, (list, tuple)) and len(vip_obj) >= 1:
+                return self._safe_int(vip_obj[0], 0)
+        return 0
+
+    @property
+    def vip_end_time(self) -> float:
+        """
+        وقت انتهاء VIP (Unix timestamp بالثواني) إن وُجد مؤقت صريح في الذاكرة الحية (0-Network):
+        يفحص vipCtrl.vipEndTime ثم طابور 1219 (vip_time) في queueCtrl ثم lordInfoCtrl.vip.vipEndTime.
+        يعيد 0.0 إذا كان الحساب يعمل بنظام VIP V2 الدائم (بدون مؤقت انتهاء).
+        """
+        end_times: List[float] = []
+
+        # 1. vipCtrl
+        vip_ctrl = self.get_ctrl("vipCtrl")
+        if isinstance(vip_ctrl, dict):
+            v = self._safe_float(vip_ctrl.get("vipEndTime", vip_ctrl.get("endTime")), 0.0)
+            if v > 1e11:
+                v /= 1000.0
+            if v > 0:
+                end_times.append(v)
+
+        # 2. queueCtrl (طابور 1219 - gQueueTypeDef.vip_time)
+        queue_ctrl = self.get_ctrl("queueCtrl")
+        raw_queues: List[Dict[str, Any]] = []
+        if isinstance(queue_ctrl, dict):
+            for qk, qv in queue_ctrl.items():
+                if isinstance(qv, dict):
+                    q_item = dict(qv)
+                    q_item.setdefault("qtype", qk)
+                    raw_queues.append(q_item)
+                elif isinstance(qv, list) and qk in ("queues", "list"):
+                    raw_queues.extend([q for q in qv if isinstance(q, dict)])
+        elif isinstance(queue_ctrl, list):
+            raw_queues.extend([q for q in queue_ctrl if isinstance(q, dict)])
+
+        for q in raw_queues:
+            qtype = str(q.get("qtype") or q.get("queueType") or q.get("type") or "")
+            if qtype == "1219":
+                st = self._safe_float(q.get("starttime") or q.get("beginTime"), 0.0)
+                tot = self._safe_float(q.get("totaltime") or q.get("time"), 0.0)
+                q_data = q.get("data") if isinstance(q.get("data"), dict) else {}
+                explicit_end = self._safe_float(q.get("finishTime") or q.get("endTime") or q_data.get("endtime"), 0.0)
+                raw_ot = self._safe_float(q.get("ottime"), 0.0)
+                if explicit_end > 1e11:
+                    explicit_end /= 1000.0
+                if st > 1e11:
+                    st /= 1000.0
+                if explicit_end > 1e9:
+                    end_ts = explicit_end
+                elif st > 0 and tot > 0:
+                    end_ts = st + tot
+                elif raw_ot > 1e9:
+                    end_ts = raw_ot / 1000.0 if raw_ot > 1e11 else raw_ot
+                else:
+                    end_ts = 0.0
+                if end_ts > 0:
+                    end_times.append(end_ts)
+
+        # 3. lordInfoCtrl.vip
+        lord = self.get_ctrl("lordInfoCtrl")
+        if isinstance(lord, dict):
+            vip_obj = lord.get("vip")
+            if isinstance(vip_obj, dict):
+                v = self._safe_float(vip_obj.get("vipEndTime"), 0.0)
+                if v > 1e11:
+                    v /= 1000.0
+                if v > 0:
+                    end_times.append(v)
+            elif isinstance(vip_obj, (list, tuple)) and len(vip_obj) >= 2:
+                if isinstance(vip_obj[1], (int, float)) and not isinstance(vip_obj[1], bool):
+                    v = self._safe_float(vip_obj[1], 0.0)
+                    if v > 1e11:
+                        v /= 1000.0
+                    if v > 0:
+                        end_times.append(v)
+
+        return max(end_times) if end_times else 0.0
+
+    @property
+    def is_vip_active(self) -> bool:
+        """
+        التحقق الدقيق من سريان مفعول VIP وفق سورس العثمانية (vipCtrl_dec.lua:241):
+        - إذا كان vip_level <= 0 -> False.
+        - إذا وُجد مؤقت انتهاء صريح (vip_end_time > 0) -> يتحقق أن vip_end_time > time.time().
+        - في نظام VIP V2 الرسمي بالعثمانية (vipCtrl.vipLv > 0 بلا مؤقت انتهاء) -> True دائماً.
+        """
+        if self.vip_level <= 0:
+            return False
+        end_ts = self.vip_end_time
+        if end_ts > 0:
+            return end_ts > time.time()
+        return True
+
+    @property
+    def vip_remaining_seconds(self) -> int:
+        """الثواني المتبقية لانتهاء VIP إن كان بمؤقت، أو 0 لغير النشط أو VIP V2 الدائم."""
+        if not self.is_vip_active:
+            return 0
+        end_ts = self.vip_end_time
+        if end_ts <= 0:
+            return 0
+        return max(0, int(end_ts - time.time()))
+
+    def get_vip_info(self) -> Dict[str, Any]:
+        """استخراج معلومات VIP الكاملة من الذاكرة الحية (0-Network)."""
+        return {
+            "level": self.vip_level,
+            "is_active": self.is_vip_active,
+            "end_time": self.vip_end_time,
+            "remaining_seconds": self.vip_remaining_seconds,
+        }
+
+    async def safe_query(
+        self,
+        cmd: str,
+        subcmd: str,
+        data: Optional[Dict[str, Any]] = None,
+        min_delay: float = 0.3,
+        max_delay: float = 0.7,
+        timeout: float = 12.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        إرسال استعلام للبوابة مع تأخير بشري عشوائي (Human Jitter) وقاطع اتصال (Circuit Breaker)
+        لحماية الحساب ومنع إرسال طلبات على اتصال مقطوع.
+        """
+        if not self.conn or not getattr(self.conn, "is_connected", False):
+            self.log.warning("⚡ [قاطع الاتصال] تم اعتراض الاستعلام: الاتصال مقطوع بالبوابة (Connection lost)!")
+            raise ConnectionCircuitBreakerError("الاتصال مقطوع بالبوابة (Connection lost)")
+
+        if min_delay > 0:
+            hi = max(min_delay, max_delay)
+            await asyncio.sleep(random.uniform(min_delay, hi))
+
+        try:
+            res = await self.conn.query(str(cmd), str(subcmd), data or {}, timeout=timeout)
+            if not getattr(self.conn, "is_connected", False):
+                self.log.warning(f"⚡ [قاطع الاتصال] انقطع الاتصال أثناء الاستعلام ({cmd}/{subcmd}).")
+                raise ConnectionCircuitBreakerError(f"انقطع الاتصال بالخادم أثناء الاستعلام ({cmd}/{subcmd})")
+            return res
+        except ConnectionCircuitBreakerError:
+            raise
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ConnectionError) as e:
+            self.log.warning(f"⚡ [قاطع الاتصال] انقطاع شبكي ({type(e).__name__}) أثناء ({cmd}/{subcmd}): {e}")
+            raise ConnectionCircuitBreakerError(f"انقطاع شبكي أثناء الاستعلام: {e}") from e
+        except (asyncio.TimeoutError, TimeoutError) as e:
+            if not self.conn or not getattr(self.conn, "is_connected", False):
+                raise ConnectionCircuitBreakerError(f"انتهت المهلة والاتصال مقطوع أثناء ({cmd}/{subcmd})") from e
+            self.log.warning(f"⏰ انتهت مهلة الاستعلام ({cmd}/{subcmd}): {e}")
+            return None
+        except Exception as e:
+            self.log.warning(f"❌ خطأ أثناء إرسال الاستعلام ({cmd}/{subcmd}): {e}")
+            return None
+
+    async def ensure_resources(
+        self,
+        requirements: Dict[str | int, int],
+        multiplier: int = 1,
+        force_open: bool = False,
+        check_balance: bool = False,
+        buffer_pct: float = 0.30,
+        min_delay: float = 1.2,
+        max_delay: float = 2.4,
+    ) -> Dict[str, Any]:
+        """
+        محرك تأمين الموارد المركزي من الذاكرة الحية (Zero-Query Pre-flight):
+          - عند check_balance=True: يحسب العجز الأساسي = max(0, المطلوب * multiplier - الرصيد الحالي)
+            ويتوقف بصفر طلبات إن كان الرصيد كافياً (ما لم يُمرر force_open=True).
+          - عند check_balance=False (الافتراضي المتوافق مع تمرير missing_res جاهزاً):
+            يعتبر المطلوب الأساسي = req_val * multiplier.
+          - نسبة الزيادة الاحتياطية (buffer_pct، افتراضياً 0.30 = +30%):
+            يستهدف جلب (المطلوب الأساسي × 1.30) إذا توفرت صناديق؛ وتُعد العملية ناجحة
+            طالما تم استيفاء المطلوب الأساسي (100%) حتى لو لم تكفِ الصناديق لكامل الزيادة الاختيارية.
+          - أمان بشري (Human Jitter): فاصل عشوائي (min_delay..max_delay، افتراضياً 1.2–2.4ث)
+            قبل كل طلب فتح صندوق (1004/2).
+          - يتحقق من فك قفل المورد ومستوى القلعة المطلوب لكل صندوق (item.lua: castleLevel).
+          - الأولوية 1: الصناديق العادية (1002xx..1006xx / 1027xx).
+          - الأولوية 2: الصناديق الآمنة (1100xx..1103xx) فقط عند نفاد العادية.
+          - الأولوية 3 (آخر مصدر): الصناديق الاختيارية (809601..809605) للعجز الأساسي فقط (بدون الزيادة).
+        """
+        results: Dict[str, Any] = {}
+        all_satisfied = True
+
+        if not isinstance(requirements, dict) or not requirements:
+            return {"success": True, "results": {}, "all_satisfied": True, "message": "لا توجد متطلبات موارد محددة."}
+
+        c_lv = self.castle_level
+        safe_buffer = max(0.0, self._safe_float(buffer_pct, 0.30))
+        req_min_delay = max(0.0, self._safe_float(min_delay, 1.2))
+        req_max_delay = max(req_min_delay, self._safe_float(max_delay, 2.4))
+        unnotified_used: Dict[int, int] = {}
+
+        def _avail_box_count(box_id: int) -> int:
+            live_cnt = self.get_backpack_item_count(box_id)
+            return max(0, live_cnt - unnotified_used.get(box_id, 0))
+
+        for raw_key, req_amount in requirements.items():
+            req_val = self._safe_int(req_amount, 0)
+            if req_val <= 0:
+                continue
+
+            k_raw = str(raw_key).strip()
+            k_clean = k_raw[2:] if k_raw.startswith("ال") and len(k_raw) > 2 else k_raw
+            norm_key = (
+                RESOURCE_KEY_MAP.get(raw_key)
+                or RESOURCE_KEY_MAP.get(k_raw.lower())
+                or RESOURCE_KEY_MAP.get(k_clean.lower())
+                or RESOURCE_KEY_MAP.get(k_clean)
+            )
+            if not norm_key or norm_key not in RESOURCE_CATALOG:
+                self.log.warning(f"⚠️ [ensure_resources] نوع المورد غير معروف: {raw_key}")
+                all_satisfied = False
+                results[str(raw_key)] = {"satisfied": False, "error": f"نوع مورد غير معروف: {raw_key}"}
+                continue
+
+            meta = RESOURCE_CATALOG[norm_key]
+            res_name = meta["name_ar"]
+            res_id = meta["res_id"]
+
+            # 1. التحقق من فك قفل المورد بحسب مستوى القلعة
+            unlock_lv = int(meta.get("unlock_level", 1))
+            if c_lv < unlock_lv:
+                self.log.warning(
+                    f"⚠️ [ensure_resources] مورد {res_name} غير مفتوح للقلعة "
+                    f"(يتطلب قلعة Lv.{unlock_lv}، الحالي: Lv.{c_lv}) — تم التخطي."
                 )
-                return  # تم الإيقاف أثناء الانتظار
-            except asyncio.TimeoutError:
-                pass
-
-        while not self.task.is_stopped():
-            result = await self.task._execute()
-
-            if self.task.is_stopped():
+                all_satisfied = False
+                results[norm_key] = {
+                    "resource": norm_key,
+                    "name": res_name,
+                    "res_id": res_id,
+                    "satisfied": False,
+                    "error": f"المورد غير مفتوح (يتطلب قلعة Lv.{unlock_lv}، الحالي: Lv.{c_lv})",
+                }
                 break
 
-            # إذا طلبت المهمة retry_after خاص
-            wait_time = result.retry_after if (result.should_retry and result.retry_after > 0) else self.interval
+            res_list = self.resources
+            current_balance = self._safe_int(res_list.get(res_id, 0), 0)
+            target_total = req_val * max(1, int(multiplier))
 
-            self.log.info(
-                f"⏳ [{self.task.name}] الانتظار {wait_time}s "
-                f"قبل الجولة القادمة..."
-            )
-            try:
-                await asyncio.wait_for(
-                    self.task._stop_event.wait(),
-                    timeout=wait_time
+            if check_balance and not force_open:
+                base_deficit = max(0, target_total - current_balance)
+            else:
+                base_deficit = target_total
+
+            buffered_target = math.ceil(base_deficit * (1.0 + safe_buffer)) if base_deficit > 0 else 0
+            deficit = buffered_target
+
+            res_report: Dict[str, Any] = {
+                "resource": norm_key,
+                "name": res_name,
+                "res_id": res_id,
+                "requested": req_val,
+                "base_target": base_deficit,
+                "buffer_pct": round(safe_buffer * 100, 1),
+                "target_to_provide": buffered_target,
+                "initial_balance": current_balance,
+                "provided": 0,
+                "opened": [],
+                "base_deficit_remaining": base_deficit,
+                "deficit_remaining": deficit,
+                "satisfied": base_deficit == 0,
+            }
+
+            if base_deficit <= 0:
+                res_report["final_balance"] = current_balance
+                results[norm_key] = res_report
+                continue
+
+            if safe_buffer > 0:
+                self.log.info(
+                    f"📦 [ensure_resources] تأمين {buffered_target:,} من {res_name} "
+                    f"(المطلوب: {base_deficit:,} + زيادة {int(round(safe_buffer * 100))}%) بفتح الصناديق..."
                 )
-                break  # تم الإيقاف أثناء الانتظار
-            except asyncio.TimeoutError:
-                pass  # انتهى الانتظار بشكل طبيعي، نكمل الحلقة
+            else:
+                self.log.info(f"📦 [ensure_resources] تأمين {base_deficit:,} من {res_name} بفتح الصناديق...")
+            total_opened = 0
 
-        await self.task.on_stop()
-        self.log.info(f"✅ [{self.task.name}] توقف المُجدِّل.")
+            async def _use_box(box_id: int, box_val: int, use_count: int, box_kind: str, extra: Optional[Dict[str, Any]] = None) -> bool:
+                nonlocal deficit, total_opened
+                if use_count <= 0:
+                    return False
+                before_cnt = self.get_backpack_item_count(box_id)
+                payload: Dict[str, Any] = {"itemID": int(box_id), "count": int(use_count)}
+                if extra:
+                    payload["extra"] = extra
+                # backpackCtrl:reqUseItem: useSign = itemSignCtrl:getSign(itemID) من الذاكرة الحية
+                signs = self.conn.init_data.get("item_sign") if self.conn and isinstance(getattr(self.conn, "init_data", None), dict) else None
+                if isinstance(signs, dict) and signs.get(str(box_id)) is not None:
+                    payload["useSign"] = signs.get(str(box_id))
+                resp = await self.safe_query(
+                    "1004",
+                    "2",
+                    payload,
+                    min_delay=req_min_delay,
+                    max_delay=req_max_delay,
+                )
+                if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+                    new_sign = resp["data"].get("sign")
+                    if isinstance(new_sign, (int, float)) and not isinstance(new_sign, bool):
+                        if not isinstance(signs, dict):
+                            signs = {}
+                            self.conn.init_data["item_sign"] = signs
+                        signs[str(box_id)] = int(new_sign)
+                if not self._is_resp_ok(resp):
+                    err = resp.get("err") if isinstance(resp, dict) else "timeout"
+                    self.log.warning(f"⚠️ [ensure_resources] رفض فتح صندوق {box_id} ({box_kind}) — كود {err}")
+                    return False
+                if self._is_resp_ok(resp):
+                    after_cnt = self.get_backpack_item_count(box_id)
+                    if after_cnt == before_cnt:
+                        unnotified_used[box_id] = unnotified_used.get(box_id, 0) + use_count
+                    gained = use_count * box_val
+                    total_opened += gained
+                    deficit = max(0, deficit - gained)
+                    res_report["opened"].append({"itemID": box_id, "count": use_count, "gained": gained, "kind": box_kind})
+                    self.log.info(
+                        f"✅ [ensure_resources] استهلاك {use_count}x صندوق {res_name} ({box_kind}) "
+                        f"[ID: {box_id} | +{gained:,}] | متبقي للهدف: {deficit:,}"
+                    )
+                    return True
+                return False
+
+            async def _consume_tier(boxes: List[Tuple[int, int, int]], is_safe: bool) -> None:
+                nonlocal deficit
+                if deficit <= 0 or not boxes:
+                    return
+                box_kind = "آمنة" if is_safe else "عادية"
+                eligible = [(bid, val) for bid, val, min_clv in boxes if c_lv >= min_clv]
+                if not eligible:
+                    return
+
+                # تمريرة 1: Floor Greedy من الأكبر للأصغر (صفر هدر)
+                for box_id, box_val in eligible:
+                    if deficit <= 0:
+                        break
+                    avail = _avail_box_count(box_id)
+                    if avail <= 0:
+                        continue
+                    needed = deficit // box_val
+                    if needed <= 0:
+                        continue
+                    await _use_box(box_id, box_val, min(avail, needed), box_kind)
+
+                # تمريرة 2: تغطية الذيل بأصغر صندوق متوفر >= deficit لتقليل الهدر لأدنى حد
+                if deficit > 0:
+                    for box_id, box_val in reversed(eligible):
+                        if deficit <= 0:
+                            break
+                        avail = _avail_box_count(box_id)
+                        if avail > 0 and box_val >= deficit:
+                            if await _use_box(box_id, box_val, 1, box_kind):
+                                break
+
+                # تمريرة 3: إذا لم يوجد صندوق مفرد >= deficit، استهلاك المتوفر من الأكبر للأصغر
+                if deficit > 0:
+                    for box_id, box_val in eligible:
+                        if deficit <= 0:
+                            break
+                        avail = _avail_box_count(box_id)
+                        if avail <= 0:
+                            continue
+                        needed = math.ceil(deficit / box_val)
+                        await _use_box(box_id, box_val, min(avail, needed), box_kind)
+
+            # الأولوية 1: صناديق الموارد العادية
+            await _consume_tier(meta["normal_boxes"], is_safe=False)
+
+            # الأولوية 2: الصناديق الآمنة فقط إذا بقي عجز بعد نفاد العادية
+            if deficit > 0 and meta["safe_boxes"]:
+                self.log.info(f"🛡️ [ensure_resources] الاستعانة بالصناديق الآمنة لتغطية المتبقي ({deficit:,}) من {res_name}...")
+                await _consume_tier(meta["safe_boxes"], is_safe=True)
+
+            # الأولوية 3 (آخر مصدر): الصناديق الاختيارية — تغطي العجز الأساسي فقط (بدون الزيادة الاحتياطية)
+            opt_boxes = meta.get("optional_boxes") or []
+            opt_group = meta.get("optional_group")
+            if opt_boxes and opt_group and base_deficit - total_opened > 0:
+                self.log.info(
+                    f"🎁 [ensure_resources] الاستعانة بالصناديق الاختيارية (آخر مصدر) لتغطية "
+                    f"{base_deficit - total_opened:,} من {res_name}..."
+                )
+                opt_eligible = [(bid, val) for bid, val, min_clv in opt_boxes if c_lv >= min_clv]
+                opt_failed = False
+
+                async def _open_optional(box_id: int, box_val: int, n: int) -> bool:
+                    left = n
+                    while left > 0:
+                        chunk = min(left, OPTIONAL_BOX_USE_CAP.get(box_id, 9999))
+                        ok = await _use_box(
+                            box_id, box_val, chunk, "اختيارية",
+                            extra={"group": int(opt_group)},
+                        )
+                        if not ok:
+                            return False
+                        left -= chunk
+                    return True
+
+                def _opt_target() -> int:
+                    return max(0, base_deficit - total_opened)
+
+                # تمريرة 1: Floor Greedy من الأكبر للأصغر
+                for box_id, box_val in opt_eligible:
+                    if opt_failed or _opt_target() <= 0:
+                        break
+                    avail = _avail_box_count(box_id)
+                    needed = _opt_target() // box_val
+                    if avail > 0 and needed > 0:
+                        if not await _open_optional(box_id, box_val, min(avail, needed)):
+                            opt_failed = True
+
+                # تمريرة 2: أصغر صندوق متوفر يغطي الذيل
+                if not opt_failed and _opt_target() > 0:
+                    for box_id, box_val in reversed(opt_eligible):
+                        if _avail_box_count(box_id) > 0 and box_val >= _opt_target():
+                            if not await _open_optional(box_id, box_val, 1):
+                                opt_failed = True
+                            break
+
+                # تمريرة 3: استهلاك المتوفر من الأكبر للأصغر
+                if not opt_failed and _opt_target() > 0:
+                    for box_id, box_val in opt_eligible:
+                        if opt_failed or _opt_target() <= 0:
+                            break
+                        avail = _avail_box_count(box_id)
+                        if avail <= 0:
+                            continue
+                        needed = math.ceil(_opt_target() / box_val)
+                        if not await _open_optional(box_id, box_val, min(avail, needed)):
+                            opt_failed = True
+
+                if opt_failed:
+                    self.log.warning(
+                        f"⚠️ [ensure_resources] رفض السيرفر فتح صندوق اختياري لـ {res_name} — تم إيقاف هذا المصدر."
+                    )
+
+            live_res = self.resources
+            live_bal = self._safe_int(live_res.get(res_id, current_balance + total_opened), current_balance + total_opened)
+            base_remaining = max(0, base_deficit - total_opened)
+            is_satisfied = (base_remaining == 0)
+
+            res_report["provided"] = total_opened
+            res_report["final_balance"] = live_bal
+            res_report["base_deficit_remaining"] = base_remaining
+            res_report["deficit_remaining"] = deficit
+            res_report["satisfied"] = is_satisfied
+            results[norm_key] = res_report
+
+            if not is_satisfied:
+                all_satisfied = False
+                self.log.warning(
+                    f"⚠️ [ensure_resources] لم يكتمل المطلوب الأساسي من {res_name} "
+                    f"(تم توفير {total_opened:,}/{base_deficit:,} — متبقي: {base_remaining:,}) "
+                    f"— التوقف لمنع هدر صناديق الموارد الأخرى."
+                )
+                break
+            elif deficit > 0:
+                self.log.info(
+                    f"✅ [ensure_resources] تم استيفاء المطلوب الأساسي من {res_name} "
+                    f"({total_opened:,}/{base_deficit:,}) واستنفاد المتاح من زيادة الـ +{int(round(safe_buffer * 100))}%."
+                )
+
+        return {
+            "success": all_satisfied,
+            "all_satisfied": all_satisfied,
+            "results": results,
+        }

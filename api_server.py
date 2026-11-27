@@ -16,10 +16,9 @@ api_server.py — خادم FastAPI لإدارة البوتات وحسابات ا
 
 from __future__ import annotations
 
-import os, sys, json, time, logging, argparse, threading, asyncio, queue, signal, uuid, re, random, copy
+import os, sys, json, time, logging, argparse, threading, asyncio, queue, uuid, re, random, copy
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple
-from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Set
 
 if sys.platform == "win32":
     try:
@@ -36,7 +35,7 @@ if _ROOT not in sys.path:
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException, Depends, Security, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 import uvicorn
 
 # ── Database imports (SQLite local layer) ─────────────────────────
@@ -155,9 +154,6 @@ def _notify_user_status_change(user_id: Optional[str] = None, castle_id: Optiona
 
 # وضع النشر (Deploy Mode) — يمنع تشغيل أي بوت جديد أثناء تحديث السيرفر
 _deploy_mode: bool = False
-# حجم الدفعة والتأخير للاستئناف التدريجي بعد النشر (كل 20 حساب يليهم انتظار 30 ثانية)
-_RESUME_BATCH_SIZE: int = 20
-_RESUME_BATCH_DELAY: float = 30.0
 
 # ── التشغيل التدريجي العشوائي (Gradual Start) ────────────────────
 _gradual_cancel = threading.Event()    # إشارة إلغاء التشغيل التدريجي
@@ -422,9 +418,6 @@ class StartBotRequest(BaseModel):
     config:        Optional[Any] = None
     loop_interval: int = 40
 
-class StopBotRequest(BaseModel):
-    castle_id: str
-
 class ConnStateRequest(BaseModel):
     castle_id: str
     state: str
@@ -441,7 +434,6 @@ class UserProfileUpdateRequest(BaseModel):
     phone:     Optional[str] = None
 
 class CastleCreateRequest(BaseModel):
-    castle_id:   Optional[str] = None
     email:       str
     password:    str = ""
     castle_name: Optional[str] = ""
@@ -716,8 +708,6 @@ def require_super_admin(user: Dict[str, Any] = Depends(require_admin)) -> Dict[s
     raise HTTPException(status_code=403, detail="وصول مرفوض: هذه الميزة مخصصة حصرياً للمشرف الرئيسي")
 
 
-get_admin_user = require_admin
-
 INTERNAL_API_SECRET = os.environ.get("INTERNAL_API_SECRET", "ibra_internal_secret_key_2026")
 
 def verify_internal_access(
@@ -739,7 +729,6 @@ def verify_internal_access(
     # 2. فحص الاتصال المحلي المباشر (Loopback)
     client_host = getattr(request.client, "host", "") if request.client else ""
     x_real_ip = request.headers.get("x-real-ip")
-    x_forwarded_for = request.headers.get("x-forwarded-for")
 
     is_direct_loopback = client_host in ("127.0.0.1", "::1", "localhost", "testclient")
     if is_direct_loopback and (not x_real_ip or x_real_ip in ("127.0.0.1", "::1", "localhost", "testclient")):
@@ -914,10 +903,9 @@ def _bot_thread(req: StartBotRequest):
         display_line = line
 
         # 2. تحليل أحداث البوت الموجهة لتحديث الحالة فقط دون تكرار الطباعة في السجل والتيرمنال
-        if "[FIREBASE_EVENT]" in line or "[BOT_EVENT]" in line:
+        if "[BOT_EVENT]" in line:
             try:
-                tag = "[FIREBASE_EVENT]" if "[FIREBASE_EVENT]" in line else "[BOT_EVENT]"
-                parts = line.split(tag, 1)[1].strip()
+                parts = line.split("[BOT_EVENT]", 1)[1].strip()
                 m_st  = re.search(r'conn_state=(\w+)', parts)
                 m_nr  = re.search(r'next_run_time=(\S+)', parts)
                 m_msg = re.search(r'message=(.+?)(?:\s+next_run_time=\S+)?$', parts)
@@ -957,7 +945,6 @@ def _bot_thread(req: StartBotRequest):
         _safe_log_put(log_q, stamped)
 
     # 5. فحص الاشتراك يتم طبيعياً في بداية كل دورة داخل البوت نفسه بدون أي خيوط إضافية
-    forced_stop_reason = ""
 
     # 6. تشغيل BotManager
     try:
@@ -1024,10 +1011,6 @@ def _bot_thread(req: StartBotRequest):
     if is_already_error:
         # إذا كانت القلعة توقفت بسبب خطأ صريح (مثل خطأ كلمة المرور)، نحتفظ بالحالة كما هي ولا نمسحها بـ "اكتمل البوت"
         log.info(f"🛑 [{email}] الاحتفاظ بحالة الخطأ الصريحة في قاعدة البيانات: {c_final.get('conn_message')}")
-    elif forced_stop_reason:
-        _safe_log_put(log_q, f"[{datetime.now():%H:%M:%S}] 🛑 إيقاف إجباري: {forced_stop_reason}")
-        log.info(f"🛑 [{email}] إيقاف إجباري: {forced_stop_reason}")
-        update_castle_status_db(user_id, castle_id, "idle", f"متوقف إجبارياً: {forced_stop_reason}", conn_state="idle")
     elif was_user_stopped:
         _safe_log_put(log_q, f"[{datetime.now():%H:%M:%S}] ⏹️ تم إيقاف البوت بواسطة المستخدم")
         log.info(f"⏹️ [{email}] إيقاف يدوي")
@@ -1193,8 +1176,6 @@ def list_castles(
         if is_merchant:
             _verify_merchant_access_to_user(current_user, db.get_user(target_uid))
         castles = db.get_user_castles(target_uid)
-    elif is_super and not caller_uid:
-        castles = db.get_all_castles()
     else:
         target_uid = caller_uid
         castles = db.get_user_castles(target_uid)
@@ -1596,8 +1577,6 @@ def get_admin_dashboard_stats(admin: Dict[str, Any] = Depends(require_admin)):
         active_cids = {cid for cid, t in _threads.items() if t.is_alive()}
         for t in threading.enumerate():
             if t.name.startswith("bot-") and t.is_alive():
-                if t.name == "auto-resume" or t.name.startswith("sys-"):
-                    continue
                 prefix = t.name[4:]
                 for cm in db.find_castles_by_id_prefix(prefix):
                     if cm.get("castle_id"):
@@ -1793,7 +1772,7 @@ def get_admin_live_processes(
         # 2. فحص أي Thread إضافي باسم bot- في الـ runtime لعزل الخيوط اليتيمة (Orphaned / Stalled Threads)
         for th in threading.enumerate():
             if th.name.startswith("bot-") and th.is_alive() and th.ident not in registered_idents:
-                if th.name in ("bot-auto-resume", "auto-resume") or th.name.startswith("sys-"):
+                if th.name == "bot-auto-resume":
                     continue
                 prefix = th.name[4:]
                 registered_idents.add(th.ident)
@@ -1985,6 +1964,41 @@ async def test_admin_proxy(payload: Dict[str, str], admin: Dict[str, Any] = Depe
     proxy_url = payload.get("proxy_url", "")
     from proxy import test_single_proxy
     return await test_single_proxy(proxy_url)
+
+
+@app.get("/api/admin/proxies/bound-users")
+def get_admin_proxy_bound_users(admin: Dict[str, Any] = Depends(require_super_admin)):
+    """جلب المستخدمين أصحاب القلاع المربوطة بالبروكسيات حالياً فقط."""
+    from proxy import get_bound_users_summary
+    users = get_bound_users_summary()
+    return {"status": "success", "users": users}
+
+
+@app.post("/api/admin/proxies/unbind-all")
+def unbind_all_admin_proxies(admin: Dict[str, Any] = Depends(require_super_admin)):
+    """فك ارتباط جميع القلاع بالبروكسيات لإعادة توزيعها تلقائياً عند التشغيل التالي."""
+    from proxy import unbind_all_castles
+    res = unbind_all_castles()
+    cnt = res.get("unbound_castles", 0)
+    return {
+        "status": "success",
+        "unbound_castles": cnt,
+        "message": f"تم فك ربط {cnt} قلعة بنجاح",
+    }
+
+
+@app.post("/api/admin/proxies/unbind-user/{uid}")
+def unbind_user_admin_proxies(uid: str, admin: Dict[str, Any] = Depends(require_super_admin)):
+    """فك ارتباط قلاع مستخدم معين بالبروكسيات لإعادة توزيعها تلقائياً."""
+    from proxy import unbind_user_castles
+    res = unbind_user_castles(uid)
+    cnt = res.get("unbound_castles", 0)
+    return {
+        "status": "success",
+        "user_id": res.get("user_id", uid),
+        "unbound_castles": cnt,
+        "message": f"تم فك ربط {cnt} قلعة للمستخدم بنجاح",
+    }
 
 
 @app.get("/api/admin/network-mode")
@@ -2435,9 +2449,8 @@ def delete_user_endpoint(uid: str, admin: Dict[str, Any] = Depends(require_admin
 
     # حماية المشرف الأعلى من الحذف
     user_email = str(user.get("email", "")).strip().lower()
-    if user.get("role") == "admin" or user_email == "ibraboths@gmail.com":
-        if user_email == "ibraboths@gmail.com":
-            raise HTTPException(status_code=400, detail="لا يمكن حذف حساب المشرف الأعلى")
+    if user_email == "ibraboths@gmail.com":
+        raise HTTPException(status_code=400, detail="لا يمكن حذف حساب المشرف الأعلى")
 
     # 1. جلب جميع قلاع المستخدم من قاعدة البيانات
     user_castles = db.get_user_castles(clean_uid)
@@ -2616,8 +2629,6 @@ def save_running_state_endpoint():
     # فحص أي threads نشطة تبدأ بـ bot- في بايثون
     for t in threading.enumerate():
         if t.name.startswith("bot-") and t.is_alive():
-            if t.name == "auto-resume" or t.name.startswith("sys-"):
-                continue
             prefix = t.name[4:]
             castles_match = db.find_castles_by_id_prefix(prefix)
             for cm in castles_match:
@@ -2762,7 +2773,7 @@ def _collect_eligible_castles() -> list:
         uid = user.get("uid", "") or user.get("user_id", "")
         if not uid:
             continue
-        valid, reason = db.check_user_subscription_db(uid)
+        valid, _ = db.check_user_subscription_db(uid)
         if not valid:
             continue
         try:
@@ -2992,7 +3003,6 @@ def cancel_start_queue():
         log.info("🛑 [Cancel-Queue] تم إلغاء التشغيل التدريجي. الحسابات الشغالة مستمرة.")
         return {"status": "cancelled", "message": "تم إلغاء التشغيل التدريجي. الحسابات التي بدأت بالفعل مستمرة في العمل."}
     else:
-        _reset_deploying_to_idle()
         log.info("ℹ️ [Cancel-Queue] لا توجد عملية تشغيل تدريجي جارية. تم تصفير أي حسابات deploying.")
         return {"status": "no_op", "message": "لا توجد عملية تشغيل تدريجي جارية حالياً. تم تصفير أي حسابات متبقية."}
 
@@ -3629,11 +3639,6 @@ def _collect_user_statuses_snapshot(user_id: str, force_refresh_castles: bool = 
     for cid in list(cached_cids.keys()):
         res[cid] = _get_real_status(cid)
     return res
-
-
-def _sync_collect_user_statuses(user_id: str) -> Dict[str, str]:
-    """جمع حالات جميع قلاع المستخدم بشكل متزامن لنقلها بالكامل إلى Thread Pool."""
-    return _collect_user_statuses_snapshot(user_id, force_refresh_castles=True)
 
 
 @app.websocket("/ws/user-status/{user_id}")

@@ -120,10 +120,10 @@ def _pick_combat_heroes(
     busy = busy or set()
     tier1_matching, tier2_war, tier3_other = [], [], []
 
-    # مهارات التخصص القتالي: 5610xxx (مشاة)، 5620xxx (فرسان)، 5630xxx (رماة)، 5640xxx (قتال عام)
+    # مهارات التخصص القتالي: 5610xxx (مشاة)، 5630xxx (رماة)، 5640xxx (قتال عام) — 5620xxx مهارات جمع/حمولة وليست فرسان
     branch_skill_prefixes = {
         "infantry": ("5610", "5640"),
-        "cavalry":  ("5620", "5640"),
+        "cavalry":  ("5640",),
         "archers":  ("5630", "5640"),
         "siege":    ("5640",)
     }.get(dominant_branch, ("5640",))
@@ -134,7 +134,7 @@ def _pick_combat_heroes(
         hid = hero.get('id')
         if not hid or hid in busy:
             continue
-        if hero.get('status', {}).get('state', 0) != 0:
+        if str(hero.get('status', {}).get('state', 0)) == '1':
             continue
 
         hid_str = str(hid)
@@ -216,41 +216,24 @@ class RuinsTask(BaseTask):
                         if not any(h.get('id') == int_hid for h in self._heroes):
                             self._heroes.append({'id': int_hid, 'status': {'state': 0}, 'skillList': {}})
 
-    async def is_ruins_march_active(self) -> bool:
+    async def is_ruins_march_active(self, force_sync: bool = False) -> bool:
         """
-        فحص هل توجد مسيرة استكشاف أطلال نشطة بالخارج حالياً من الذاكرة الحية فورياً (Zero-Request).
-        يعتمد على نوع المسار (moveLineType = 4) أو نوع خريطة الهدف (mapType = 7).
+        فحص هل توجد مسيرة استكشاف أطلال نشطة بالخارج حالياً لقلعة هذا الحساب:
+        تفويض مباشر للدالة الموحدة في BaseTask المعتمدة كلياً على الذاكرة الحية (LiveMemoryEngine).
         """
-        all_queue_data = []
-        if getattr(self.conn, 'local_queues', None):
-            all_queue_data.extend(self.conn.local_queues)
-        for p in self.conn.cached_packets.values():
-            if isinstance(p, dict):
-                d = p.get('data', {})
-                if isinstance(d, dict) and d.get('notifyID') == 'NOTIFY_LOCAL_QUEUE_SYNC':
-                    nd = d.get('notifyData', [])
-                    if isinstance(nd, list):
-                        all_queue_data.extend(nd)
-
-        for item in all_queue_data:
-            q_list = item.get('data', []) if (isinstance(item, dict) and 'data' in item) else ([item] if isinstance(item, dict) else (item if isinstance(item, list) else []))
-            for q in q_list:
-                if not isinstance(q, dict):
-                    continue
-                if q.get('status') in (0, 1, 2, 3, 4, 7):
-                    if q.get('moveLineType') == 4:
-                        return True
-                    to_info = q.get('to', {})
-                    if isinstance(to_info, dict) and to_info.get('mapType') == 7:
-                        return True
-        return False
+        return await super().is_ruins_march_active(force_sync=force_sync)
 
     # ── المهمة الرئيسية ───────────────────────────────────────────
 
     async def run(self) -> TaskResult:
         cfg = self.config
         raw_explore_time = int(cfg.get('explore_time', DEFAULT_EXPLORE_TIME))
-        if raw_explore_time in VALID_EXPLORE_TIMES:
+        # تحويل القيم القديمة من الواجهة (7200 كانت تمثل 4 ساعات، 43200 كانت تمثل 8 ساعات) لقيم اللعبة الرسمية
+        if raw_explore_time == 7200:
+            explore_time = 14400
+        elif raw_explore_time == 43200:
+            explore_time = 28800
+        elif raw_explore_time in VALID_EXPLORE_TIMES:
             explore_time = raw_explore_time
         else:
             explore_time = min(VALID_EXPLORE_TIMES, key=lambda x: abs(x - raw_explore_time))
@@ -297,7 +280,13 @@ class RuinsTask(BaseTask):
                     self.log.info("🛑 تم رصد مسيرة أطلال نشطة بالخارج — إنهاء المحاولات بنجاح.")
                     break
 
+            if await self.get_available_marches_count() <= 0:
+                result_code = "QUEUE_FULL"
+                last_result = "QUEUE_FULL"
+                self.log.info("🛑 طوابير المسيرات ممتلئة بالذاكرة الحية — إيقاف إرسال مسيرة أطلال لمنع كود 8004.")
+                break
 
+            self._busy.update(await self.get_live_busy_hero_ids())
             attempts += 1
             self.log.debug(f"🚀 محاولة استكشاف الأطلال ({sent_count + 1}/{max_marches})...")
             result_code = await self._send_one_ruins(cur_range, formation_id, explore_time, troops_cfg)
@@ -448,28 +437,8 @@ class RuinsTask(BaseTask):
             pass
 
 
-        # 4. جلب القوات المتوفرة بالقلعة من الذاكرة الحية مباشرة (Zero-Request)
-        available: Dict[int, int] = {}
-        army_ctrl = self.conn.init_data.get('armyCtrl', {}) if hasattr(self.conn, 'init_data') else {}
-        if isinstance(army_ctrl, dict):
-            for k, v in army_ctrl.get('totalArmy', {}).items():
-                if str(k).isdigit() and str(v).isdigit():
-                    available[int(k)] = int(v)
-
-        if not available:
-            try:
-                r_army = await self.conn.query('1005', '1', {})
-                if r_army and 'data' in r_army:
-                    for k, v in r_army['data'].get('totalArmy', {}).items():
-                        if str(k).isdigit() and str(v).isdigit():
-                            available[int(k)] = int(v)
-            except Exception:
-                pass
-
-
-        for tid, used in self._used_army.items():
-            if tid in available:
-                available[tid] = max(0, available[tid] - used)
+        # 4. جلب القوات المتوفرة وغير المشغولة بالقلعة عبر الدالة المركزية في BaseTask
+        available = await self.get_available_troops()
 
         # 5. جلب بيانات التشكيلة المحفوظة من الذاكرة الحية مباشرة (Zero-Request)
         form_heroes     = []
@@ -522,10 +491,11 @@ class RuinsTask(BaseTask):
             if best_b[1] > 0:
                 dominant_branch = best_b[0]
 
-        # 6. اختيار الأبطال (ضمان بطلي حرب اثنين حصراً لنصر حاسم)
+        # 6. اختيار الأبطال (ضمان بطلي حرب اثنين حصراً مع استبعاد المشغولين بالذاكرة الحية)
         chosen_heroes = []
         if not self._heroes:
             await self._load_heroes()
+        self._busy.update(await self.get_live_busy_hero_ids())
 
         # استخراج هويات أبطال التشكيلة المحفوظة بكافة الأشكال
         raw_form_hero_ids: List[int] = []
@@ -559,7 +529,7 @@ class RuinsTask(BaseTask):
                 diagnostics.append(f"بطل {hid}: محجوز للمسيرة الحالية")
             else:
                 st = h_data.get('status', {}).get('state', 0)
-                if st == 0:
+                if str(st) != '1':
                     available_form_heroes.append(hid)
                     diagnostics.append(f"بطل {hid}: متاح بالقلعة")
                 else:
@@ -764,6 +734,8 @@ class RuinsTask(BaseTask):
                 if p and str(p).isdigit() and int(p) > 0:
                     pets_list = [int(p)]
                     break
+        if not pets_list:
+            pets_list = await self.select_combat_pet()
 
         rune_pages_list = [1]
         if isinstance(form_rune_pages, list) and form_rune_pages:
@@ -800,9 +772,24 @@ class RuinsTask(BaseTask):
                 },
                 "army": army_list
             },
-            "pets": pets_list if pets_list else {}
+            "pets": pets_list
         }
 
+        # فحص لحظي صارم بالذاكرة الحية قبل الإرسال لمنع 8004 و 9007020 و 8037
+        if await self.is_ruins_march_active():
+            await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+            return "ALREADY_ACTIVE"
+        prev_active = await self.get_active_marches_count()
+        if prev_active >= await self.get_max_marches_capacity(allow_network=False):
+            await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+            return "QUEUE_FULL"
+        live_busy = await self.get_live_busy_hero_ids()
+        if chosen_heroes and any(hid in live_busy for hid in chosen_heroes):
+            self._busy.update(live_busy)
+            await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+            return "HERO_BUSY"
+
+        pre_army_snapshot = self.snapshot_raw_total_army()
         r_attack = await self.conn.query('1007', '2', attack_payload)
         if not r_attack:
             await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
@@ -811,12 +798,12 @@ class RuinsTask(BaseTask):
         err = str(r_attack.get('err', '0'))
         if err == '0':
             self.log.info(f"✅ [الأطلال] إرسال مسيرة استكشاف إلى الأطلال ({tx}, {ty}) | جنود: {total_troops:,}")
-            # ✅ نجاح — تثبيت الاستبعاد في الملف
+            # ✅ نجاح — تثبيت الاستبعاد في الملف ومزامنة وصول إشعار المسيرة
             await self._exclude_mgr.confirm(self.uid, target_id, kingdom_id=kingdom_id)
             for hid in chosen_heroes:
                 self._busy.add(hid)
-            for item in army_list:
-                self._used_army[item['id']] = self._used_army.get(item['id'], 0) + item['num']
+            await self.wait_for_march_sync_after_dispatch(prev_active)
+            self.record_dispatched_army(army_list, pre_army_snapshot)
             return "SUCCESS"
         elif err in ('8004', '9007004'):
             self.log.info(f"🛑 اكتملت طوابير المسيرات للقلعة (كود {err})")
@@ -864,8 +851,8 @@ class RuinsTask(BaseTask):
                     await self._exclude_mgr.confirm(self.uid, target_id, kingdom_id=kingdom_id)
                     for hid in chosen_heroes:
                         self._busy.add(hid)
-                    for item in army_list:
-                        self._used_army[item['id']] = self._used_army.get(item['id'], 0) + item['num']
+                    await self.wait_for_march_sync_after_dispatch(prev_active)
+                    self.record_dispatched_army(army_list, pre_army_snapshot)
                     return "SUCCESS"
                 elif r_retry and str(r_retry.get('err', '0')) == '8035':
                     # محاولة ثانية بتقليص أعمق

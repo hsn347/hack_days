@@ -888,6 +888,64 @@ export async function toggleAdminNetworkMode(
   return res.json()
 }
 
+export interface BoundProxyUser {
+  uid: string
+  email: string
+  username: string
+  role: string
+  bound_castles_count: number
+  total_castles: number
+  bound_castles: string[]
+}
+
+export async function getAdminProxyBoundUsers(
+  options?: RequestOptions
+): Promise<{ status: string; users: BoundProxyUser[] }> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/proxies/bound-users`, {
+    headers: authHeaders,
+    signal: options?.signal,
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || 'فشل جلب المستخدمين المربوطين')
+  }
+  return res.json()
+}
+
+export async function unbindAllAdminProxies(
+  options?: RequestOptions
+): Promise<{ status: string; unbound_castles: number; message: string }> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/proxies/unbind-all`, {
+    method: 'POST',
+    headers: authHeaders,
+    signal: options?.signal,
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || 'فشل فك ربط القلاع')
+  }
+  return res.json()
+}
+
+export async function unbindUserAdminProxies(
+  uid: string,
+  options?: RequestOptions
+): Promise<{ status: string; user_id: string; unbound_castles: number; message: string }> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/proxies/unbind-user/${encodeURIComponent(uid)}`, {
+    method: 'POST',
+    headers: authHeaders,
+    signal: options?.signal,
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || 'فشل فك ربط قلاع المستخدم')
+  }
+  return res.json()
+}
+
 // ─── Super Admin: Users with full Castles List ────────────────
 export interface AdminUserWithCastles {
   uid: string

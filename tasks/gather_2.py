@@ -186,7 +186,7 @@ def pick_best_gather_heroes(heroes: list, busy: Set[int], max_heroes: int = 2, s
         hid = hero.get('id')
         if not hid or int(hid) in busy:
             continue
-        if hero.get('status', {}).get('state', 0) != 0:
+        if str(hero.get('status', {}).get('state', 0)) == '1':
             continue
         available_heroes.append(hero)
 
@@ -428,8 +428,6 @@ def calculate_load_bonus(
     if lv_22010 > 0:
         tech_bonus += lv_22010 * 0.02
 
-    print(f"🔬🔬🔬🔬🔬 [tech] lv_22001={lv_22001}, lv_22010={lv_22010} -> tech_bonus={tech_bonus:.5f}")
-
     # 2. مهارات اللورد (lordSkillCtrl / lordInfoCtrl)
     lord_bonus = 0.0
     val_11001 = None
@@ -462,43 +460,26 @@ def calculate_load_bonus(
     if lv_11001 > 0:
         lord_bonus += lv_11001 * 0.02
 
-    print(f"👑👑👑👑👑 [lord] lv_11001={lv_11001} -> lord_bonus={lord_bonus:.5f}")
-
-    # 3. بونصات العناصر والتعزيزات النشطة (buffCtrl - التأثير 117 SOLDIER_LOAD_BOOST)
-    # armyWeightPlus = buffCtrl:getBuffEffect(gBuffEffect.SOLDIER_LOAD_BOOST)
+    # 3. بونصات التعزيزات (buffCtrl الخام لا يحتوي على effect أو val ولا يوجد بوف 117 في buff.lua)
     buff_bonus = 0.0
-    buffs = init_data.get('buffCtrl', [])
-    if isinstance(buffs, list):
-        for b in buffs:
-            if isinstance(b, dict) and b.get('effect') == 117:
-                try: buff_bonus += float(b.get('val', 0)) / 1000.0
-                except Exception: pass
-
-    print(f"⚡⚡⚡⚡⚡ [buff] buff_bonus={buff_bonus:.5f}")
 
     # 4. بونص سمات الحرب المشتركة boeAttributeCtrl (السمة 11 - P_LOAD تحت الشرط 1 والهدف 1)
-    # boeAttribute_add = boeAttributeCtrl:query(gAttrCondDef.ALL_WAR, gAttrTargetDef.ALL_ARMY, gAttributeDef.P_LOAD, heroList)
-    # ملاحظة حاسمة من سورس اللعبة: سيرفر اللعبة يقوم مسبقاً بدمج عتاد الأحذية وبونص VIP ضمن boeAttributeCtrl
-    # ولذلك يُمنع جمع VIP والعتاد يدوياً مرة أخرى منعاً لتكرار ومضاعفة البونص
     boe_bonus = 0.0
-    
     boe = init_data.get('boeAttributeCtrl', {})
-    print(f"🎃🎃🎃🎃🎃 [boe_raw] {boe.get('1', {}).get('1', {}).get('11') if isinstance(boe, dict) else None}")
-    if isinstance(boe, dict):
+    boe_present = isinstance(boe, dict) and bool(boe)
+    if boe_present:
         c1 = boe.get('1', {}).get('1', {}).get('11', {})
         if isinstance(c1, dict) and '1' in c1:
             try:
                 raw = float(c1['1'])
                 boe_bonus = raw / 1000.0
-            except Exception: pass
-    print(f"👁‍🗨👁‍🗨👁‍🗨👁‍🗨👁‍🗨 [boe_bonus_raw] {boe_bonus:.5f}")
+            except Exception:
+                pass
 
-    # في حال انعدام الاتصال المباشر وفراغ الذاكرة تماماً من boeAttributeCtrl (مثل محاكاة بدون نت)،
-    # نحسب تقدير العتاد والـ VIP فقط كاحتياط طوارئ (Fallback) لكي لا يكون boe_bonus صفراً
-    if boe_bonus <= 0.0:
+    # فقط عند غياب boeAttributeCtrl عن الذاكرة الحية نحسب تقدير العتاد والـ VIP كاحتياط طوارئ
+    if not boe_present and boe_bonus <= 0.0:
         vip_lv = int(init_data.get('vipCtrl', {}).get('vipLv', 0))
         vip_est = (vip_lv * 20.0) / 1000.0
-        print(f"🎖️🎖️🎖️🎖️🎖️ [fallback_vip] vip_lv={vip_lv} -> vip_est={vip_est:.5f}")
         equip_est = 0.0
         eq_ctrl = init_data.get('equipmentCtrl', {})
         if isinstance(eq_ctrl, dict):
@@ -513,9 +494,7 @@ def calculate_load_bonus(
                     res_val = math.floor(all_prop / 100.0 * skill_val) / 100.0
                     equip_est = res_val / 1000.0
                     break
-        print(f"🥾🥾🥾🥾🥾 [fallback_equip] equip_est={equip_est:.5f}")
         boe_bonus = vip_est + equip_est
-        print(f"🛡️🛡️🛡️🛡️🛡️ [fallback_boe_total] boe_bonus={boe_bonus:.5f}")
 
     # 5. بونص مهارات أبطال المسيرة المختارين (5620001) المدمجة عبر boeAttributeCtrl:query(..., heroList)
     hero_bonus = 0.0
@@ -540,9 +519,6 @@ def calculate_load_bonus(
                             try: load_lv = int(s.get('lv', 0))
                             except Exception: pass
                 if load_lv > 0:
-                    # معادلة مهارة الأبطال 5620001 الرسمية من كود heroSkillltCtrl.lua:
-                    # factor = (skillAttribute + (skillLv - 1) * addSkillAttribute) * (develment / 100) / 1000
-                    # حيث تبدأ المهارة من معامل 1.0 وتزداد بـ 0.2 لكل لفل حتى تصل إلى 8.8 عند لفل 40 (0.143123)
                     skill_factor = 1.0 + (load_lv - 1) * 0.2
                     hero_bonus += skill_factor * (0.143123 / 8.8)
             elif has_gather_hero:
@@ -550,12 +526,7 @@ def calculate_load_bonus(
     elif has_gather_hero:
         hero_bonus = 0.143123
 
-    print(f"🦸🦸🦸🦸🦸 [hero] hero_list={hero_list} -> hero_bonus={hero_bonus:.5f}")
-
-    # المجموع المطابق تماماً لـ kingdomMapCtrl:getArmyWeightPlus في سورس اللعبة الأصلي بالسنتيمتر:
-    # ret = technologyPower + lordTechnologyPower + buffEffect/1000 + boeAttribute/1000
     ret = tech_bonus + lord_bonus + buff_bonus + boe_bonus + hero_bonus
-    print(f"🏁🏁🏁🏁🏁 [ret_total_bonus] tech={tech_bonus:.5f} + lord={lord_bonus:.5f} + buff={buff_bonus:.5f} + boe={boe_bonus:.5f} + hero={hero_bonus:.5f} = {ret:.5f}")
     return max(0.0, ret)
 
 
@@ -757,7 +728,7 @@ class GatherTask_2(BaseTask):
         # 2. استخراج مستوى الحقل المستهدف (مستوى واحد فقط)
         self.target_lv = int(cfg.get('level') or cfg.get('lv') or cfg.get('min_lv') or 6)
 
-        search_range = 100 # ثابت 100 كم بشكل مباشر ودائم
+        search_range = int(cfg.get('search_range') or 100)
         max_marches_safety = int(cfg.get('max_marches') or 10)  # سقف أمان أقصى
 
         self.log.info(f"🌾 [جمع الموارد] بدء البحث عن {res_info['name']} لفل {self.target_lv}")
@@ -805,6 +776,13 @@ class GatherTask_2(BaseTask):
         
 
         while sent_count < target_marches and attempts < max_attempts:
+            attempts += 1
+            if await self.get_available_marches_count() <= 0:
+                last_status = "QUEUES_FULL_SKIP"
+                self.log.info("🏁 طوابير المسيرات ممتلئة بالذاكرة الحية — إيقاف إرسال مسيرات جمع إضافية لمنع كود 8004.")
+                break
+
+            self._busy_heroes.update(await self.get_live_busy_hero_ids())
             self.log.debug(f"🏹 محاولة إرسال مسيرة الفيلق ({sent_count + 1}/{target_marches})...")
 
             before = await self.get_active_marches_count()
@@ -872,7 +850,7 @@ class GatherTask_2(BaseTask):
         result_data = {
             "sent": sent_count,
             "dispatched": sent_count,
-            "queue_full": False,
+            "queue_full": last_status in ("QUEUES_FULL_SKIP", "QUEUE_FULL", "8004", "9007004"),
             "stop_reason": last_status,
             "busy_heroes": list(self._busy_heroes),
             "used_pets": list(self._used_pets),
@@ -906,7 +884,6 @@ class GatherTask_2(BaseTask):
 
         if not available:
             try:
-                self.log.debug("🛑🛑🛑🛑🛑🛑🛑")
                 r_army = await self.conn.query('1005', '1', {}, timeout=5)
                 if r_army and 'data' in r_army:
                     for k, v in r_army['data'].get('totalArmy', {}).items():
@@ -947,8 +924,6 @@ class GatherTask_2(BaseTask):
         for tid in exclude_map:
             if tid not in exclude:
                 exclude[tid] = True
-        
-        self.log.info(f"🤣🤣🤣🤣🤣🤣{exclude}")
 
         # تشتيت زمني متناهي الصغر لكسر التزامن اللحظي بين القلاع في نفس الخلية
         await asyncio.sleep(round(random.uniform(0.12, 0.55), 2))
@@ -969,7 +944,7 @@ class GatherTask_2(BaseTask):
                     "exclude": exclude,
                     "minLv": cur_try_lv,
                     "maxLv": cur_try_lv,
-                    "range": 100
+                    "range": search_range
                 }, timeout=6)
 
                 if r_search and r_search.get('result'):
@@ -1068,37 +1043,28 @@ class GatherTask_2(BaseTask):
             pct = (cur_res / node_cap) * 100.0
             self.log.warning(
                 f"⚠️ الحقل {target_id} يحتوي على {cur_res:,} مورد ({pct:.1f}%) "
-                f"وهو أقل من 15% من سعته القصوى ({node_cap:,}) — استبعاده والبحث عن هدف آخر ⛔"
+                f"وهو أقل من 15% من سعته القصوى ({node_cap:,}) — استبعاده والبحث عن هدف آخر"
             )
-            # تثبيت الاستبعاد لمنع محاولته مجدداً خلال هذه الجلسة على مستوى المملكة
             await self._exclude_mgr.confirm(
                 self.uid,
                 target_id,
                 kingdom_id=kingdom_id,
                 target_type=res_info.get("sub_type"),
             )
-            if self.target_lv >= 3:
-                self.target_lv -= 1
-                self.log.info(f"   📉 تم خفض مستوى المورد المستهدف للمحاولة التالية إلى لفل {self.target_lv}")
             return "TARGET_OCCUPIED"
 
-
-        self.log.info(f"💥💥💥💥💥💥💥💥💥💥{cur_res}")
         # حساب مضاعف الحمولة وسعة النقل المطلوبة وفق كود اللعبة الأصلي (worldDispatchArmyView.lua)
         multiplier = get_resource_multiplier(actual_res_code, res_info["sub_type"])
-        self.log.info(f"💨💨💨💨💨{multiplier} ")
         target_load = int(cur_res * multiplier)
-        self.log.info(f"💞💞💞💞💞💞{target_load} ")
         self.log.info(f"   📦 حمولة الحقل الحقيقية: {cur_res:,} | مطلوب: {target_load:,}")
 
         # 3. جلب القوات المتوفرة بالقلعة من الذاكرة الحية
         available = await self._get_castle_army()
 
-        self.log.info(f"🟨🟨🟨🟨🟨🟨{available}")
-
-        # 4. اختيار البطل الأنسب والحيوان الأليف تلقائياً
+        # 4. اختيار البطل الأنسب والحيوان الأليف تلقائياً مع استبعاد الأبطال المشغولين بالذاكرة الحية
         if not self._heroes:
             await self._load_heroes()
+        self._busy_heroes.update(await self.get_live_busy_hero_ids())
 
         max_heroes_cfg = int(self.config.get("max_heroes", 2))
         chosen_heroes_list = pick_best_gather_heroes(self._heroes, self._busy_heroes, max_heroes=max_heroes_cfg, sub_type=res_info["sub_type"])
@@ -1107,6 +1073,7 @@ class GatherTask_2(BaseTask):
         else:
             self.log.debug("   🦸 المسيرة بدون أبطال")
 
+        self._used_pets.update(await self.get_live_busy_pet_ids())
         pets_list = select_gathering_pet(self.conn, self._used_pets)
         if pets_list:
             self.log.debug(f"   🐾 الحيوان: #{pets_list[0]}")
@@ -1117,13 +1084,8 @@ class GatherTask_2(BaseTask):
             sub_type=res_info["sub_type"],
             hero_list=chosen_heroes_list
         )
-        self.log.info(f"💠💠💠💠💠💠💠💠💠{chosen_heroes_list}")
-        
-        self.log.info(f"💥💢💥💢💥💢💥💢💥💢{load_bonus}")
 
         max_march_troops = get_castle_march_capacity(self.conn, chosen_heroes=chosen_heroes_list)
-
-        self.log.info(f"💲💲💲💲💲💲💲💲💲💲💲💲💲💲💲💲💲💲💲 {max_march_troops}")
 
         army_list, carried_load = select_gathering_army(
             available,
@@ -1142,11 +1104,7 @@ class GatherTask_2(BaseTask):
                 self.log.warning("⚠️ لا توجد أي قوات متاحة بالقلعة ولا توجد مسيرات بالخارج!")
                 return "NO_ARMY"
 
-        self.log.info(f"⭕⭕⭕⭕⭕{army_list} ")
-        self.log.info(f"💚💚💚💚💚{carried_load} ")
-
         total_troops = sum(item['num'] for item in army_list)
-        self.log.info(f"💦💦💦💦💦{total_troops} ")
         self.log.debug(f"   🛡️ القوات المختارة: {total_troops:,} جندي | حمولة: {carried_load:,}/{target_load:,}")
 
         await asyncio.sleep(round(random.uniform(2.2, 3.8), 2))
@@ -1154,7 +1112,7 @@ class GatherTask_2(BaseTask):
         # 7. إرسال حزمة المسيرة 1007/2
         march_payload = {
             "needSend": False,
-            "runePages": {},
+            "runePages": [1],
             "heros": chosen_heroes_list,
             "matrixType": 3,
             "mapId": int(kingdom_id),
@@ -1174,14 +1132,26 @@ class GatherTask_2(BaseTask):
             "pets": pets_list
         }
 
+        # فحص لحظي صارم بالذاكرة الحية بعد مهلة التجهيز وقبل إرسال 1007/2 لمنع 8004 و 9007020
+        prev_active = await self.get_active_marches_count()
+        if prev_active >= await self.get_max_marches_capacity(allow_network=False):
+            await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+            return "QUEUES_FULL_SKIP"
+        live_busy = await self.get_live_busy_hero_ids()
+        if chosen_heroes_list and any(hid in live_busy for hid in chosen_heroes_list):
+            self._busy_heroes.update(live_busy)
+            await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+            return "HERO_BUSY"
+
         r_march = await self.conn.query('1007', '2', march_payload, timeout=7)
         if not r_march:
+            await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
             return "ERROR"
 
         err = str(r_march.get('err', '0'))
         if err == '0':
             self.log.info(f"✅ [جمع الموارد] انطلقت مسيرة إلى {res_info['name']} لفل {actual_found_lv} عند ({tx}, {ty}) | حمولة: {carried_load:,}")
-            # ✅ نجاح — تثبيت الاستبعاد في الملف على مستوى المملكة والـ UID
+            # ✅ نجاح — تثبيت الاستبعاد في الملف ومزامنة وصول إشعار المسيرة
             await self._exclude_mgr.confirm(
                 self.uid,
                 target_id,
@@ -1190,7 +1160,7 @@ class GatherTask_2(BaseTask):
             )
             for hid in chosen_heroes_list:
                 self._busy_heroes.add(hid)
-            self.log.info(f"🟫🟫🟫🟫🟫🟫{await self._get_castle_army()}")
+            await self.wait_for_march_sync_after_dispatch(prev_active)
 
             return "SUCCESS"
             
@@ -1200,17 +1170,14 @@ class GatherTask_2(BaseTask):
             await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
             return "QUEUES_FULL_SKIP"
         elif err == '8009':
-            self.log.warning(f"   ⚠️ نقص في القوات المتاحة بالقلعة (كود {err}) — استعلام وتحديث بيانات القوات عبر 1005/1 وإعادة المحاولة")
+            self.log.warning(f"   ⚠️ نقص في القوات المتاحة بالقلعة (كود {err})")
             await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
-            try:
-                r_army = await self.conn.query('1005', '1', {}, timeout=5)
-                if r_army and isinstance(r_army, dict) and 'data' in r_army:
-                    total_army = r_army['data'].get('totalArmy')
-                    if total_army and hasattr(self.conn, 'init_data') and isinstance(self.conn.init_data, dict):
-                        self.conn.init_data.setdefault('armyCtrl', {})['totalArmy'] = total_army
-            except Exception as e:
-                self.log.debug(f"استعلام تحديث قوات القلعة 1005/1 لم يكتمل: {e}")
-            return "TARGET_OCCUPIED"
+            active_marches = await self.get_active_marches_count(force_sync=True)
+            if active_marches >= 1:
+                self.log.info(f"⏳ [القوات في المسيرة] نقص قوات عند الإرسال لوجود {active_marches} مسيرة نشطة بالخارج.")
+                return "QUEUES_FULL_SKIP"
+            self.log.warning("⚠️ نقص حقيقي في القوات ولا توجد مسيرات نشطة بالخارج!")
+            return "NO_ARMY"
         elif err in ('9007020', '8014', '9007014'):
             for hid in chosen_heroes_list:
                 self._busy_heroes.add(hid)

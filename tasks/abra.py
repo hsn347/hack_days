@@ -58,6 +58,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from tasks.base_task import BaseTask, TaskResult
 from game_client import GameConnection
+from tasks.march_capacity import enforce_safe_march_troops, record_learned_march_capacity
 from tasks.monster import (
     _pick_combat_heroes,
     select_combat_army,
@@ -106,6 +107,7 @@ class AbraTask(BaseTask):
         self._castle_y      : int  = 0
         self._heroes        : List[Dict[str, Any]] = []
         self._busy_heroes   : Set[int] = set()
+        self._learned_max_march_troops: Optional[int] = None
 
     async def on_start(self):
         """تهيئة بيانات الخريطة وموقع القلعة وقائمة الأبطال."""
@@ -183,7 +185,6 @@ class AbraTask(BaseTask):
             return
 
         # 2. استعلام احتياطي لو كانت الذاكرة غير محملة
-        self.log.debug("🛑🛑🛑🛑🛑🛑🛑")
         uid_int = int(self.uid) if str(self.uid).isdigit() else self.uid
         try:
             r_castle = await self.conn.query('1006', '25', {"uid": uid_int}, timeout=4)
@@ -286,26 +287,26 @@ class AbraTask(BaseTask):
         return None
 
     async def get_daily_attack_count(self) -> int:
-        """جلب عدد الهجمات اليومية من الذاكرة الحية (Zero-Request)."""
-        # 1. قراءة فورية من الذاكرة الحية (RAM)
+        """جلب عدد الهجمات اليومية من الذاكرة الحية godBeastCtrl (تتحدث عبر 1000/1 وإشعار NOTIFY_GOD_BEAST=103)."""
         gb_ctrl = self.conn.init_data.get('godBeastCtrl', {}) if hasattr(self.conn, 'init_data') else {}
         if isinstance(gb_ctrl, dict) and gb_ctrl:
             person = gb_ctrl.get('godbeastperson', {})
             if isinstance(person, dict) and 'attackNum' in person:
-                return int(person['attackNum'])
-
-        # 2. استعلام احتياطي فقط إذا لم تكن الذاكرة محملة
-        try:
-            self.log.debug("🛑🛑🛑🛑🛑🛑🛑 جاري استدعاء 1087/3")
-            r = await self.conn.query('1087', '3', {}, timeout=4)
-            if r and isinstance(r.get('data'), dict):
-                member_data = r['data'].get('memberdata') or r['data']
-                if isinstance(member_data, dict) and 'attackNum' in member_data:
-                    return int(member_data['attackNum'])
-        except Exception:
-            pass
-
+                try:
+                    return int(person['attackNum'] or 0)
+                except (TypeError, ValueError):
+                    pass
         return 0
+
+    def get_max_daily_attacks(self) -> int:
+        """الحد الأقصى اليومي لهجمات Abra شاملاً الهجمات المشتراة (GODBEAST_ATK_COUNT + buyAtkCount في godBeastCtrl_dec.lua)."""
+        gb_ctrl = self.conn.init_data.get('godBeastCtrl', {}) if hasattr(self.conn, 'init_data') else {}
+        person = gb_ctrl.get('godbeastperson', {}) if isinstance(gb_ctrl, dict) else {}
+        try:
+            extra_buy = int((person or {}).get('buyAtkCount', 0) or 0)
+        except (TypeError, ValueError):
+            extra_buy = 0
+        return MAX_DAILY_ATTACKS + max(0, extra_buy)
 
     async def _load_formation(self, fid: int) -> Tuple[List[int], List[int], List[int], Dict[int, int]]:
         """استخراج بيانات التشكيلة من الذاكرة الحية فورياً بصفر طلبات شبكية."""
@@ -375,7 +376,7 @@ class AbraTask(BaseTask):
                 hid = int(h)
                 if hid not in self._busy_heroes:
                     h_data = next((x for x in self._heroes if isinstance(x, dict) and x.get('id') == hid), None)
-                    if h_data and h_data.get('status', {}).get('state', 0) == 0:
+                    if h_data and str(h_data.get('status', {}).get('state', 0)) != '1':
                         available_form_heroes.append(hid)
 
         # حالة 1: كلا بطلي التشكيلة متاحين
@@ -412,7 +413,7 @@ class AbraTask(BaseTask):
             if isinstance(h, dict) and h.get('id')
             and int(h['id']) not in self._busy_heroes
             and not (str(h['id']).startswith('5502') or str(h['id']).startswith('5503'))
-            and h.get('status', {}).get('state', 0) == 0
+            and str(h.get('status', {}).get('state', 0)) != '1'
         ]
         if any_cands:
             chosen = any_cands[:2]
@@ -485,7 +486,6 @@ class AbraTask(BaseTask):
 
         # 2. استعلام احتياطي فقط إذا لم تكن الذاكرة محملة أو بعد انقطاع الاتصال
         try:
-            self.log.debug("🛑🛑🛑🛑🛑🛑🛑 جاري استدعاء 1005/1 للجيش")
             r_army = await self.conn.query('1005', '1', {}, timeout=4)
             if r_army and 'data' in r_army:
                 for k, v in r_army['data'].get('totalArmy', {}).items():
@@ -520,7 +520,8 @@ class AbraTask(BaseTask):
         castle_capacity = calculate_castle_march_capacity(
             init_data=self.conn.init_data,
             heroes_info=self._heroes,
-            chosen_hero_ids=chosen_heroes
+            chosen_hero_ids=chosen_heroes,
+            learned_max=self._learned_max_march_troops,
         )
 
         # استبعاد فخاخ الجدار وأسلحة الدفاع (800..899)
@@ -599,6 +600,8 @@ class AbraTask(BaseTask):
                 army_map[item['id']] = item['num']
 
         final_army = [{"id": tid, "num": num} for tid, num in army_map.items() if num > 0]
+        if final_army and castle_capacity > 0:
+            final_army = enforce_safe_march_troops(final_army, castle_capacity)
         total_selected = sum(item['num'] for item in final_army)
 
         if substitutions_made > 0:
@@ -675,14 +678,7 @@ class AbraTask(BaseTask):
             self.log.warning(msg)
             return TaskResult.fail(msg, status="target_not_found")
 
-        # 1.5 فحص طاقة اللورد (الحالة 6: نفاذ طاقة اللورد)
-        lord_stamina = self._get_lord_stamina()
-        if lord_stamina < 10:
-            msg = f"🛑 [الحالة 6: نفاذ طاقة اللورد] طاقة اللورد الحالية ({lord_stamina}) غير كافية لمهاجمة الوحش Abra (مطلوب 10 على الأقل)."
-            self.log.warning(msg)
-            return TaskResult.ok(msg, status="stamina_empty", stamina=lord_stamina)
-
-        # 2. فحص اليوم والحدث (إثنين وأربعاء)
+        # 2. فحص اليوم والحدث (إثنين وأربعاء) — Abra لا يستهلك طاقة (worldDispatchArmyView_dec.lua:1964)
         now_utc = datetime.now(timezone.utc)
         # weekday: 0 = الإثنين (Monday), 2 = الأربعاء (Wednesday)
         is_event_day = bool(self.config.get("force", False)) or (now_utc.weekday() in (0, 2))
@@ -709,17 +705,18 @@ class AbraTask(BaseTask):
             self.log.info(msg)
             return TaskResult.ok(msg, status="safe_hp_stop", stopped_early=True, current_hp=initial_hp)
 
-        # 5. استعلام عدد الهجمات المنجزة اليوم
+        # 5. استعلام عدد الهجمات المنجزة اليوم (شاملاً buyAtkCount)
         attacks_done = await self.get_daily_attack_count()
-        if attacks_done >= MAX_DAILY_ATTACKS:
-            msg = f"🛑 [الحالة 5: اكتمال الهجمات] تم استهلاك جميع الهجمات المسموح بها اليوم ضد الوحش Abra ({attacks_done}/{MAX_DAILY_ATTACKS})."
+        max_daily_attacks = self.get_max_daily_attacks()
+        if attacks_done >= max_daily_attacks:
+            msg = f"🛑 [الحالة 5: اكتمال الهجمات] تم استهلاك جميع الهجمات المسموح بها اليوم ضد الوحش Abra ({attacks_done}/{max_daily_attacks})."
             self.log.info(msg)
             return TaskResult.ok(msg, status="attacks_completed", attacks_completed=True)
 
         target_id = self._build_target_id(self.target_x, self.target_y, actual_cid)
         self.log.info(
             f"🐉 بدء مهمة الهجوم على الوحش Abra عند ({self.target_x}, {self.target_y}) "
-            f"| دم الوحش: {initial_hp:,} | الهجمات المنفذة سابقاً: {attacks_done}/{MAX_DAILY_ATTACKS} "
+            f"| دم الوحش: {initial_hp:,} | الهجمات المنفذة سابقاً: {attacks_done}/{max_daily_attacks} "
             f"| خيار الضربة القاضية: {'مفعل' if self.killing_blow else f'معطل (توقف عند {self.stop_threshold:,})'}..."
         )
 
@@ -730,9 +727,8 @@ class AbraTask(BaseTask):
         current_hp = initial_hp
         returning_marches: List[ReturningMarch] = []
 
-        # سقف طوابير المسيرات للقلعة (يبدأ من إعدادات القلعة إن وُجدت، أو 6 افتراضياً ويتكيف ذاتياً عند ظهور 8004)
-        configured_max_q = int(self.config.get("max_queues", 0)) if isinstance(self.config, dict) else 0
-        max_castle_queues = configured_max_q if configured_max_q > 0 else (getattr(self.conn, 'max_queues', 6) or 6)
+        # سقف طوابير المسيرات الحقيقي للقلعة من الذاكرة الحية (technologyCtrl + vipCtrl) لمنع افتراض 6 وإصابة 8004
+        max_castle_queues = await self.get_max_marches_capacity()
 
         def cleanup_returned_marches():
             nonlocal returning_marches
@@ -746,7 +742,12 @@ class AbraTask(BaseTask):
             returning_marches = still_returning
 
         # 7. حلقة الهجوم (نظام التدفق المتتابع السريع - Pipelined Marching)
-        while attacks_done < MAX_DAILY_ATTACKS and not self.is_stopped():
+        deadline_ts = float(self.config.get("deadline_ts", 0) or 0)
+        while attacks_done < max_daily_attacks and not self.is_stopped():
+            if deadline_ts > 0 and time.time() >= deadline_ts - 5:
+                self.log.info("⏱️ [انتهاء المهلة] تم بلوغ سقف مهلة مدير المسيرات أثناء هجوم Abra — التوقف الآمن.")
+                break
+
             # التحقق من سلامة الاتصال بالسيرفر واستعادته فوراً إذا انقطع
             if not self.is_connected:
                 ok = await self.ensure_connection()
@@ -775,14 +776,10 @@ class AbraTask(BaseTask):
                 )
                 break
 
-            # فحص طاقة اللورد قبل إطلاق الهجمة (الحالة 6)
-            lord_stamina = self._get_lord_stamina()
-            if lord_stamina < 10:
-                self.log.warning(f"🔋 [الحالة 6: نفاذ طاقة اللورد] نفدت طاقة اللورد ({lord_stamina}) أثناء الهجمات — إنهاء مهمة Abra والانتقال للأولويات التالية.")
-                break
-
-            # فحص جاهزية الفيلق
+            # فحص جاهزية الفيلق والأبطال المشغولين فعلياً بالذاكرة الحية
             active_marches = await self.get_active_marches_count()
+            max_castle_queues = await self.get_max_marches_capacity(allow_network=False)
+            self._busy_heroes.update(await self.get_live_busy_hero_ids())
 
             # اختيار أبطال الحرب وحل البدائل ديناميكياً
             march_heroes = self._resolve_combat_heroes(form_heroes)
@@ -796,8 +793,13 @@ class AbraTask(BaseTask):
                     )
                     await self._wait_for_returning_march(nearest.qid, nearest.finish_time)
                     cleanup_returned_marches()
+                    self._busy_heroes = await self.get_live_busy_hero_ids()
                     await self._load_heroes()
                     continue
+                elif active_marches >= max_castle_queues:
+                    msg = f"🛑 جميع طوابير المسيرات ممتلئة بالخارج ({active_marches}/{max_castle_queues}) — تعذر إرسال فيلق نحو Abra."
+                    self.log.warning(msg)
+                    return TaskResult.fail(msg, status="queue_full", queue_full=True)
                 else:
                     msg = "⚠️ لا يتوفر أي أبطال جاهزون بالقلعة لإرسال المسيرة نحو Abra."
                     self.log.warning(msg)
@@ -823,6 +825,7 @@ class AbraTask(BaseTask):
                     return TaskResult.fail(msg, status="critical_no_army")
 
             # تجهيز حمولة الهجوم المطابقة لبروتوكول اللعبة
+            pets_to_send = form_pets if form_pets else await self.select_combat_pet()
             march_payload = {
                 "needSend": False,
                 "runePages": form_runes or [1],
@@ -839,11 +842,11 @@ class AbraTask(BaseTask):
                     },
                     "army": march_army
                 },
-                "pets": form_pets
+                "pets": pets_to_send
             }
 
             self.log.info(
-                f"⚔️ [هجمة {attacks_done + 1}/{MAX_DAILY_ATTACKS}] إرسال فيلق نحو Abra عند ({self.target_x}, {self.target_y}) "
+                f"⚔️ [هجمة {attacks_done + 1}/{max_daily_attacks}] إرسال فيلق نحو Abra عند ({self.target_x}, {self.target_y}) "
                 f"| نقاط دم الوحش قبل الضربة: {current_hp:,}..."
             )
 
@@ -851,8 +854,39 @@ class AbraTask(BaseTask):
             r_march = None
             qid = ""
             for attempt in range(10):
+                prev_active = await self.get_active_marches_count()
+                if prev_active >= await self.get_max_marches_capacity(allow_network=False):
+                    if returning_marches:
+                        nearest = returning_marches[0]
+                        await self._wait_for_returning_march(nearest.qid, nearest.finish_time)
+                        cleanup_returned_marches()
+                        self._busy_heroes = await self.get_live_busy_hero_ids()
+                        await self._load_heroes()
+                        continue
+                    r_march = None
+                    break
+
+                live_busy = await self.get_live_busy_hero_ids()
+                if any(hid in live_busy for hid in march_heroes):
+                    self._busy_heroes.update(live_busy)
+                    alt_heroes = self._resolve_combat_heroes(form_heroes)
+                    if alt_heroes and alt_heroes != march_heroes:
+                        march_heroes = alt_heroes
+                        march_payload["heros"] = march_heroes
+                    elif returning_marches:
+                        nearest = returning_marches[0]
+                        await self._wait_for_returning_march(nearest.qid, nearest.finish_time)
+                        cleanup_returned_marches()
+                        self._busy_heroes = await self.get_live_busy_hero_ids()
+                        await self._load_heroes()
+                        continue
+                    else:
+                        r_march = None
+                        break
+
                 r_march = await self.conn.query('1007', '2', march_payload, timeout=6)
                 if r_march and str(r_march.get('err', '-1')) == '0':
+                    await self.wait_for_march_sync_after_dispatch(prev_active)
                     r_data = r_march.get('data') or r_march.get('retData') or {}
                     if isinstance(r_data, dict):
                         q_obj = r_data.get('queue') if isinstance(r_data.get('queue'), dict) else {}
@@ -913,6 +947,21 @@ class AbraTask(BaseTask):
                         await self._wait_for_returning_march(nearest.qid, nearest.finish_time)
                         cleanup_returned_marches()
                         continue
+                elif err_code == '8035':
+                    current_total = sum(int(itm.get('num', 0) or 0) for itm in march_army)
+                    if current_total > 100:
+                        reduced_troops = max(50, int(current_total * 0.82))
+                        self._learned_max_march_troops = reduced_troops
+                        record_learned_march_capacity(self.conn, reduced_troops)
+                        march_army = enforce_safe_march_troops(march_army, reduced_troops)
+                        march_payload["data"]["army"] = march_army
+                        self.log.warning(
+                            f"⚠️ كود 8035 (تجاوز سعة مسيرة اللورد لـ {current_total:,} جندي) — "
+                            f"تم تقليص القوة إلى {reduced_troops:,} جندي وإعادة المحاولة..."
+                        )
+                        continue
+                    self.log.warning(f"⚠️ استمر رفض سعة المسيرة (كود 8035) عند {current_total:,} جندي.")
+                    break
                 elif err_code in ('8032', '10002', '10003'):
                     self.log.warning(f"🛑 نفدت طاقة اللورد بالكامل لمتابعة هجمات Abra (كود {err_code}).")
                     return TaskResult.fail("🛑 نفدت طاقة اللورد بالكامل (STAMINA_EMPTY).")
@@ -964,8 +1013,8 @@ class AbraTask(BaseTask):
                 self.log.info("🏆 تم القضاء على الوحش Abra بالكامل!")
                 break
 
-            if attacks_done >= MAX_DAILY_ATTACKS:
-                self.log.info(f"🛑 تم استهلاك جميع الهجمات المسموح بها اليوم ضد Abra ({attacks_done}/{MAX_DAILY_ATTACKS}).")
+            if attacks_done >= max_daily_attacks:
+                self.log.info(f"🛑 تم استهلاك جميع الهجمات المسموح بها اليوم ضد Abra ({attacks_done}/{max_daily_attacks}).")
                 break
 
             # 3. فحص إمكانية الهجوم المتتابع السريع (Pipeline Marching)

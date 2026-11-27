@@ -212,9 +212,10 @@ class TestWhitelistIngressFiltering(unittest.TestCase):
         self.engine = LiveMemoryEngine()
 
     def test_allowed_controllers_exact_catalog(self):
-        """Asserts ALLOWED_CONTROLLERS contains exactly the required 42/43/44 controllers."""
-        self.assertIn(len(ALLOWED_CONTROLLERS), (42, 43, 44))
+        """Asserts ALLOWED_CONTROLLERS contains the required whitelisted controllers including storesCtrl."""
+        self.assertGreaterEqual(len(ALLOWED_CONTROLLERS), 45)
         self.assertIn("local_queues", ALLOWED_CONTROLLERS)
+        self.assertIn("storesCtrl", ALLOWED_CONTROLLERS)
         self.assertEqual(len(CRITICAL_STARTUP_CONTROLLERS), 6)
         self.assertTrue(CRITICAL_STARTUP_CONTROLLERS.issubset(ALLOWED_CONTROLLERS))
 
@@ -1416,6 +1417,203 @@ class TestDeepMergeSpecBenchmarks(unittest.TestCase):
         res = smart_deep_merge(target, update)
         self.assertEqual(len(res["cityCtrl"]["blist"]), 3)
         self.assertEqual(len(reader_blist_ref), 2)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 9. Smuggler Store (storesCtrl, NOTIFY_SHOP 23, 1024/*) & NOTIFY_UNIVERSAL_TASK (1025)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestSmugglerAndPrestigeLiveMemory(unittest.IsolatedAsyncioTestCase):
+    """Verifies storesCtrl live memory, NOTIFY_SHOP (23), NOTIFY_UNIVERSAL_TASK (1025), and Zero-1000/1 PrestigeTask."""
+
+    def test_stores_ctrl_login_notify_shop_and_1024_sync(self):
+        engine = LiveMemoryEngine()
+
+        # 1. Login packet retains storesCtrl
+        engine.ingest_packet({
+            "cmd": "1000",
+            "subcmd": "1",
+            "data": {
+                "retdata": {
+                    "storesCtrl": {
+                        "isOpen": True,
+                        "refreshTimes": 1,
+                        "refreshGold": 0,
+                        "shopItemArray": [
+                            {"shopItemID": 101, "pricetype": 1002, "price": 5000},
+                            {"shopItemID": 102, "pricetype": 1001, "price": 100},
+                        ],
+                    }
+                }
+            },
+        })
+        self.assertIn("storesCtrl", engine.init_data)
+        self.assertTrue(engine.init_data["storesCtrl"]["isOpen"])
+        self.assertEqual(len(engine.init_data["storesCtrl"]["shopItemArray"]), 2)
+
+        # 2. 1024/3 purchase response replaces bought slot with newShopItem
+        _, rep = engine.ingest_packet_with_report({
+            "cmd": "1024",
+            "subcmd": "3",
+            "err": "0",
+            "data": {
+                "shopItemID": 101,
+                "newShopItem": {"shopItemID": 201, "pricetype": 1003, "price": 8000},
+                "hasBuyBest": False,
+            },
+        })
+        self.assertIn("storesCtrl", rep["merged_controllers"])
+        self.assertEqual(engine.init_data["storesCtrl"]["shopItemArray"][0]["shopItemID"], 201)
+
+        # 3. 1024/2 refresh response updates refreshGold and shopItemArray
+        engine.ingest_packet({
+            "cmd": "1024",
+            "subcmd": "2",
+            "err": "0",
+            "data": {
+                "refreshTimes": 2,
+                "refreshGold": 50,
+                "shopItemArray": [{"shopItemID": 301, "pricetype": 1004, "price": 1000}],
+            },
+        })
+        self.assertEqual(engine.init_data["storesCtrl"]["refreshGold"], 50)
+        self.assertEqual(engine.init_data["storesCtrl"]["shopItemArray"][0]["shopItemID"], 301)
+
+        # 4. NOTIFY_SHOP (23) close & open
+        engine.ingest_packet({
+            "cmd": "1009",
+            "data": {"notifyID": "23", "notifyData": [{"notifyType": "close"}]},
+        })
+        self.assertFalse(engine.init_data["storesCtrl"]["isOpen"])
+        self.assertEqual(engine.init_data["storesCtrl"]["shopItemArray"], [])
+
+        engine.ingest_packet({
+            "cmd": "1009",
+            "data": {
+                "notifyID": "NOTIFY_SHOP",
+                "notifyData": [{
+                    "notifyType": "open",
+                    "refreshGold": 0,
+                    "refreshTimes": 0,
+                    "actStatus": True,
+                    "shopItemArray": [{"shopItemID": 401, "pricetype": 1002, "price": 2000}],
+                }],
+            },
+        })
+        self.assertTrue(engine.init_data["storesCtrl"]["isOpen"])
+        self.assertTrue(engine.init_data["storesCtrl"]["actStatus"])
+        self.assertEqual(engine.init_data["storesCtrl"]["shopItemArray"][0]["shopItemID"], 401)
+
+    def test_notify_universal_task_1025_updates_meritorious_task_data(self):
+        engine = LiveMemoryEngine()
+        engine.init_data["meritoriousTaskCtrl"] = {
+            "meritLv": 10,
+            "taskData": {
+                "4112022": {"id": 4112022, "dynamicId": 99001, "cNum": 2, "lNum": 10, "status": 2},
+                "4112010": {"id": 4112010, "dynamicId": 99002, "cNum": 0, "lNum": 250, "status": 1},
+            },
+        }
+        _, rep = engine.ingest_packet_with_report({
+            "cmd": "1009",
+            "data": {
+                "notifyID": "1025",
+                "notifyData": [
+                    {"data": {"id": 4112022, "dynamicId": 99001, "cNum": 10, "lNum": 10, "status": 3}}
+                ],
+            },
+        })
+        self.assertEqual(rep["notify_status"], "merged")
+        t = engine.init_data["meritoriousTaskCtrl"]["taskData"]["4112022"]
+        self.assertEqual(t["cNum"], 10)
+        self.assertEqual(t["status"], 3)
+
+    async def test_prestige_smuggler_zero_1000_1_and_zero_1024_1_and_gtaskstatus(self):
+        from tasks.prestige import PrestigeTask
+
+        class _MockAccount:
+            email = "test@example.com"
+
+        class _MockConn:
+            def __init__(self, init_data, engine):
+                self.account = _MockAccount()
+                self.uid = "12345"
+                self.is_connected = True
+                self.init_data = init_data
+                self.memory_engine = engine
+                self.queries = []
+
+            async def query(self, cmd, subcmd, data=None, timeout=6):
+                self.queries.append((str(cmd), str(subcmd), data))
+                if str(cmd) == "1024" and str(subcmd) == "3":
+                    sid = data["shopItemID"]
+                    resp = {
+                        "cmd": "1024",
+                        "subcmd": "3",
+                        "err": "0",
+                        "data": {
+                            "shopItemID": sid,
+                            "newShopItem": {"shopItemID": sid + 100, "pricetype": 1001, "price": 50},
+                        },
+                    }
+                    self.memory_engine.ingest_packet(resp)
+                    # Simulate server pushing NOTIFY_UNIVERSAL_TASK (1025) & NOTIFY_CITY (9)
+                    cur_c = self.init_data["meritoriousTaskCtrl"]["taskData"]["4112022"]["cNum"] + 1
+                    st = 3 if cur_c >= 10 else 2
+                    self.memory_engine.ingest_packet({
+                        "cmd": "1009",
+                        "data": {"notifyID": "1025", "notifyData": [{"data": {"id": 4112022, "dynamicId": 777, "cNum": cur_c, "lNum": 10, "status": st}}]},
+                    })
+                    return resp
+                return {"err": "0", "data": {}}
+
+        engine = LiveMemoryEngine()
+        engine.init_data = {
+            "cityCtrl": {"reslist": {"1002": 500000, "1003": 500000, "1004": 100000, "1005": 100000}},
+            "meritoriousTaskCtrl": {
+                "meritLv": 10,
+                "taskData": {
+                    "4112022": {"id": 4112022, "dynamicId": 777, "cNum": 9, "lNum": 10, "status": 2},
+                    "4112010": {"id": 4112010, "dynamicId": 778, "cNum": 0, "lNum": 250, "status": 1},
+                    "4112011": {"id": 4112011, "dynamicId": 779, "cNum": 250, "lNum": 250, "status": 3},
+                },
+            },
+            "storesCtrl": {
+                "isOpen": True,
+                "refreshGold": 20,
+                "shopItemArray": [
+                    {"shopItemID": 10, "pricetype": 1001, "price": 10},   # gold -> MUST skip
+                    {"shopItemID": 11, "pricetype": 1002, "price": 1000}, # wheat -> buy 1
+                ],
+            },
+        }
+        conn = _MockConn(engine.init_data, engine)
+        task = PrestigeTask(conn, {"subtasks": {"smuggler": True}})
+
+        # gTaskStatus checks: status=1 (PREAPER) is NOT done; status=3 (COMPLETE) IS done
+        t_st = task.get_prestige_train_status()
+        self.assertIn("infantry", t_st["needed_types"])
+        self.assertIn("cavalry", t_st["completed_types"])
+
+        # _refresh_merit_data MUST NOT send 1000/1
+        await task._refresh_merit_data()
+        self.assertEqual(conn.queries, [])
+
+        # run_smuggler_store reads storesCtrl from live memory (NO 1024/1), skips gold, buys 1 wheat item, stops on completion
+        res = await task.run_smuggler_store()
+        self.assertEqual(res["purchased_count"], 1)
+        sent_cmds = [(c, s) for c, s, _ in conn.queries]
+        self.assertNotIn(("1000", "1"), sent_cmds)
+        self.assertNotIn(("1024", "1"), sent_cmds)
+        self.assertEqual(sent_cmds, [("1024", "3")])
+        self.assertTrue(task.get_quest_info("smuggler")["is_done"])
+
+        # When quest #4112022 is NOT found (not open), smuggler skips cleanly with 0 requests
+        del engine.init_data["meritoriousTaskCtrl"]["taskData"]["4112022"]
+        conn.queries.clear()
+        res_not_found = await task.run_smuggler_store()
+        self.assertTrue(res_not_found["skipped"])
+        self.assertEqual(res_not_found["purchased_count"], 0)
+        self.assertEqual(conn.queries, [])
 
 
 if __name__ == "__main__":

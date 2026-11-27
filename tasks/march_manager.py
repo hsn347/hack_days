@@ -69,12 +69,12 @@ PRESTIGE_QUEST_IDS: Dict[str, int] = {
     "gather_silver": 4112003, # جمع الكوارتز / الكوارنز من الخريطة (مرة واحدة)
 }
 
-# قائمة مهام جمع موارد الهيبة الأربعة
+# قائمة مهام جمع موارد الهيبة الأربعة (متطلبات الفتح من daily_task_new.lua)
 PRESTIGE_GATHER_RESOURCES = [
-    {"key": "gather_food",   "res_type": 2, "name": "القمح (Food)",   "quest_id": 4112000},
-    {"key": "gather_wood",   "res_type": 3, "name": "الخشب (Wood)",   "quest_id": 4112001},
-    {"key": "gather_iron",   "res_type": 4, "name": "الحديد (Iron)",  "quest_id": 4112002},
-    {"key": "gather_silver", "res_type": 5, "name": "الكوارنز (Silver)", "quest_id": 4112003},
+    {"key": "gather_food",   "res_type": 2, "name": "القمح (Food)",   "quest_id": 4112000, "unlock_lv": 5},
+    {"key": "gather_wood",   "res_type": 3, "name": "الخشب (Wood)",   "quest_id": 4112001, "unlock_lv": 5},
+    {"key": "gather_iron",   "res_type": 4, "name": "الحديد (Iron)",  "quest_id": 4112002, "unlock_lv": 6},
+    {"key": "gather_silver", "res_type": 5, "name": "الكوارنز (Silver)", "quest_id": 4112003, "unlock_lv": 6},
 ]
 
 # أدنى حد للجنود بالقلعة لإطلاق مسيرة (إذا كان المجموع أقل منه نعتبر القلعة خالية)
@@ -143,93 +143,17 @@ class MarchManagerTask(BaseTask):
     # ────────────────────────────────────────────────────────────────
 
     async def _refresh_merit_data(self, force: bool = False) -> bool:
-        """تحديث بيانات مهام الهيبة من الذاكرة الحية فورياً مع كبح الاستعلامات المكررة."""
-        now = time.time()
-        last_sync = getattr(self, "_last_merit_sync_time", 0.0)
-
-        # 1. إذا كانت البيانات موجودة في الذاكرة الحية ومحملة، نعتمدها فوراً (Zero-Request)
-        if not force and "meritoriousTaskCtrl" in self.conn.init_data and (now - last_sync < 120.0):
-            return True
-
-        # 2. استعلام السيرفر فقط عند الحاجة القصوى
-        try:
-            self.log.debug("🛑🛑🛑🛑🛑🛑🛑 جاري استدعاء 1013/1 للهيبة")
-            r = await self.conn.query("1013", "1", {}, timeout=5)
-            if r and isinstance(r, dict) and "data" in r:
-                merit_data = r["data"].get("meritoriousTaskCtrl")
-                if merit_data and isinstance(merit_data, dict):
-                    self.conn.init_data["meritoriousTaskCtrl"] = merit_data
-                    self._last_merit_sync_time = now
-                    return True
-        except Exception as e:
-            self.log.debug(f"استعلام 1013/1 لتحديث مهام الهيبة لم يكتمل: {e}")
-
-        try:
-            r_all = await self.conn.query("1001", "1", {}, timeout=6)
-            if r_all and isinstance(r_all, dict) and "data" in r_all:
-                merit_data = r_all["data"].get("meritoriousTaskCtrl")
-                if merit_data and isinstance(merit_data, dict):
-                    self.conn.init_data["meritoriousTaskCtrl"] = merit_data
-                    self._last_merit_sync_time = now
-                    return True
-        except Exception as e:
-            self.log.debug(f"استعلام 1001/1 لتحديث مهام الهيبة لم يكتمل: {e}")
-
-        return False
+        """التحقق من بيانات مهام الهيبة بالذاكرة الحية المحدّثة عبر إشعاري 1070 و 1025 (بدون طلبات 1013/1 أو 1001/1 الخاطئة)."""
+        return await self.refresh_prestige_data(force=force)
 
     def get_quest_info(self, quest_key_or_id: str | int) -> Dict[str, Any]:
-        """جلب تفاصيل مهمة معينة من meritoriousTaskCtrl لمعرفة هل أنجزت وكم متبقي منها."""
+        """جلب تفاصيل مهمة الهيبة اليومية من BaseTask عبر daily_task و taskData."""
         if isinstance(quest_key_or_id, int):
             qid = quest_key_or_id
         else:
             norm_key = str(quest_key_or_id).strip().lower()
-            qid = PRESTIGE_QUEST_IDS.get(norm_key, 0)
-
-        merit_ctrl = self.conn.init_data.get("meritoriousTaskCtrl", {})
-        if not isinstance(merit_ctrl, dict):
-            return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "is_done": False, "remaining": 0}
-
-        # 1. فحص taskData (القاموس الرئيسي لمهام الهيبة)
-        task_data = merit_ctrl.get("taskData", {})
-        if isinstance(task_data, dict) and str(qid) in task_data:
-            t_obj = task_data[str(qid)]
-            if isinstance(t_obj, dict):
-                c_num = int(t_obj.get("cNum", t_obj.get("c_num", 0)))
-                l_num = int(t_obj.get("lNum", t_obj.get("l_num", 0)))
-                status = int(t_obj.get("status", 0))
-                is_done = (status == 4) or (l_num > 0 and c_num >= l_num)
-                remaining = max(0, l_num - c_num) if l_num > 0 else 0
-                return {
-                    "found": True,
-                    "task_id": qid,
-                    "c_num": c_num,
-                    "l_num": l_num,
-                    "status": status,
-                    "is_done": is_done,
-                    "remaining": remaining,
-                }
-
-        # 2. فحص قائمة tasks البديلة
-        tasks_list = merit_ctrl.get("tasks", [])
-        if isinstance(tasks_list, list):
-            for t_item in tasks_list:
-                if isinstance(t_item, dict) and int(t_item.get("id", 0)) == qid:
-                    c_num = int(t_item.get("cNum", t_item.get("c_num", 0)))
-                    l_num = int(t_item.get("lNum", t_item.get("l_num", 0)))
-                    status = int(t_item.get("status", 0))
-                    is_done = (status == 4) or (l_num > 0 and c_num >= l_num)
-                    remaining = max(0, l_num - c_num) if l_num > 0 else 0
-                    return {
-                        "found": True,
-                        "task_id": qid,
-                        "c_num": c_num,
-                        "l_num": l_num,
-                        "status": status,
-                        "is_done": is_done,
-                        "remaining": remaining,
-                    }
-
-        return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "is_done": False, "remaining": 0}
+            qid = PRESTIGE_QUEST_IDS.get(norm_key, norm_key)
+        return self.get_prestige_quest_info(qid)
 
     def _get_lord_stamina(self) -> int:
         """جلب رصيد طاقة اللورد الحالي من بيانات القلعة المحملة (lordInfoCtrl.base.health)."""
@@ -279,9 +203,7 @@ class MarchManagerTask(BaseTask):
                 return total
 
             # 2. استعلام احتياطي فقط في حال كانت الذاكرة غير محملة
-            self.log.debug("🛑🛑🛑🛑🛑🛑🛑")
             r_army = await self.conn.query("1005", "1", {}, timeout=5)
-            self.log.debug("جاري استدعاء استعلام 1005/1 نجح")
             if r_army and "data" in r_army:
                 t_data = r_army["data"].get("totalArmy", {})
                 if isinstance(t_data, dict):
@@ -296,18 +218,8 @@ class MarchManagerTask(BaseTask):
         return total
 
     async def _sync_queues_if_needed(self, max_stale_seconds: float = 45.0, force: bool = False) -> None:
-        """مزامنة ذكية لطوابير الفيالق مع كبح القصف: تمنع سؤال السيرفر إذا كانت البيانات حديثة بالذاكرة إلا إذا فُرضت المزامنة."""
-        now_t = time.time()
-        last_t = getattr(self, "_last_queue_sync_time", 0.0)
-        if not force and last_t > 0 and (now_t - last_t) < max_stale_seconds:
-            return
-
-        try:
-            await self.conn.query('1007', '1000', {}, timeout=3)
-            self._last_queue_sync_time = now_t
-            await asyncio.sleep(round(random.uniform(0.8, 1.5), 2))
-        except Exception:
-            pass
+        """تفويض لبوابة المزامنة الموحدة في BaseTask بدون قصف السيرفر باستعلامات 1007/1000 الدورية."""
+        await self._ensure_local_queues_synced(force_sync=force)
 
     async def get_active_marches_count(self, force_sync: bool = False) -> int:
         """
@@ -316,6 +228,50 @@ class MarchManagerTask(BaseTask):
         """
         return await super().get_active_marches_count(force_sync=force_sync)
 
+    def _get_nearest_queue_remaining_seconds(self) -> Tuple[Optional[float], Optional[float], int]:
+        """
+        حساب أقرب وقت متبقٍ لانتهاء أي مسيرة نشطة أو عودة مسيرة من الذاكرة الحية (local_queues):
+        يعيد: (أقرب_انتهاء_عام, أقرب_عودة_للمسيرات_العائدة, عدد_المسيرات_التي_لها_توقيت).
+        """
+        own_queues = self.extract_live_march_queues(self.conn, self.uid)
+        now = time.time()
+        min_any_rem: Optional[float] = None
+        min_returning_rem: Optional[float] = None
+        timed_count = 0
+
+        for q in own_queues:
+            if not isinstance(q, dict):
+                continue
+            raw_end = q.get("statusEndTime") or q.get("endTime")
+            if raw_end is None:
+                continue
+            try:
+                end_ts = float(raw_end)
+                if end_ts > 1e12:  # في حال كانت بالميلي ثانية
+                    end_ts /= 1000.0
+                if end_ts <= 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+
+            timed_count += 1
+            rem = max(0.0, end_ts - now)
+            if min_any_rem is None or rem < min_any_rem:
+                min_any_rem = rem
+
+            try:
+                st = int(q.get("status") or -1)
+                sub_t = int(q.get("subType") or 0)
+            except (TypeError, ValueError):
+                st, sub_t = -1, 0
+
+            # مسيرة عائدة (status == 3 أو status == 1 مع subType == 1 في mapDef_dec.lua)
+            if st == 3 or (st == 1 and sub_t == 1):
+                if min_returning_rem is None or rem < min_returning_rem:
+                    min_returning_rem = rem
+
+        return min_any_rem, min_returning_rem, timed_count
+
     async def wait_for_free_queue(
         self, 
         context_desc: str = "", 
@@ -323,96 +279,69 @@ class MarchManagerTask(BaseTask):
         wait_seconds: Optional[int] = None
     ) -> bool:
         """
-        الانتظار الصرف عند امتلاء الفيالق دون أي فحص أو استعلام:
-          - ينتظر المدة المحددة (أو عشوائياً 120-150 ثانية افتراضياً).
-          - لا يتحقق إطلاقاً من عدد أو حالة الفيالق بالخارج.
-          - يعود بـ True لاستئناف المحاولة فور انتهاء مدة الانتظار.
-          - يعود بـ False فقط في حال انتهاء مهلة الـ 20 دقيقة الكلية للمهمة.
+        انتظار ذكي منضبط بالذاكرة الحية (Zero-Request) عند امتلاء الفيالق:
+          - يفحص أولاً statusEndTime/endTime من local_queues؛ إذا كانت جميع الطوابير ستمكث أكثر من المهلة
+            المتبقية للمنسق (مثل جمع لـ 3 ساعات)، ينهي الانتظار فوراً دون تجميد الحساب 20 دقيقة!
+          - وإذا كان هناك فيلق عائد قريباً، يضبط النوم على وقت وصوله الفعلي + ثانيتين.
         """
-        if self.is_time_expired():
-            self.log.warning("⏱️ [انتهاء المهلة] انتهت مهلة الـ 20 دقيقة المخصصة لمهمة المسيرات.")
-            return False
+        while not self.is_time_expired():
+            if not caused_by_queue_full:
+                avail_now = await self.get_available_marches_count()
+                if avail_now > 0:
+                    self._busy_heroes = await self.get_live_busy_hero_ids()
+                    self._used_pets = await self.get_live_busy_pet_ids()
+                    return True
 
-        sec = int(wait_seconds) if (wait_seconds is not None and wait_seconds > 0) else random.randint(120, 150)
-        self.log.info(
-            f"⏳ [انتظار الفيالق] جميع الفيالق مشغولة — الانتظار {sec} ثانية لإتاحة تفريغ فيلق {context_desc}..."
-        )
-        await asyncio.sleep(sec)
+            rem_total = self.get_remaining_seconds()
+            if rem_total <= 2.0:
+                break
 
-        if self.is_time_expired():
-            self.log.warning("⏱️ [انتهاء المهلة] انتهت مهلة الـ 20 دقيقة المخصصة أثناء انتظار عودة الفيالق.")
-            return False
+            cur_act = await self.get_active_marches_count()
+            max_cap = await self.get_max_marches_capacity(allow_network=False)
+            self._max_castle_queues = max_cap
 
-        self.log.info(f"✅ [اكتمال الانتظار] انتهت مدة الانتظار ({sec} ثانية) {context_desc} — متابعة التنفيذ الآن.")
-        return True
+            min_any_rem, min_ret_rem, timed_cnt = self._get_nearest_queue_remaining_seconds()
+            if cur_act >= max_cap and timed_cnt >= cur_act and min_any_rem is not None and min_any_rem > rem_total + 15.0:
+                mins_left = int(min_any_rem // 60)
+                self.log.info(
+                    f"⏭️ [تخطي الانتظار الذكي] أقرب فيلق سيتفرغ بعد {mins_left} دقيقة، وهو يتجاوز المهلة المتبقية ({int(rem_total)}ث) {context_desc}."
+                )
+                return False
 
-    async def get_active_gather_resource_types(self) -> Set[int]:
+            base_sec = int(wait_seconds) if (wait_seconds is not None and wait_seconds > 0) else random.randint(120, 150)
+            if min_ret_rem is not None and 0 < min_ret_rem < base_sec:
+                base_sec = max(3, int(min_ret_rem) + 2)
+            sec = min(base_sec, max(1, int(rem_total)))
+
+            self.log.info(
+                f"⏳ [انتظار الفيالق ({cur_act}/{max_cap})] جميع الفيالق مشغولة — الانتظار {sec} ثانية لإتاحة تفريغ فيلق {context_desc}..."
+            )
+            await asyncio.sleep(sec)
+
+            if self.is_time_expired():
+                break
+
+            avail_after = await self.get_available_marches_count()
+            if avail_after > 0:
+                self._busy_heroes = await self.get_live_busy_hero_ids()
+                self._used_pets = await self.get_live_busy_pet_ids()
+                self.log.info(
+                    f"✅ [شغور فيلق] توفر {avail_after} فيلق شاغر بالذاكرة الحية {context_desc} — متابعة التنفيذ الآن."
+                )
+                return True
+
+            caused_by_queue_full = True
+
+        self.log.warning("⏱️ [انتهاء المهلة] انتهت مهلة الـ 20 دقيقة المخصصة أثناء انتظار تفريغ فيلق شاغر.")
+        return False
+
+    async def get_active_gather_resource_types(self, force_sync: bool = False) -> Set[int]:
         """
-        فحص الفيالق النشطة بالخارج وتحديد أنواع الموارد التي توجد لها مسيرات جمع قائمة حالياً
-        (2=قمح, 3=خشب, 4=حديد, 5=فضة, 1=ذهب):
-          - يطلب تحديثاً فورياً لطوابير المسيرات من السيرفر (CMD 1007/1000).
-          - يفحص بيانات الهدف (to) ونقطة الانطلاق (from) وكود المورد (subMapType و resourceType).
-          - يتيح تخطي إرسال مسيرة مكررة لنفس المورد إذا كانت هناك مسيرة تجمعه حالياً ولم تعد بعد.
+        فحص أنواع الموارد التي توجد لها مسيرات جمع قائمة حالياً لقلعة هذا الحساب:
+        تفويض مباشر للدالة الموحدة في BaseTask المعتمدة كلياً على الذاكرة الحية (LiveMemoryEngine)
+        لمنع قراءة cached_packets الشبحية ومنع الخلط مع مسيرات أعضاء التحالف.
         """
-        active_res_types: Set[int] = set()
-        await self._sync_queues_if_needed()
-
-        all_queue_data = []
-        if getattr(self.conn, 'local_queues', None):
-            all_queue_data.extend(self.conn.local_queues)
-        for p in self.conn.cached_packets.values():
-            if isinstance(p, dict):
-                d = p.get('data', {})
-                if isinstance(d, dict) and d.get('notifyID') == 'NOTIFY_LOCAL_QUEUE_SYNC':
-                    nd = d.get('notifyData', [])
-                    if isinstance(nd, list):
-                        all_queue_data.extend(nd)
-
-        for item in all_queue_data:
-            q_list = item.get('data', []) if isinstance(item, dict) else (item if isinstance(item, list) else [])
-            for q in q_list:
-                if not isinstance(q, dict):
-                    continue
-                # مسيرة نشطة (0=حشد بتجمع القلعة, 1=متجهة, 2=تجمع بالحقل, 3=عائدة, 4=مرابطة, 7=حشد منطلق)
-                if q.get('status') not in (0, 1, 2, 3, 4, 7):
-                    continue
-
-                res_sub_type = None
-
-                # 1. فحص الهدف (to)
-                to_info = q.get('to', {})
-                if isinstance(to_info, dict):
-                    if to_info.get('mapType') == 5:
-                        res_sub_type = to_info.get('subMapType')
-                    if not res_sub_type and to_info.get('id'):
-                        parts = str(to_info.get('id')).split('-')
-                        if len(parts) >= 4 and parts[2] == '5' and parts[3].isdigit():
-                            res_sub_type = int(parts[3])
-
-                # 2. فحص نقطة الانطلاق (from) في حال كانت المسيرة في طريق العودة للقلعة
-                if not res_sub_type:
-                    from_info = q.get('from', {})
-                    if isinstance(from_info, dict):
-                        if from_info.get('mapType') == 5:
-                            res_sub_type = from_info.get('subMapType')
-                        if not res_sub_type and from_info.get('id'):
-                            parts = str(from_info.get('id')).split('-')
-                            if len(parts) >= 4 and parts[2] == '5' and parts[3].isdigit():
-                                res_sub_type = int(parts[3])
-
-                # 3. فحص كود المورد في data (resourceType)
-                if not res_sub_type:
-                    data_obj = q.get('data', {})
-                    if isinstance(data_obj, dict):
-                        res_code = data_obj.get('resourceType')
-                        if res_code:
-                            code_to_sub = {1001: 1, 1002: 2, 1003: 3, 1004: 4, 1005: 5}
-                            res_sub_type = code_to_sub.get(int(res_code))
-
-                if res_sub_type and int(res_sub_type) in (1, 2, 3, 4, 5):
-                    active_res_types.add(int(res_sub_type))
-
-        return active_res_types
+        return await super().get_active_gather_resource_types(force_sync=force_sync)
 
     async def ensure_army_or_wait(
         self, 
@@ -422,14 +351,7 @@ class MarchManagerTask(BaseTask):
     ) -> bool:
         """
         التحقق الذكي من توفر الجيش بالقلعة أو الانتظار لعودته من المسيرات:
-          - عند الفحص المسبق (is_retry=False):
-            إذا كانت قوات القلعة >= الحد الأدنى، يعيد True فوراً (جاهزية تامة).
-          - عند إعادة المحاولة بعد فشل المهمة بنقص القوات (is_retry=True أو سياق "متابعة"):
-            القوات الحالية بالقلعة أثبتت التجربة أنها غير كافية، فلا يُعاد True إلا بعد عودة قوات جديدة من الخارج!
-          - إذا كانت هناك مسيرات نشطة بالخارج (active_marches > 0):
-            تُطبق الحالة 1 بالانتظار دقيقتين (120 ثانية) لعودة الفيالق، وتتكرر حتى عودة قوات أو انتهاء مهلة الـ 20 دقيقة.
-          - إذا كانت المسيرات بالخارج = 0 (جميع الفيالق داخل القلعة):
-            تُطبق الحالة 3 (انعدام القوات كلياً) ويعيد False للخروج الفوري لتجنب التكرار العبثي.
+          - يفحص statusEndTime/endTime من local_queues لتفادي التجميد 20 دقيقة عند وجود مسيرات جمع طويلة المدى فقط.
         """
         if min_needed is None:
             min_needed = 50 if any(k in context_desc for k in ("جمع", "أطلال", "نقل")) else MIN_ATTACK_ARMY_COUNT
@@ -453,12 +375,26 @@ class MarchManagerTask(BaseTask):
                 active_marches = await self.get_active_marches_count()
 
             if active_marches > 0:
+                rem_total = self.get_remaining_seconds()
+                if rem_total <= 2.0:
+                    break
+                min_any_rem, min_ret_rem, timed_cnt = self._get_nearest_queue_remaining_seconds()
+                if timed_cnt >= active_marches and min_any_rem is not None and min_any_rem > rem_total + 15.0:
+                    mins_left = int(min_any_rem // 60)
+                    self.log.info(
+                        f"⏭️ [تخطي انتظار الجيش] أقرب مسيرة بالخارج ستعود بعد {mins_left} دقيقة، مما يتجاوز المهلة المتبقية ({int(rem_total)}ث) {context_desc}."
+                    )
+                    return False
+
                 wait_cycle += 1
                 wait_sec = random.randint(115, 128)
+                if min_ret_rem is not None and 0 < min_ret_rem < wait_sec:
+                    wait_sec = max(3, int(min_ret_rem) + 2)
+                wait_sec = min(wait_sec, max(1, int(rem_total)))
                 self.log.info(
                     f"⏳ [الحالة 1: نقص القوات / مسيرات بالخارج ({active_marches} مسيرة نشطة)] "
                     f"القوات بالقلعة غير كافية حالياً ({initial_troops}) — "
-                    f"انتظار قرابة دقيقتين ({wait_sec} ثانية) لعودة الجيش {context_desc} [دورة {wait_cycle}]..."
+                    f"انتظار ({wait_sec} ثانية) لعودة الجيش {context_desc} [دورة {wait_cycle}]..."
                 )
                 await asyncio.sleep(wait_sec)
                 await self._refresh_merit_data()
@@ -466,7 +402,7 @@ class MarchManagerTask(BaseTask):
                 if self.is_time_expired():
                     break
 
-                # فحص هل عاد جيش بعد انتهاء الدقيقتين انتظار
+                # فحص هل عاد جيش بعد انتهاء فترة الانتظار
                 current_troops = await self.get_total_available_castle_army()
                 current_active = await self.get_active_marches_count()
 
@@ -481,8 +417,8 @@ class MarchManagerTask(BaseTask):
                     return True
                 else:
                     self.log.info(
-                        f"⏳ [الجيش لا يزال بالخارج] لم تعد أي قوات كافية بعد خلال الدقيقتين الماضيتين "
-                        f"(مسيرات نشطة: {current_active} | قوات بالقلعة: {current_troops}) — مواصلة دورة انتظار دقيقتين أخرى..."
+                        f"⏳ [الجيش لا يزال بالخارج] لم تعد أي قوات كافية بعد "
+                        f"(مسيرات نشطة: {current_active} | قوات بالقلعة: {current_troops}) — مواصلة دورة انتظار أخرى..."
                     )
             else:
                 self.log.warning(
@@ -553,16 +489,20 @@ class MarchManagerTask(BaseTask):
             self.log.warning(f"⏭️ تخطي: وحش ابرا (إحداثيات غير محددة)")
             return {"status": "skipped", "reason": "invalid_coords"}
 
-        # فحص مسبق لطاقة اللورد (الحالة 6)
-        lord_stamina = self._get_lord_stamina()
-        if lord_stamina < 10:
-            self.log.warning(f"🛑 [أولوية 0: Abra] طاقة اللورد ({lord_stamina}) غير كافية للهجوم.")
-            return {"status": "stamina_empty", "stamina": lord_stamina}
+        # وحش الذهب Abra لا يستهلك طاقة (worldDispatchArmyView_dec.lua:1964) — لا نحجب الهجوم بانخفاض الطاقة
 
         # فحص مسبق لتوفر القوات بالقلعة (الحالة 3)
         has_army = await self.ensure_army_or_wait("لهجوم وحش الذهب Abra")
         if not has_army:
             return {"status": "critical_no_army"}
+
+        if await self.get_available_marches_count() <= 0:
+            has_free_queue = await self.wait_for_free_queue("لهجوم وحش الذهب Abra", caused_by_queue_full=False)
+            if not has_free_queue:
+                return {"status": "timeout_or_no_queue"}
+
+        self._max_castle_queues = await self.get_max_marches_capacity()
+        self._busy_heroes = await self.get_live_busy_hero_ids()
 
         # دمج تشكيلة القتال المشتركة إن لم تكن محددة
         task_cfg = dict(abra_cfg)
@@ -570,7 +510,10 @@ class MarchManagerTask(BaseTask):
         if "formation_id" not in task_cfg and "formation" not in task_cfg:
             task_cfg["formation_id"] = shared_form
 
+        task_cfg["max_queues"] = self._max_castle_queues
         task_cfg["busy_heroes"] = list(self._busy_heroes)
+        if self.start_time > 0:
+            task_cfg["deadline_ts"] = self.start_time + self.max_duration_seconds
 
         self.log.info(f"🐉 [وحش الذهب] بدء الهجوم على Abra عند ({target_x}, {target_y})")
         abra_task = AbraTask(self.conn, task_cfg)
@@ -585,7 +528,7 @@ class MarchManagerTask(BaseTask):
         if ret_status == "critical_no_army":
             return {"status": "critical_no_army"}
         if ret_status == "stamina_empty":
-            return {"status": "stamina_empty", "stamina": task_data.get("stamina", lord_stamina)}
+            return {"status": "stamina_empty", "stamina": task_data.get("stamina", self._get_lord_stamina())}
 
         return {
             "status": ret_status,
@@ -631,23 +574,31 @@ class MarchManagerTask(BaseTask):
             self.log.info("⏭️ تخطي: غزاة الهيبة (مكتملة)")
             return {"status": "already_done", "c_num": q_info["c_num"]}
 
-        # حساب عدد الهجمات المتبقية لإنجاز المهمة بدقة
+        # حساب عدد الهجمات المتبقية لإنجاز المهمة بدقة (dailyTime = 5)
         needed = int(cfg.get("count", 5))
-        if q_info.get("found") and q_info.get("remaining", 0) > 0:
-            needed = q_info["remaining"]
+        rem_rounds = q_info.get("remaining_rounds", q_info.get("remaining", 0))
+        if q_info.get("found") and rem_rounds > 0:
+            needed = int(rem_rounds)
 
         self.log.info(f"👾 [غزاة الهيبة] بدء الهجوم (متبقي: {needed} هجمة)")
 
-        # فحص مسبق لطاقة اللورد (Stamina) لتجنب أخطاء 8032 والمحاولات غير المجدية
+        # فحص مسبق لطاقة اللورد (HP_MIN_MONSTER_CHEST = 5 للغزاة الفردي)
         lord_stamina = self._get_lord_stamina()
-        if lord_stamina < 10:
-            self.log.warning(f"🛑 [أولوية 1: غزاة الهيبة] طاقة اللورد الحالية ({lord_stamina}) غير كافية لمسيرات الهجوم (مطلوب 10 على الأقل) — الانتقال للأولوية التالية.")
+        if lord_stamina < 5:
+            self.log.warning(f"🛑 [أولوية 1: غزاة الهيبة] طاقة اللورد الحالية ({lord_stamina}) غير كافية لمسيرات الغزاة (مطلوب 5 على الأقل) — الانتقال للأولوية التالية.")
             return {"status": "stamina_empty", "stamina": lord_stamina}
 
         # فحص مسبق ذكي للجيش بالقلعة (التمييز بين مسيرات بالخارج وبين انعدام كلي)
         has_army = await self.ensure_army_or_wait("لهجوم غزاة الهيبة")
         if not has_army:
             return {"status": "critical_no_army"}
+
+        if await self.get_available_marches_count() <= 0:
+            has_free_queue = await self.wait_for_free_queue("لهجوم غزاة الهيبة", caused_by_queue_full=False)
+            if not has_free_queue:
+                return {"status": "timeout_or_no_queue"}
+
+        self._busy_heroes = await self.get_live_busy_hero_ids()
 
         # حساب دورات الانتظار المتاحة لطوابير الفيالق ضمن مهلة الـ 20 دقيقة (الحالة 1: انتظار دقيقتين = 120 ثانية)
         rem_seconds = self.get_remaining_seconds()
@@ -662,7 +613,7 @@ class MarchManagerTask(BaseTask):
             "formation_id": int(cfg.get("formation_id", 1)),
             "search_range": int(cfg.get("search_range", 80)),
             "wait_for_queue": True,          # الحالة 1: الانتظار عند امتلاء الفيالق
-            "wait_interval": 165.0,          # انتظار قرابة دقيقتين ونصف إلى 3 دقائق (165 ثانية)
+            "wait_interval": 120.0,          # انتظار دقيقتين مطابق لحساب الدورات
             "max_wait_cycles": max_wait_cycles,
             "troops_count": int(cfg.get("troops_count", 0)),
             "busy_heroes": list(self._busy_heroes),
@@ -745,21 +696,29 @@ class MarchManagerTask(BaseTask):
 
         # مهمة المعقل باللعبة تتطلب مرتين كحد أقصى (وليس 5)
         needed = 2
-        if q_info.get("found") and q_info.get("remaining", 0) > 0:
-            needed = min(2, q_info["remaining"])
+        rem_rounds = q_info.get("remaining_rounds", q_info.get("remaining", 0))
+        if q_info.get("found") and rem_rounds > 0:
+            needed = min(2, int(rem_rounds))
 
         self.log.info(f"🏰 [معقل الهيبة] بدء الهجوم (متبقي: {needed} هجمة)")
 
-        # فحص مسبق لطاقة اللورد (Stamina)
+        # فحص مسبق لطاقة اللورد (HP_MIN_BOSS = 20 للمعقل في worldDispatchArmyView_dec.lua:1012)
         lord_stamina = self._get_lord_stamina()
-        if lord_stamina < 10:
-            self.log.warning(f"🛑 [أولوية 2: معقل الهيبة] طاقة اللورد الحالية ({lord_stamina}) غير كافية لمسيرات المعقل (مطلوب 10 على الأقل) — الانتقال للأولوية التالية.")
+        if lord_stamina < 20:
+            self.log.warning(f"🛑 [أولوية 2: معقل الهيبة] طاقة اللورد الحالية ({lord_stamina}) غير كافية لمسيرات المعقل (مطلوب 20 على الأقل) — الانتقال للأولوية التالية.")
             return {"status": "stamina_empty", "stamina": lord_stamina}
 
         # فحص مسبق ذكي للجيش بالقلعة (التمييز بين مسيرات بالخارج وبين انعدام كلي)
         has_army = await self.ensure_army_or_wait("لهجوم معقل الهيبة")
         if not has_army:
             return {"status": "critical_no_army"}
+
+        if await self.get_available_marches_count() <= 0:
+            has_free_queue = await self.wait_for_free_queue("لهجوم معقل الهيبة", caused_by_queue_full=False)
+            if not has_free_queue:
+                return {"status": "timeout_or_no_queue"}
+
+        self._busy_heroes = await self.get_live_busy_hero_ids()
 
         rem_seconds = self.get_remaining_seconds()
         max_wait_cycles = max(1, int(rem_seconds // 120))
@@ -772,7 +731,7 @@ class MarchManagerTask(BaseTask):
             "formation_id": int(cfg.get("formation_id", 1)),
             "search_range": int(cfg.get("search_range", 80)),
             "wait_for_queue": True,          # الحالة 1: الانتظار عند امتلاء الفيالق
-            "wait_interval": 165.0,          # انتظار قرابة دقيقتين ونصف إلى 3 دقائق (165 ثانية)
+            "wait_interval": 120.0,          # انتظار دقيقتين مطابق لحساب الدورات
             "max_wait_cycles": max_wait_cycles,
             "troops_count": int(cfg.get("troops_count", 30000)),
             "busy_heroes": list(self._busy_heroes),
@@ -844,8 +803,8 @@ class MarchManagerTask(BaseTask):
         await self._refresh_merit_data()
 
         merit_lv = self.get_merit_level()
-        if merit_lv < 6:
-            self.log.info(f"⏭️ تخطي: جمع موارد الهيبة (هيبة {merit_lv}<6)")
+        if merit_lv < 5:
+            self.log.info(f"⏭️ تخطي: جمع موارد الهيبة (هيبة {merit_lv}<5)")
             return {"status": "skipped", "reason": "merit_level_too_low", "merit_level": merit_lv}
 
         # فحص الفيالق النشطة بالخارج للتأكد من عدم وجود مسيرة جمع قائمة لأي مورد
@@ -853,6 +812,8 @@ class MarchManagerTask(BaseTask):
 
         uncompleted = []
         for item in PRESTIGE_GATHER_RESOURCES:
+            if merit_lv < int(item.get("unlock_lv", 6)):
+                continue
             q_info = self.get_quest_info(item["quest_id"])
             if q_info.get("is_done"):
                 pass
@@ -899,13 +860,12 @@ class MarchManagerTask(BaseTask):
             # محاولة إرسال مسيرة جمع عادية واحدة بحمولة الحقل كاملة مع معالجة الحالات
             consecutive_errs = 0
             while not self.is_time_expired():
-                # فحص مسبق: إذا كان سقف الفيالق معروفاً وكل الفيالق مشغولة بالخارج حالياً، ننتظر تفريغ فيلق أولاً
-                if getattr(self, '_max_castle_queues', 0) > 0:
-                    cur_act = await self.get_active_marches_count()
-                    if cur_act >= self._max_castle_queues:
-                        has_free_queue = await self.wait_for_free_queue(f"لجمع {item['name']}", caused_by_queue_full=False)
-                        if not has_free_queue:
-                            return {"status": "timeout_or_no_queue"}
+                # فحص صارم بالذاكرة الحية قبل تشغيل مهمة الجمع لمنع كود 8004
+                if await self.get_available_marches_count() <= 0:
+                    has_free_queue = await self.wait_for_free_queue(f"لجمع {item['name']}", caused_by_queue_full=False)
+                    if not has_free_queue:
+                        return {"status": "timeout_or_no_queue"}
+                self._busy_heroes = await self.get_live_busy_hero_ids()
 
                 gather_cfg = {
                     "res_type": item["res_type"],
@@ -1014,16 +974,15 @@ class MarchManagerTask(BaseTask):
             if remaining_needed <= 0:
                 break
 
-            # فحص مسبق لامتلاء الفيالق (الحالة 1 الخاصة بالمنسق)
-            if getattr(self, '_max_castle_queues', 0) > 0:
-                cur_act = await self.get_active_marches_count()
-                if cur_act >= self._max_castle_queues:
-                    has_free_queue = await self.wait_for_free_queue("لنقل الموارد", caused_by_queue_full=False)
-                    if not has_free_queue:
-                        break
-                free_queues = max(1, self._max_castle_queues - cur_act)
-            else:
-                free_queues = remaining_needed
+            # فحص صارم بالذاكرة الحية لعدد الفيالق الشاغرة فعلياً قبل إرسال دفعة النقل
+            free_queues = await self.get_available_marches_count()
+            if free_queues <= 0:
+                has_free_queue = await self.wait_for_free_queue("لنقل الموارد", caused_by_queue_full=False)
+                if not has_free_queue:
+                    break
+                free_queues = await self.get_available_marches_count()
+                if free_queues <= 0:
+                    continue
 
             # تمرير الفيالق الشاغرة دفعة واحدة للمهمة لتفحص مرة واحدة فقط
             batch_size = min(free_queues, remaining_needed)
@@ -1098,13 +1057,12 @@ class MarchManagerTask(BaseTask):
             return {"status": "critical_no_army"}
 
         while not self.is_time_expired():
-            # فحص امتلاء الفيالق مسبقاً
-            if getattr(self, '_max_castle_queues', 0) > 0:
-                cur_act = await self.get_active_marches_count()
-                if cur_act >= self._max_castle_queues:
-                    has_free_queue = await self.wait_for_free_queue("لاستكشاف الأطلال", caused_by_queue_full=False)
-                    if not has_free_queue:
-                        return {"status": "timeout_or_no_queue"}
+            # فحص امتلاء الفيالق والأبطال المشغولين مسبقاً بالذاكرة الحية
+            if await self.get_available_marches_count() <= 0:
+                has_free_queue = await self.wait_for_free_queue("لاستكشاف الأطلال", caused_by_queue_full=False)
+                if not has_free_queue:
+                    return {"status": "timeout_or_no_queue"}
+            self._busy_heroes = await self.get_live_busy_hero_ids()
 
             ruins_cfg = dict(cfg)
             ruins_cfg["max_marches"] = 1  # إجبار البوت على إرسال مسيرة واحدة فقط
@@ -1115,9 +1073,16 @@ class MarchManagerTask(BaseTask):
             res = await ruins_task.run()
             self._busy_heroes.update(getattr(ruins_task, '_busy', set()))
 
-            # 3. معالجة النتيجة
+            # 3. معالجة النتيجة (مع التمييز الدقيق لحالة امتلاء الطوابير في TaskResult.queue_full)
+            res_data = getattr(res, "data", {}) if (res is not None and isinstance(getattr(res, "data", None), dict)) else {}
+            if res_data.get("reason") == "queue_full" or res_data.get("queue_full"):
+                has_free_queue = await self.wait_for_free_queue("لاستكشاف الأطلال", caused_by_queue_full=True)
+                if not has_free_queue:
+                    return {"status": "timeout_or_no_queue"}
+                continue
+
             if res.success:
-                if res.data and res.data.get("already_active"):
+                if res_data.get("already_active"):
                     self.log.info("🏛️ [أولوية 5] توجد مسيرة استكشاف أطلال نشطة بالخارج بالفعل — سيتم التخطي والانتقال للأولوية التالية مباشرة.")
                     return {"status": "already_active"}
                 self.log.info("✅ [أولوية 5] تم إرسال مسيرة استكشاف الأطلال بنجاح! سيتم الانتقال للأولوية التالية.")
@@ -1146,12 +1111,17 @@ class MarchManagerTask(BaseTask):
             self.log.info("⏭️ تخطي: القتال الشامل (غير مفعل)")
             return {"status": "skipped", "reason": "disabled"}
 
-        choice = str(cfg.get("choice", "elf")).strip().lower()
+        choice = str(cfg.get("choice", "invaders")).strip().lower()
+        if choice == "elf":
+            # مهمة العفريت معزولة جذرياً عن march_manager (القاعدة 7)
+            self.log.info("ℹ️ [أولوية 6] تخطي: العفريت مستقل عن مدير المسيرات.")
+            return {"status": "skipped", "reason": "elf_decoupled"}
+
+        min_required_stamina = 20 if choice in ("rebels", "35") else 5
         self.log.info(f"⚔️ [القتال الشامل] بدء الهجوم على ({choice})")
 
-        # 1. فحص مسبق لطاقة اللورد
+        # 1. فحص مسبق لطاقة اللورد (5 للغزاة، 20 للمتمردين)
         lord_stamina = self._get_lord_stamina()
-        min_required_stamina = 10
         if lord_stamina < min_required_stamina:
             self.log.warning(f"🛑 [أولوية 6] طاقة اللورد الحالية ({lord_stamina}) غير كافية لقتال {choice} (المطلوب {min_required_stamina}) — الانتقال للأولوية التالية فوراً.")
             return {"status": "stamina_empty", "stamina": lord_stamina}
@@ -1163,35 +1133,38 @@ class MarchManagerTask(BaseTask):
 
         total_sent = 0
         consecutive_errors = 0
+        sub_cfg = self.config.get(choice, {}) if isinstance(self.config.get(choice), dict) else {}
+        target_max_lv = int(sub_cfg.get("level") or cfg.get("level") or (5 if choice in ("rebels", "35") else 30))
 
         # 3. حلقة الهجوم المستمر حتى نفاذ الطاقة أو اكتمال المهمة
         while not self.is_time_expired():
-            # فحص امتلاء الفيالق مسبقاً (الحالة 1 للمنسق)
-            if getattr(self, '_max_castle_queues', 0) > 0:
-                cur_act = await self.get_active_marches_count()
-                if cur_act >= self._max_castle_queues:
-                    has_free_queue = await self.wait_for_free_queue(f"لقتال {choice}", caused_by_queue_full=False)
-                    if not has_free_queue:
-                        return {"status": "timeout_or_no_queue", "sent": total_sent}
+            if self._get_lord_stamina() < min_required_stamina:
+                self.log.warning(f"🛑 [أولوية 6] نفدت طاقة اللورد عن الحد الأدنى ({min_required_stamina}) — الانتقال للأولوية التالية.")
+                break
 
-            # توجيه الدفة: (غزاة/متمردين) — العفريت محذوف
-            if choice == "elf":
-                # مهمة العفريت تمت إزالتها — تخطي فوري
-                self.log.info("ℹ️ [أولوية 6] مهمة العفريت (elf) غير متاحة — الانتقال للأولوية التالية.")
-                return {"status": "skipped", "reason": "elf_removed"}
-            else:
-                combat_cfg = {
-                    "monster_type": choice,
-                    "max_marches": 15,
-                    "min_lv": 1,
-                    "max_lv": int(cfg.get("level", 35)),
-                    "formation_id": int(cfg.get("formation_id", 1)),
-                    "search_range": 120,
-                    "wait_for_queue": False,  # تم التعطيل لأن المنسق هو من ينتظر
-                    "troops_count": int(cfg.get("troops_count", 0)),
-                    "busy_heroes": list(self._busy_heroes),
-                }
-                combat_task = MonsterTask(self.conn, combat_cfg)
+            # فحص امتلاء الفيالق مسبقاً بالذاكرة الحية (الحالة 1 للمنسق)
+            free_queues = await self.get_available_marches_count()
+            if free_queues <= 0:
+                has_free_queue = await self.wait_for_free_queue(f"لقتال {choice}", caused_by_queue_full=False)
+                if not has_free_queue:
+                    return {"status": "timeout_or_no_queue", "sent": total_sent}
+                free_queues = await self.get_available_marches_count()
+                if free_queues <= 0:
+                    continue
+
+            self._busy_heroes = await self.get_live_busy_hero_ids()
+            combat_cfg = {
+                "monster_type": choice,
+                "max_marches": min(15, free_queues),
+                "min_lv": 1,
+                "max_lv": target_max_lv,
+                "formation_id": int(sub_cfg.get("formation_id") or cfg.get("formation_id", 1)),
+                "search_range": 120,
+                "wait_for_queue": False,  # تم التعطيل لأن المنسق هو من ينتظر
+                "troops_count": int(cfg.get("troops_count", 0)),
+                "busy_heroes": list(self._busy_heroes),
+            }
+            combat_task = MonsterTask(self.conn, combat_cfg)
 
             self._forward_subtask_logs(combat_task)
             
@@ -1287,16 +1260,23 @@ class MarchManagerTask(BaseTask):
         target_lv = int(cfg.get("level", 30))
         self.log.info(f"🏰 [المعاقل] بدء الهجوم على المعاقل (مطلوب: {needed} | لفل: {target_lv})")
 
-        # 1. فحص مسبق لطاقة اللورد (Stamina)
+        # 1. فحص مسبق لطاقة اللورد (HP_MIN_BOSS = 20 للمعاقل)
         lord_stamina = self._get_lord_stamina()
-        if lord_stamina < 10:
-            self.log.warning(f"🛑 [أولوية 7: المعاقل] طاقة اللورد الحالية ({lord_stamina}) غير كافية (مطلوب 10 على الأقل) — الانتقال للأولوية التالية.")
+        if lord_stamina < 20:
+            self.log.warning(f"🛑 [أولوية 7: المعاقل] طاقة اللورد الحالية ({lord_stamina}) غير كافية (مطلوب 20 على الأقل) — الانتقال للأولوية التالية.")
             return {"status": "stamina_empty", "stamina": lord_stamina}
 
         # 2. فحص مسبق ذكي للجيش بالقلعة
         has_army = await self.ensure_army_or_wait("لهجوم المعاقل العامة")
         if not has_army:
             return {"status": "critical_no_army"}
+
+        if await self.get_available_marches_count() <= 0:
+            has_free_queue = await self.wait_for_free_queue("لهجوم المعاقل العامة", caused_by_queue_full=False)
+            if not has_free_queue:
+                return {"status": "timeout_or_no_queue"}
+
+        self._busy_heroes = await self.get_live_busy_hero_ids()
 
         rem_seconds = self.get_remaining_seconds()
         max_wait_cycles = max(1, int(rem_seconds // 120))
@@ -1309,7 +1289,7 @@ class MarchManagerTask(BaseTask):
             "formation_id": int(cfg.get("formation_id", 1)),
             "search_range": int(cfg.get("search_range", 100)),
             "wait_for_queue": True,          # نترك للمهمة مهمة الانتظار الذكي عند الامتلاء
-            "wait_interval": 165.0,          # انتظار قرابة دقيقتين ونصف إلى 3 دقائق (165 ثانية)
+            "wait_interval": 120.0,          # انتظار دقيقتين مطابق لحساب الدورات
             "max_wait_cycles": max_wait_cycles,
             "troops_count": int(cfg.get("troops_count", 50000)),
             "busy_heroes": list(self._busy_heroes),
@@ -1371,6 +1351,14 @@ class MarchManagerTask(BaseTask):
         total_sent = 0
 
         while not self.is_time_expired():
+            # فحص مسبق بالذاكرة الحية: عند امتلاء الفيالق يتم تجاوز أولوية جمع الذهب فوراً دون مسح أو إرسال فاشل
+            free_queues = await self.get_available_marches_count()
+            if free_queues <= 0:
+                self.log.info("⏭️ [أولوية 8: تجاوز جمع الذهب] جميع الفيالق ممتلئة بالذاكرة الحية — تجاوز جمع الذهب بدون انتظار.")
+                break
+
+            self._busy_heroes = await self.get_live_busy_hero_ids()
+
             # 2. تجهيز الإعدادات لتشغيل المهمة
             gold_cfg = dict(cfg)
             gold_cfg["busy_heroes"] = list(self._busy_heroes)
@@ -1378,9 +1366,9 @@ class MarchManagerTask(BaseTask):
                 rem = requested_marches - total_sent
                 if rem <= 0:
                     break  # اكتمل العدد المطلوب
-                gold_cfg["max_marches"] = rem
+                gold_cfg["max_marches"] = min(rem, free_queues)
             else:
-                gold_cfg["max_marches"] = 0  # 0 تعني استغلال كافة الفيالق
+                gold_cfg["max_marches"] = free_queues
 
             # 3. تشغيل المهمة الفرعية
             gold_task = GoldGatherTask(self.conn, gold_cfg)
@@ -1492,12 +1480,18 @@ class MarchManagerTask(BaseTask):
         total_sent = 0
 
         while not self.is_time_expired():
-            # فحص امتلاء الفيالق مسبقاً
+            # فحص امتلاء الفيالق مسبقاً بالذاكرة الحية لمنع المسح الزائد ومنع كود 8004
+            free_queues = await self.get_available_marches_count()
+            if free_queues <= 0:
+                self.log.info(f"⏭️ [أولوية 9: تجاوز الجمع] جميع الفيالق ممتلئة بالذاكرة الحية — تجاوز جمع {res_name} بدون انتظار.")
+                break
+
+            self._busy_heroes = await self.get_live_busy_hero_ids()
 
             gather_cfg = {
                 "res_type": res_type,
                 "level": target_lv,
-                "max_marches": 6, # المنسق يرسلها حبة حبة ليسيطر على الطوابير بذكاء
+                "max_marches": free_queues,
                 "search_range": 100,
                 "busy_heroes": list(self._busy_heroes),
                 "used_pets": list(self._used_pets),
@@ -1571,7 +1565,10 @@ class MarchManagerTask(BaseTask):
     async def run(self) -> TaskResult:
         """تشغيل منسق الفيالق والمسيرات المركزي عبر استدعاء المهام المتخصصة بالترتيب."""
         self.log.debug(f"🎖️ [منسق المسيرات] بدء التنسيق")
-        self.start_time = time.time() 
+        self.start_time = time.time()
+        self._max_castle_queues = await self.get_max_marches_capacity()
+        self._busy_heroes = await self.get_live_busy_hero_ids()
+        self._used_pets = await self.get_live_busy_pet_ids()
 
         pipeline_results: Dict[str, Any] = {}
 

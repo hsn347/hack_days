@@ -18,6 +18,9 @@ from .proxy_manager import (
     get_castle_proxy,
     set_castle_proxy,
     reload_proxies,
+    unbind_all_castles,
+    unbind_user_castles,
+    get_bound_users_summary,
 )
 
 __all__ = [
@@ -36,4 +39,7 @@ __all__ = [
     "get_castle_proxy",
     "set_castle_proxy",
     "reload_proxies",
+    "unbind_all_castles",
+    "unbind_user_castles",
+    "get_bound_users_summary",
 ]

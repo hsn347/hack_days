@@ -1230,7 +1230,8 @@ export function TaskTabContent({
           combat: { 
             ...mm.combat, 
             enabled: true, 
-            choice: choice || mm.combat?.choice
+            choice: choice || mm.combat?.choice,
+            level: choice === 'rebels' ? (mm.rebels?.level ?? 5) : (mm.invaders?.level ?? 30)
           },
           invaders: { ...mm.invaders, enabled: choice === 'invaders' },
           rebels:   { ...mm.rebels,   enabled: choice === 'rebels'   },
@@ -1488,20 +1489,23 @@ export function TaskTabContent({
                 {[
                   { s: 900,   labelKey: 'tasks.easy',   subKey: 'tasks.min15' },
                   { s: 3600,  labelKey: 'tasks.normal', subKey: 'tasks.hour1' },
-                  { s: 7200,  labelKey: 'tasks.medium', subKey: 'tasks.hours4' },
-                  { s: 43200, labelKey: 'tasks.hard',   subKey: 'tasks.hours8' },
-                ].map(opt => (
+                  { s: 14400, labelKey: 'tasks.medium', subKey: 'tasks.hours4' },
+                  { s: 28800, labelKey: 'tasks.hard',   subKey: 'tasks.hours8' },
+                ].map(opt => {
+                  const curExploreTime = mm.ruins.explore_time === 7200 ? 14400 : mm.ruins.explore_time === 43200 ? 28800 : mm.ruins.explore_time
+                  const isSelected = curExploreTime === opt.s
+                  return (
                   <button
                     key={opt.s}
                     type="button"
-                    className={clsx('task-duration-btn', mm.ruins.explore_time === opt.s ? 'selected' : 'unselected')}
+                    className={clsx('task-duration-btn', isSelected ? 'selected' : 'unselected')}
                     onClick={() => update('march_manager', { enabled: true, ruins: { ...mm.ruins, explore_time: opt.s } })}
                     style={{
                       flex: '1 1 0', padding: '5px 3px', borderRadius: '6px',
-                      border: mm.ruins.explore_time === opt.s ? '1.5px solid rgba(34,197,94,0.6)' : '1px solid rgba(255,255,255,0.10)',
-                      background: mm.ruins.explore_time === opt.s ? 'rgba(16,185,129,0.12)' : 'rgba(255,255,255,0.04)',
-                      color: mm.ruins.explore_time === opt.s ? '#6ee7b7' : '#9ca3af',
-                      fontSize: '11px', fontWeight: mm.ruins.explore_time === opt.s ? 600 : 400,
+                      border: isSelected ? '1.5px solid rgba(34,197,94,0.6)' : '1px solid rgba(255,255,255,0.10)',
+                      background: isSelected ? 'rgba(16,185,129,0.12)' : 'rgba(255,255,255,0.04)',
+                      color: isSelected ? '#6ee7b7' : '#9ca3af',
+                      fontSize: '11px', fontWeight: isSelected ? 600 : 400,
                       cursor: 'pointer', fontFamily: 'inherit', textAlign: 'center', lineHeight: 1.3,
                       transition: 'all 0.15s',
                     }}
@@ -1509,7 +1513,8 @@ export function TaskTabContent({
                     <div>{t(opt.labelKey)}</div>
                     {opt.subKey && <div style={{ fontSize: '9.5px', opacity: 0.75 }}>{t(opt.subKey)}</div>}
                   </button>
-                ))}
+                  )
+                })}
               </div>
             </div>
           )}

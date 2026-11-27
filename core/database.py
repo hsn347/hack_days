@@ -1132,6 +1132,74 @@ def get_all_castle_proxy_counts(total_proxies: int, db_path: Optional[str] = Non
     return counts
 
 
+def reset_all_castles_proxy_index(db_path: Optional[str] = None) -> int:
+    """تصفير مؤشر البروكسي (proxy_index = -1) لجميع القلاع لإعادة توزيعها تلقائياً عند التشغيل التالي."""
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            cur = conn.execute("UPDATE castle_states SET proxy_index = -1 WHERE proxy_index >= 0")
+            conn.commit()
+            return int(cur.rowcount or 0)
+    except Exception as e:
+        log.warning(f"⚠️ تعذر تصفير proxy_index لجميع القلاع: {e}")
+        return 0
+
+
+def reset_user_castles_proxy_index(user_id: str, db_path: Optional[str] = None) -> Tuple[int, List[str], List[str]]:
+    """تصفير مؤشر البروكسي لجميع قلاع مستخدم معين وإرجاع (عدد المحدث، كل إيميلات قلاع المستخدم، الإيميلات المربوطة)."""
+    clean_uid = (user_id or "").strip()
+    if not clean_uid:
+        return 0, [], []
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            u_row = conn.execute(
+                "SELECT uid, email FROM users WHERE uid = ? OR lower(email) = ? LIMIT 1",
+                (clean_uid, clean_uid.lower())
+            ).fetchone()
+            target_uid = str(u_row["uid"]).strip() if u_row and u_row["uid"] else clean_uid
+            target_email = str(u_row["email"]).strip().lower() if u_row and u_row["email"] else ""
+
+            rows = conn.execute(
+                """
+                SELECT castle_id, lower(email) as em, proxy_index
+                FROM castle_states
+                WHERE user_id = ?
+                   OR lower(user_id) = ?
+                   OR (length(?) > 0 AND lower(user_id) = ?)
+                """,
+                (target_uid, target_uid.lower(), target_email, target_email)
+            ).fetchall()
+
+            all_emails: List[str] = []
+            db_bound_emails: List[str] = []
+            castle_ids: List[str] = []
+            for r in rows:
+                cid = r["castle_id"]
+                em = (r["em"] or "").strip().lower()
+                pidx = r["proxy_index"]
+                if cid:
+                    castle_ids.append(cid)
+                if em and em not in all_emails:
+                    all_emails.append(em)
+                if em and pidx is not None and int(pidx) >= 0 and em not in db_bound_emails:
+                    db_bound_emails.append(em)
+
+            if not castle_ids:
+                return 0, all_emails, db_bound_emails
+
+            placeholders = ",".join("?" for _ in castle_ids)
+            cur = conn.execute(
+                f"UPDATE castle_states SET proxy_index = -1 WHERE castle_id IN ({placeholders}) AND proxy_index >= 0",
+                castle_ids
+            )
+            conn.commit()
+            return int(cur.rowcount or 0), all_emails, db_bound_emails
+    except Exception as e:
+        log.warning(f"⚠️ تعذر تصفير proxy_index لقلاع المستخدم ({clean_uid}): {e}")
+        return 0, [], []
+
+
 def get_user_castles(user_id: str, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """جلب جميع قلاع مستخدم معين مع كافة البيانات (بدون كلمة المرور)."""
     _ensure_init(db_path)

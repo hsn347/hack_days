@@ -508,20 +508,27 @@ def resolve_target_skills(cfg_or_val: Any) -> List[str]:
       - كلمة "all" أو "الكل" لتفعيل جميع المهارات
       - اسم مهارة واحدة: "harvest" أو "الحصاد الوافر"
     """
+    if cfg_or_val is None:
+        return list(SUPPORTED_SKILLS.keys())
+
     if isinstance(cfg_or_val, dict):
         if "target_skills" in cfg_or_val:
             return resolve_target_skills(cfg_or_val["target_skills"])
         if "skills" in cfg_or_val and isinstance(cfg_or_val["skills"], (list, str, dict)):
             return resolve_target_skills(cfg_or_val["skills"])
         targets = []
+        has_known_skill_key = False
         for k, v in cfg_or_val.items():
             if k == "enabled":
                 continue
-            if bool(v):
-                resolved = SKILL_ALIASES.get(str(k).strip().lower())
-                if resolved and resolved not in targets:
+            resolved = SKILL_ALIASES.get(str(k).strip().lower())
+            if resolved:
+                has_known_skill_key = True
+                if bool(v) and resolved not in targets:
                     targets.append(resolved)
-        return targets or list(SUPPORTED_SKILLS.keys())
+        if has_known_skill_key:
+            return targets
+        return list(SUPPORTED_SKILLS.keys())
 
     if isinstance(cfg_or_val, (list, tuple, set)):
         targets = []
@@ -536,11 +543,15 @@ def resolve_target_skills(cfg_or_val: Any) -> List[str]:
 
     if isinstance(cfg_or_val, str):
         val = cfg_or_val.strip().lower()
-        if val in ("all", "الكل", "all_skills", ""):
+        if not val:
+            return []
+        if val in ("all", "الكل", "all_skills"):
             return list(SUPPORTED_SKILLS.keys())
         targets = []
         for part in val.replace("،", ",").split(","):
             p = part.strip().lower()
+            if not p:
+                continue
             if p in ("all", "الكل"):
                 return list(SUPPORTED_SKILLS.keys())
             resolved = SKILL_ALIASES.get(p)
@@ -1603,18 +1614,20 @@ class BotManager:
                     pass
             return False
 
-        # انتظار وصول حزم التهيئة الأولية للبث (init_data)
-        for _ in range(15):
-            if self._stop_event.is_set():
-                if self.conn:
-                    try:
-                        await self.conn.close()
-                    except Exception:
-                        pass
-                return False
-            await asyncio.sleep(0.3)
-            if len(self.conn.init_data) > 0:
-                break
+        # انتظار اكتمال وصول حزمة التهيئة الأولية (1000/1) وجهوزية الذاكرة الحية دون طلبات إضافية
+        if self.conn and hasattr(self.conn, "wait_for_memory_ready"):
+            mem_wait_task = asyncio.create_task(self.conn.wait_for_memory_ready(timeout=20.0))
+            stop_wait_task = asyncio.create_task(self._wait_for_stop_signal())
+            _, pending_init = await asyncio.wait(
+                [mem_wait_task, stop_wait_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p_init in pending_init:
+                p_init.cancel()
+                try:
+                    await p_init
+                except (asyncio.CancelledError, Exception):
+                    pass
 
         if self._stop_event.is_set():
             if self.conn:
@@ -1622,6 +1635,9 @@ class BotManager:
                     await self.conn.close()
                 except Exception:
                     pass
+            return False
+
+        if not self.conn or not self.conn.is_connected:
             return False
 
         self._log("✅ تم الاتصال والمصافحة بنجاح")
@@ -1646,7 +1662,7 @@ class BotManager:
 
         # 🛑 فحص بوابة جاهزية الذاكرة الصارمة قبل بدء تنفيذ أي مهام
         if self.conn and hasattr(self.conn, "wait_for_memory_ready"):
-            is_ready = await self.conn.wait_for_memory_ready(timeout=30.0, auto_fetch_missing=True)
+            is_ready = await self.conn.wait_for_memory_ready(timeout=5.0)
             if not is_ready:
                 self._log("⚠️ الذاكرة الحية غير مكتملة، تعليق تشغيل المهام للدورة القادمة...")
                 return {}
@@ -1898,9 +1914,15 @@ class BotManager:
         alliance_ctrl = self.conn.init_data.get('allianceCtrl', {})
         member_obj = (alliance_ctrl.get('memberinfo') or alliance_ctrl.get('ownermemberinfo') or {}) if isinstance(alliance_ctrl, dict) else {}
         minfo = member_obj.get('minfo', {}) if isinstance(member_obj, dict) else {}
-        alliance_id = int(minfo.get('aid', 0))
+        alliance_id = int(minfo.get('aid', 0) or 0)
         if alliance_id == 0 and isinstance(alliance_ctrl, dict):
-            alliance_id = int(alliance_ctrl.get('allianceInfo', {}).get('aid', 0))
+            ainfo = alliance_ctrl.get('allianceInfo', {}) if isinstance(alliance_ctrl.get('allianceInfo'), dict) else {}
+            aprop = ainfo.get('property', {}) if isinstance(ainfo.get('property'), dict) else {}
+            alliance_id = int(ainfo.get('aid') or aprop.get('aid') or 0)
+        if alliance_id == 0:
+            lord_data = self.conn.init_data.get('lord', {})
+            if isinstance(lord_data, dict):
+                alliance_id = int(lord_data.get('alliance', 0) or 0)
 
         if alliance_id == 0:
             return self._log_skip(label, "بدون تحالف")
@@ -1910,7 +1932,13 @@ class BotManager:
         # 🤝 [السفارة] مساعدة جميع أعضاء التحالف بضغطة زر واحدة (1010/47) عند وجود طلبات في الذاكرة الحية
         if bool(all_cfg.get("auto_help", True)):
             try:
-                helplist = self.conn.init_data.get("allianceCtrl", {}).get("helplist", [])
+                raw_helplist = self.conn.init_data.get("allianceCtrl", {}).get("helplist", [])
+                if isinstance(raw_helplist, dict):
+                    helplist = list(raw_helplist.values())
+                elif isinstance(raw_helplist, list):
+                    helplist = raw_helplist
+                else:
+                    helplist = []
                 my_uid = int(self.conn.uid or 0)
                 has_pending_help = any(
                     isinstance(item, dict)
@@ -1918,7 +1946,7 @@ class BotManager:
                     and int(item.get("curHp", 0)) < int(item.get("totalHp", 0))
                     and my_uid not in (item.get("helper") or [])
                     for item in helplist
-                ) if isinstance(helplist, list) else True
+                )
 
                 if has_pending_help:
                     r_help_all = await self.conn.query("1010", "47", {}, timeout=8)
@@ -2231,10 +2259,20 @@ class BotManager:
         at_cfg = self.config.get("alliance_treasure", {}) if isinstance(self.config.get("alliance_treasure"), dict) else {}
         alliance_cfg = self.config.get("alliance", {}) if isinstance(self.config.get("alliance"), dict) else {}
         combined_cfg = {**at_cfg, "alliance": alliance_cfg}
-        if "open_treasure" in alliance_cfg and "open_treasure" not in combined_cfg:
-            combined_cfg["open_treasure"] = alliance_cfg["open_treasure"]
+        if "open_treasure" in alliance_cfg:
+            combined_cfg["open_treasure"] = bool(alliance_cfg["open_treasure"])
         self._log(f"▶️ بدء: {label}")
         res = await self._run_bound_task(AllianceTreasureTask(self.conn, combined_cfg))
+        if isinstance(getattr(res, "data", None), dict) and hasattr(self, "context") and self.context:
+            rd = res.data
+            self.context.alliance_treasure_in_alliance = bool(rd.get("in_alliance", True))
+            self.context.alliance_treasure_free_dig_ready = bool(rd.get("free_dig_ready", False))
+            self.context.alliance_treasure_is_digging = bool(rd.get("is_digging", False))
+            self.context.alliance_treasure_dig_remain = int(rd.get("dig_remain", 0) or 0)
+            self.context.alliance_treasure_dig_count = int(rd.get("dig_count", 0) or 0)
+            self.context.alliance_treasure_max_dig = int(rd.get("max_dig_count", 8) or 8)
+            self.context.alliance_treasure_left_free_today = int(rd.get("left_free_today", 0) or 0)
+            self.context.alliance_treasure_ready = bool(rd.get("ready", False))
         self._log_task_result(label, res)
         return {"success": res.success, "message": res.message, "data": res.data}
 
@@ -2453,6 +2491,8 @@ class BotManager:
             "support_buildings": up_support,
             "upgrade_support_buildings": up_support,
         }
+        if isinstance(b_cfg.get("target_buildings"), dict):
+            task_cfg["target_buildings"] = dict(b_cfg["target_buildings"])
 
         res = await self._run_bound_task(BuildingTask(self.conn, task_cfg), call_on_start=True)
         self._log_task_result(label, res)
@@ -2465,8 +2505,14 @@ class BotManager:
         if not bool(p_cfg.get("enabled", True)):
             return self._log_skip(label, "غير مفعلة")
 
+        run_cfg = dict(p_cfg)
+        if "watermill_config" not in run_cfg:
+            wm_cfg = self.config.get("watermill", {})
+            if isinstance(wm_cfg, dict):
+                run_cfg["watermill_config"] = dict(wm_cfg)
+
         self._log(f"▶️ بدء: {label}")
-        res = await self._run_bound_task(PrestigeTask(self.conn, dict(p_cfg)), call_on_start=True)
+        res = await self._run_bound_task(PrestigeTask(self.conn, run_cfg), call_on_start=True)
         self._log_task_result(label, res)
         return {"success": res.success, "message": res.message, "data": res.data}
 
@@ -2514,9 +2560,25 @@ class BotManager:
         else:
             voyage_data = {}
 
+        mem_eng = getattr(self.conn, "memory_engine", None) if self.conn else None
+        if mem_eng is not None and hasattr(mem_eng, "get_server_time"):
+            server_now = int(mem_eng.get_server_time())
+        else:
+            raw_tc = self.conn.init_data.get("timeCtrl", 0) if self.conn else 0
+            server_now = int(float(raw_tc)) if isinstance(raw_tc, (int, float)) and raw_tc > 1_000_000_000 else int(time.time())
+
+        unlock_time = int(float(voyage_data.get("unlockTime", 0) or 0)) if voyage_data else 0
+        raw_ct = voyage_data.get("consignTasks") if voyage_data else None
+        has_consign_slots = (
+            (isinstance(raw_ct, list) and len(raw_ct) > 0)
+            or (isinstance(raw_ct, dict) and any(str(k).isdigit() and int(str(k)) >= 1 for k in raw_ct.keys()))
+        )
+
         is_locked = (
-            (0 < castle_lv < 40)
-            or (voyage_data and int(voyage_data.get("unlockTime", 0) or 0) == 0 and not isinstance(voyage_data.get("consignTasks"), list))
+            castle_lv < 40
+            or not voyage_data
+            or (unlock_time <= 0 and not has_consign_slots)
+            or (unlock_time > 0 and server_now > 0 and unlock_time > server_now)
         )
         if is_locked:
             return self._log_skip(label, f"مقفلة {castle_lv}/40")
@@ -2639,7 +2701,7 @@ class BotManager:
 
         # 🛑 فحص بوابة جاهزية الذاكرة الصارمة لبوت العفريت ذي الأولوية
         if self.conn and hasattr(self.conn, "wait_for_memory_ready"):
-            is_ready = await self.conn.wait_for_memory_ready(timeout=30.0, auto_fetch_missing=True)
+            is_ready = await self.conn.wait_for_memory_ready(timeout=5.0)
             if not is_ready:
                 self._log("⚠️ الذاكرة الحية غير مكتملة، تعليق تشغيل المهام للدورة القادمة...")
                 return False

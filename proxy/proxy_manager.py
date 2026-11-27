@@ -6,7 +6,7 @@ core/proxy_manager.py — مدير بروكسيات SOCKS5 الذكي
 - دعم البروكسيات المجانية (Free Datacenter) كخيار احتياطي (Fallback).
 - كاش محلي دائم لكل فئة (Permanent Caches): استهلاك صفر API أثناء التشغيل اليومي.
 - حظر التسريب الصارم (Strict Anti-Leak): لا يسمح بالاتصال المباشر إطلاقاً عند تفعيل أي نمط بروكسي.
-- توحيد IP قلاع نفس المستخدم (User-Centric Grouping) لتبدو كشبكة منزلية طبيعية.
+- توزيع كل قلعة بشكل مستقل دون تجميع قلاع نفس المستخدم في IP واحد.
 - توزيع متوازن ومتساوٍ للحمولة (Least-Loaded Balancing) على جميع الـ IPs.
 - دعم الفحص المباشر للبروكسي من لوحة التحكم (Live Proxy Health Test).
 """
@@ -320,8 +320,8 @@ def _resolve_user_id_for_email(email: str) -> Optional[str]:
 
 def get_proxy_for_account(account_key: str, user_id: Optional[str] = None) -> Optional[str]:
     """
-    تخصيص بروكسي دائم ومستقر يعتمد فهرس البروكسي (proxy_index) المسجل في قاعدة البيانات
-    مع توحيد قلاع نفس المستخدم والتوزيع المتوازن، لضمان عدم تغير موقع القلعة حتى عند تجديد البروكسيات.
+    تخصيص بروكسي دائم ومستقر يعتمد فهرس البروكسي (proxy_index) المسجل في قاعدة البيانات،
+    مع توزيع مستقل لكل قلعة جديدة على البروكسي الأقل حمولة دون تجميع قلاع المستخدم الواحد في IP واحد.
     """
     if not is_proxy_enabled():
         return None
@@ -342,9 +342,6 @@ def get_proxy_for_account(account_key: str, user_id: Optional[str] = None) -> Op
         pool_key = "free" if mode == "free" else "residential"
 
         c_bindings = _castle_bindings.setdefault(pool_key, {})
-        u_bindings = _user_bindings.setdefault(pool_key, {})
-
-        effective_user_id = user_id or _resolve_user_id_for_email(clean_email)
 
         # ── 1. فحص قاعدة البيانات: هل القلعة تمتلك proxy_index محفوظ مسبقاً؟ ──
         db_proxy_idx: Optional[int] = None
@@ -359,29 +356,9 @@ def get_proxy_for_account(account_key: str, user_id: Optional[str] = None) -> Op
             selected_url = _format_proxy_url(active_proxies[safe_idx])
             if selected_url:
                 c_bindings[clean_email] = selected_url
-                if effective_user_id:
-                    u_bindings[effective_user_id] = selected_url
                 return selected_url
 
-        # ── 2. فحص قلاع نفس المستخدم في قاعدة البيانات: توحيد البروكسي لقلاع نفس المستخدم ──
-        if effective_user_id:
-            try:
-                from core.database import get_user_proxy_index, set_castle_proxy_index
-                user_proxy_idx = get_user_proxy_index(effective_user_id)
-                if user_proxy_idx is not None and user_proxy_idx >= 0:
-                    safe_idx = user_proxy_idx % total_proxies
-                    selected_url = _format_proxy_url(active_proxies[safe_idx])
-                    if selected_url:
-                        set_castle_proxy_index(clean_email, safe_idx)
-                        c_bindings[clean_email] = selected_url
-                        u_bindings[effective_user_id] = selected_url
-                        _save_bindings()
-                        log.info(f"[ProxyMgr] 🔗 [قاعدة البيانات] تم ضم القلعة {clean_email} لبروكسي المستخدم {effective_user_id} المشترك (فهرس: {safe_idx}).")
-                        return selected_url
-            except Exception as e:
-                log.debug(f"[ProxyMgr] تعذر استعلام proxy_index للمستخدم: {e}")
-
-        # ── 3. التوافق العكسي: فحص الارتباط المسجل مسبقاً في ملف الـ JSON إن وجد وترقيته لقاعدة البيانات ──
+        # ── 2. التوافق العكسي: فحص الارتباط المسجل مسبقاً في ملف الـ JSON إن وجد وترقيته لقاعدة البيانات ──
         proxy_urls = [_format_proxy_url(p) for p in active_proxies]
         valid_urls = {u for u in proxy_urls if u}
 
@@ -395,7 +372,7 @@ def get_proxy_for_account(account_key: str, user_id: Optional[str] = None) -> Op
                 pass
             return bound_url
 
-        # ── 4. تخصيص جديد ذكي: اختيار الفهرس الأقل حمولة وحفظه نهائياً في قاعدة البيانات ──
+        # ── 3. تخصيص جديد ذكي: اختيار الفهرس الأقل حمولة وحفظه نهائياً للقلعة في قاعدة البيانات ──
         counts: Dict[int, int] = {i: 0 for i in range(total_proxies)}
         try:
             from core.database import get_all_castle_proxy_counts
@@ -418,8 +395,6 @@ def get_proxy_for_account(account_key: str, user_id: Optional[str] = None) -> Op
             log.warning(f"[ProxyMgr] تعذر حفظ proxy_index للقلعة ({clean_email}): {e}")
 
         c_bindings[clean_email] = selected_url
-        if effective_user_id:
-            u_bindings[effective_user_id] = selected_url
 
         _save_bindings()
         new_count = counts.get(least_loaded_idx, 0) + 1
@@ -532,6 +507,171 @@ def remove_user_proxy_bindings(user_id: str, castle_emails: Optional[List[str]] 
             log.info(f"[ProxyMgr] 🗑️ تم حذف ارتباطات البروكسي للمستخدم {clean_uid}")
 
 
+def _resolve_db_path() -> str:
+    """استرجاع مسار قاعدة البيانات الفعلي مع دعم CASTLES_DB_PATH والاحتياطي _DB_PATH."""
+    try:
+        from core.database import get_db_path
+        return get_db_path()
+    except Exception:
+        return _DB_PATH
+
+
+def unbind_all_castles() -> Dict[str, Any]:
+    """فك ارتباط جميع القلاع ببروكسياتها في قاعدة البيانات وكلا الباقتين (السكنية والمجانية) دون قطع الاتصالات الحية."""
+    with _manager_lock:
+        _load_bindings()
+        unique_bound = set()
+        for pool in ("residential", "free"):
+            unique_bound.update(
+                (em or "").strip().lower()
+                for em in _castle_bindings.get(pool, {}).keys()
+                if em
+            )
+
+        db_path = _resolve_db_path()
+        try:
+            if os.path.exists(db_path):
+                conn = sqlite3.connect(db_path, timeout=2.0)
+                rows = conn.execute("SELECT lower(email) FROM castle_states WHERE proxy_index >= 0").fetchall()
+                for (em_row,) in rows:
+                    if em_row:
+                        unique_bound.add(em_row.strip().lower())
+                conn.close()
+        except Exception:
+            pass
+
+        db_reset_count = 0
+        try:
+            from core.database import reset_all_castles_proxy_index
+            db_reset_count = reset_all_castles_proxy_index()
+        except Exception as e:
+            log.warning(f"[ProxyMgr] تعذر تصفير proxy_index في قاعدة البيانات: {e}")
+
+        for pool in ("residential", "free"):
+            _user_bindings[pool] = {}
+            _castle_bindings[pool] = {}
+        _save_bindings()
+
+        count = max(len(unique_bound), db_reset_count)
+        log.info(f"[ProxyMgr] 🔓 تم فك ارتباط جميع القلاع ({count} قلعة) من البروكسيات لإعادة التوزيع التلقائي.")
+        return {"unbound_castles": count, "db_reset_count": db_reset_count}
+
+
+def unbind_user_castles(user_id: str) -> Dict[str, Any]:
+    """فك ارتباط قلاع مستخدم معين ببروكسياتها في قاعدة البيانات وكلا الباقتين (السكنية والمجانية)."""
+    clean_uid = (user_id or "").strip()
+    if not clean_uid:
+        return {"user_id": "", "unbound_castles": 0, "total_user_castles": 0}
+
+    with _manager_lock:
+        _load_bindings()
+        db_reset_count = 0
+        all_castle_emails: List[str] = []
+        db_bound_emails: List[str] = []
+        try:
+            from core.database import reset_user_castles_proxy_index
+            db_reset_count, all_castle_emails, db_bound_emails = reset_user_castles_proxy_index(clean_uid)
+        except Exception as e:
+            log.warning(f"[ProxyMgr] تعذر تصفير قلاع المستخدم ({clean_uid}) في قاعدة البيانات: {e}")
+
+        bound_set = {em.strip().lower() for em in db_bound_emails if em}
+        all_set = {em.strip().lower() for em in all_castle_emails if em}
+
+        changed = False
+        for pool in ("residential", "free"):
+            u_b = _user_bindings.get(pool, {})
+            c_b = _castle_bindings.get(pool, {})
+            if clean_uid in u_b:
+                del u_b[clean_uid]
+                changed = True
+            for em in all_set:
+                if em in c_b:
+                    del c_b[em]
+                    bound_set.add(em)
+                    changed = True
+
+        if changed:
+            _save_bindings()
+
+        unbound_count = max(len(bound_set), db_reset_count)
+        log.info(f"[ProxyMgr] 🔓 تم فك ارتباط قلاع المستخدم {clean_uid} ({unbound_count} قلعة).")
+        return {
+            "user_id": clean_uid,
+            "unbound_castles": unbound_count,
+            "total_user_castles": len(all_set),
+        }
+
+
+def get_bound_users_summary() -> List[Dict[str, Any]]:
+    """استرجاع المستخدمين الذين لديهم قلاع مربوطة حالياً فقط (بما فيهم حسابات الإدارة) مع تفاصيل قلاعهم المربوطة."""
+    with _manager_lock:
+        _load_bindings()
+        json_bound_emails = set()
+        for pool in ("residential", "free"):
+            for em in _castle_bindings.get(pool, {}).keys():
+                if em:
+                    json_bound_emails.add(str(em).strip().lower())
+
+        users_map: Dict[str, Dict[str, Any]] = {}
+        db_path = _resolve_db_path()
+        try:
+            if os.path.exists(db_path):
+                conn = sqlite3.connect(db_path, timeout=2.0)
+                cur = conn.cursor()
+                rows = cur.execute(
+                    """
+                    SELECT cs.castle_id, lower(cs.email), cs.user_id, cs.proxy_index,
+                           u.uid, u.email, u.username, u.role
+                    FROM castle_states cs
+                    LEFT JOIN users u ON (cs.user_id = u.uid OR lower(cs.user_id) = lower(u.email))
+                    WHERE cs.user_id IS NOT NULL AND trim(cs.user_id) != ''
+                    """
+                ).fetchall()
+                conn.close()
+
+                for cid, c_email, cs_uid, pidx, u_uid, u_email, u_name, u_role in rows:
+                    canonical_uid = str(u_uid or cs_uid or "").strip()
+                    if not canonical_uid:
+                        continue
+                    c_em = str(c_email or "").strip().lower()
+                    u_em = str(u_email or "").strip().lower()
+                    display_name = str(u_name or "").strip() or (u_em.split("@")[0] if "@" in u_em else canonical_uid)
+                    role = str(u_role or "user").strip()
+
+                    entry = users_map.setdefault(canonical_uid, {
+                        "uid": canonical_uid,
+                        "email": u_em or str(cs_uid or "").strip(),
+                        "username": display_name,
+                        "role": role,
+                        "total_castles": 0,
+                        "bound_set": set(),
+                    })
+                    entry["total_castles"] += 1
+                    is_bound = (pidx is not None and int(pidx) >= 0) or (c_em in json_bound_emails)
+                    if is_bound and c_em:
+                        entry["bound_set"].add(c_em)
+        except Exception as e:
+            log.warning(f"[ProxyMgr] تعذر جلب ملخص المستخدمين المربوطين: {e}")
+
+        result: List[Dict[str, Any]] = []
+        for entry in users_map.values():
+            bound_list = sorted(entry["bound_set"])
+            if not bound_list:
+                continue
+            result.append({
+                "uid": entry["uid"],
+                "email": entry["email"],
+                "username": entry["username"],
+                "role": entry["role"],
+                "bound_castles_count": len(bound_list),
+                "total_castles": entry["total_castles"],
+                "bound_castles": bound_list,
+            })
+
+        result.sort(key=lambda item: (-item["bound_castles_count"], item["email"] or item["uid"]))
+        return result
+
+
 async def test_single_proxy(proxy_url: str) -> Dict[str, Any]:
     """فحص نفق SOCKS5 لعنوان معين وحساب الـ Ping والتأكد من نجاح الاتصال."""
     if not proxy_url:
@@ -579,15 +719,26 @@ def proxy_status() -> Dict[str, Any]:
 
         # جلب قلاع قاعدة البيانات وتصنيفها حسب فهرس البروكسي (proxy_index)
         db_castle_map: Dict[int, List[str]] = {}
+        db_user_map: Dict[int, List[str]] = {}
         try:
-            if os.path.exists(_DB_PATH):
-                conn = sqlite3.connect(_DB_PATH, timeout=2.0)
+            try:
+                from core.database import get_db_path
+                db_path = get_db_path()
+            except Exception:
+                db_path = _DB_PATH
+            if os.path.exists(db_path):
+                conn = sqlite3.connect(db_path, timeout=2.0)
                 cur = conn.cursor()
-                cur.execute("SELECT lower(email), proxy_index FROM castle_states WHERE proxy_index >= 0")
-                for em_row, idx_row in cur.fetchall():
-                    if em_row and idx_row is not None and total_p > 0:
+                cur.execute("SELECT lower(email), proxy_index, user_id FROM castle_states WHERE proxy_index >= 0")
+                for em_row, idx_row, uid_row in cur.fetchall():
+                    if idx_row is not None and total_p > 0:
                         safe_i = int(idx_row) % total_p
-                        db_castle_map.setdefault(safe_i, []).append(em_row)
+                        if em_row:
+                            db_castle_map.setdefault(safe_i, []).append(em_row)
+                        if uid_row:
+                            uid_clean = str(uid_row).strip()
+                            if uid_clean:
+                                db_user_map.setdefault(safe_i, []).append(uid_clean)
                 conn.close()
         except Exception:
             pass
@@ -603,6 +754,9 @@ def proxy_status() -> Dict[str, Any]:
                     if db_em not in assigned:
                         assigned.append(db_em)
                 users = [uid for uid, u in u_bindings.items() if u == url]
+                for db_uid in db_user_map.get(idx, []):
+                    if db_uid not in users:
+                        users.append(db_uid)
                 proxies_list.append({
                     "ip": host,
                     "port": port,
@@ -619,6 +773,10 @@ def proxy_status() -> Dict[str, Any]:
         for ems in db_castle_map.values():
             all_bound_castles.update(ems)
 
+        all_bound_users = set(u_bindings.keys())
+        for uids in db_user_map.values():
+            all_bound_users.update(uids)
+
         return {
             "enabled": is_proxy_enabled(),
             "network_mode": mode,
@@ -628,7 +786,7 @@ def proxy_status() -> Dict[str, Any]:
             "free_count": len(_free_proxies),
             "active_pool_name": "سكنية مدفوعة (Static Residential)" if mode == "residential" else ("مجانية (Free Datacenter)" if mode == "free" else "IP السيرفر المباشر"),
             "total_bound_castles": len(all_bound_castles),
-            "total_bound_users": len(u_bindings),
+            "total_bound_users": len(all_bound_users),
             "proxies_list": proxies_list
         }
 

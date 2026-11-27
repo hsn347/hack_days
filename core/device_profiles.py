@@ -42,13 +42,13 @@ REAL_DEVICE_PROFILES: List[Dict[str, str]] = [
     {"model": "SM-A736B", "brand": "samsung", "android_ver": "13", "carrier": "STC"},         # A73 5G
 
     # ── Xiaomi Flagships & Mid-range ──
-    {"model": "23116PN5BC", "brand": "Xiaomi", "android_ver": "14", "carrier": "STC"},        # Xiaomi 14 Pro
-    {"model": "23127PN0CG", "brand": "Xiaomi", "android_ver": "14", "carrier": "Mobily"},     # Xiaomi 14
-    {"model": "23078PND5G", "brand": "Xiaomi", "android_ver": "13", "carrier": "Zain"},       # Xiaomi 13T Pro
-    {"model": "2210132C",  "brand": "Xiaomi", "android_ver": "13", "carrier": "Vodafone"},    # Xiaomi 13 Pro
-    {"model": "2211133G",  "brand": "Xiaomi", "android_ver": "13", "carrier": "Turkcell"},    # Xiaomi 13
-    {"model": "2112123AG", "brand": "Xiaomi", "android_ver": "12", "carrier": "STC"},         # Xiaomi 12
-    {"model": "2203121C",  "brand": "Xiaomi", "android_ver": "12", "carrier": "Mobily"},      # Xiaomi 12 Pro
+    {"model": "24030PN60G", "brand": "Xiaomi", "android_ver": "14", "carrier": "STC"},        # Xiaomi 14 Ultra Global
+    {"model": "23127PN0CG", "brand": "Xiaomi", "android_ver": "14", "carrier": "Mobily"},     # Xiaomi 14 Global
+    {"model": "23078PND5G", "brand": "Xiaomi", "android_ver": "13", "carrier": "Zain"},       # Xiaomi 13T Pro Global
+    {"model": "2210132G",   "brand": "Xiaomi", "android_ver": "13", "carrier": "Vodafone"},   # Xiaomi 13 Pro Global
+    {"model": "2211133G",   "brand": "Xiaomi", "android_ver": "13", "carrier": "Turkcell"},   # Xiaomi 13 Global
+    {"model": "2112123AG",  "brand": "Xiaomi", "android_ver": "12", "carrier": "STC"},        # Xiaomi 12 Global
+    {"model": "2201122G",   "brand": "Xiaomi", "android_ver": "12", "carrier": "Mobily"},     # Xiaomi 12 Pro Global
 
     # ── Redmi Series ──
     {"model": "23090RA98G", "brand": "Redmi",  "android_ver": "14", "carrier": "STC"},        # Redmi Note 13 Pro+
@@ -83,31 +83,31 @@ REAL_DEVICE_PROFILES: List[Dict[str, str]] = [
     {"model": "RMX3741",   "brand": "realme",  "android_ver": "13", "carrier": "Vodafone"},    # 11 Pro+ 5G
     {"model": "RMX3710",   "brand": "realme",  "android_ver": "13", "carrier": "Zain"},        # C55
 
-    # ── Vivo ──
-    {"model": "V2324A",    "brand": "vivo",    "android_ver": "14", "carrier": "STC"},         # X100 Pro
-    {"model": "V2219",     "brand": "vivo",    "android_ver": "13", "carrier": "Mobily"},      # X90 Pro
-    {"model": "V2318",     "brand": "vivo",    "android_ver": "14", "carrier": "Zain"},        # V30 5G
-    {"model": "V2250",     "brand": "vivo",    "android_ver": "13", "carrier": "Turkcell"},    # V29 5G
+    # ── Vivo (Global GMS) ──
+    {"model": "V2309",     "brand": "vivo",    "android_ver": "14", "carrier": "STC"},         # X100 Pro Global
+    {"model": "V2219",     "brand": "vivo",    "android_ver": "13", "carrier": "Mobily"},      # X90 Pro Global
+    {"model": "V2318",     "brand": "vivo",    "android_ver": "14", "carrier": "Zain"},        # V30 5G Global
+    {"model": "V2250",     "brand": "vivo",    "android_ver": "13", "carrier": "Turkcell"},    # V29 5G Global
 
-    # ── Huawei & Honor ──
-    {"model": "ALN-AL00",  "brand": "HUAWEI",  "android_ver": "13", "carrier": "STC"},         # Mate 60 Pro
-    {"model": "MNA-AL00",  "brand": "HUAWEI",  "android_ver": "12", "carrier": "Mobily"},      # P60 Pro
-    {"model": "JAD-AL50",  "brand": "HUAWEI",  "android_ver": "12", "carrier": "Zain"},        # P50 Pro
-    {"model": "NOH-NX9",   "brand": "HUAWEI",  "android_ver": "12", "carrier": "Turkcell"},    # Mate 40 Pro
-    {"model": "BVL-N49",   "brand": "HONOR",   "android_ver": "14", "carrier": "STC"},         # Magic 6 Pro
-    {"model": "PGT-N19",   "brand": "HONOR",   "android_ver": "13", "carrier": "Vodafone"},    # Magic 5 Pro
-    {"model": "REA-NX9",   "brand": "HONOR",   "android_ver": "13", "carrier": "Mobily"},      # Honor 90
-    {"model": "FNE-AN00",  "brand": "HONOR",   "android_ver": "12", "carrier": "Zain"},        # Honor 70
-    {"model": "ALI-NX1",   "brand": "HONOR",   "android_ver": "13", "carrier": "STC"},         # Honor X9b
+    # ── Honor (Global GMS — بديل رسمي مدعوم من Google Play) ──
+    {"model": "LGE-NX9",   "brand": "HONOR",   "android_ver": "13", "carrier": "STC"},         # Magic 4 Pro Global
+    {"model": "ANY-NX1",   "brand": "HONOR",   "android_ver": "14", "carrier": "Mobily"},      # Honor X8b Global
+    {"model": "RMO-NX1",   "brand": "HONOR",   "android_ver": "13", "carrier": "Zain"},        # Honor X9a 5G Global
+    {"model": "CRT-NX1",   "brand": "HONOR",   "android_ver": "13", "carrier": "Turkcell"},    # Honor X8a Global
+    {"model": "BVL-N49",   "brand": "HONOR",   "android_ver": "14", "carrier": "STC"},         # Magic 6 Pro Global
+    {"model": "PGT-N19",   "brand": "HONOR",   "android_ver": "13", "carrier": "Vodafone"},    # Magic 5 Pro Global
+    {"model": "REA-NX9",   "brand": "HONOR",   "android_ver": "13", "carrier": "Mobily"},      # Honor 90 Global
+    {"model": "FNE-NX9",   "brand": "HONOR",   "android_ver": "12", "carrier": "Zain"},        # Honor 70 Global
+    {"model": "ALI-NX1",   "brand": "HONOR",   "android_ver": "13", "carrier": "STC"},         # Honor X9b Global
 
-    # ── Google Pixel ──
-    {"model": "Pixel 8 Pro", "brand": "Google", "android_ver": "14", "carrier": "STC"},
-    {"model": "Pixel 8",     "brand": "Google", "android_ver": "14", "carrier": "Mobily"},
-    {"model": "Pixel 7 Pro", "brand": "Google", "android_ver": "14", "carrier": "Zain"},
-    {"model": "Pixel 7",     "brand": "Google", "android_ver": "13", "carrier": "STC"},
-    {"model": "Pixel 7a",    "brand": "Google", "android_ver": "14", "carrier": "Vodafone"},
-    {"model": "Pixel 6 Pro", "brand": "Google", "android_ver": "13", "carrier": "Mobily"},
-    {"model": "Pixel 6a",    "brand": "Google", "android_ver": "13", "carrier": "Zain"},
+    # ── Additional Popular Global GMS Models (بدون مسافات للحفاظ على طول القائمة 77) ──
+    {"model": "SM-S711B",    "brand": "samsung", "android_ver": "14", "carrier": "STC"},       # S23 FE
+    {"model": "SM-S721B",    "brand": "samsung", "android_ver": "14", "carrier": "Mobily"},    # S24 FE
+    {"model": "SM-A525F",    "brand": "samsung", "android_ver": "13", "carrier": "Zain"},      # A52
+    {"model": "SM-A725F",    "brand": "samsung", "android_ver": "13", "carrier": "STC"},       # A72
+    {"model": "SM-M546B",    "brand": "samsung", "android_ver": "14", "carrier": "Vodafone"},  # M54 5G
+    {"model": "23073RPBFG",  "brand": "Xiaomi",  "android_ver": "14", "carrier": "Mobily"},    # Xiaomi 13T Global
+    {"model": "23124RA7EO",  "brand": "Redmi",   "android_ver": "14", "carrier": "Zain"},      # Redmi Note 13 4G Global
 ]
 
 
@@ -128,8 +128,8 @@ def get_device_profile(identifier: str) -> Dict[str, str]:
     
     profile = dict(REAL_DEVICE_PROFILES[idx])
     
-    # بناء حقل platform المطابق لبروتوكول اللعبة:
-    # Android {android_ver} {model} {brand} and.onemt.boe.tr ar
+    # بناء حقل platform المطابق لبروتوكول اللعبة (Google هنا = قناة متجر Google Play وليس ماركة الجهاز):
+    # Android {android_ver} {model} {store_channel} and.onemt.boe.tr ar
     platform_str = f"Android {profile['android_ver']} {profile['model']} Google and.onemt.boe.tr ar"
     profile["platform"] = platform_str
     return profile

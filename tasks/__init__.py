@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-from .base_task import BaseTask, TaskResult, TaskScheduler
+from .base_task import BaseTask, TaskResult
 from .watermill import WatermillTask
 from .caravan import CaravanTask
 from .pet_patrol import PetPatrolTask
@@ -39,7 +39,7 @@ from .gather_boost import GatherBoostTask
 from .abra import AbraTask
 
 __all__ = [
-    'BaseTask', 'TaskResult', 'TaskScheduler',
+    'BaseTask', 'TaskResult',
     'WatermillTask', 'CaravanTask', 'PetPatrolTask', 'AllianceTask',
     'StaminaTask', 'SavingsBankTask', 'ShieldTask', 'HeroDrawTask',
     'MaterialWorkshopTask', 'TacticsHallTask', 'TrainTask', 'FortressTask',

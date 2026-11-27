@@ -257,7 +257,7 @@ export const FIXED_PRESET_CONFIG: CastleConfig = {
     prestige_gather: { enabled: false },
     transport: { enabled: false, target_x: null, target_y: null, resource_ids: [] },
     ruins: { enabled: false, explore_time: 900, formation_id: 1 },
-    combat: { enabled: false, choice: 'elf', level: 30, formation_id: 1 },
+    combat: { enabled: false, choice: 'invaders', level: 30, formation_id: 1 },
     invaders: { enabled: false, level: 30, formation_id: 1 },
     rebels: { enabled: false, level: 5, formation_id: 1 },
     stronghold: { enabled: false, level: 30, count: 2, formation_id: 1 },

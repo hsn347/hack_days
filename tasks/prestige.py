@@ -196,12 +196,13 @@ class PrestigeTask(BaseTask):
             await asyncio.sleep(0.3)
 
     async def _refresh_merit_data(self) -> bool:
-        """تجديد بيانات مهام الهيبة من السيرفر مباشرة عبر BaseTask."""
-        return await self.refresh_prestige_data(force=True)
+        """التحقق من توفر بيانات مهام الهيبة في الذاكرة الحية (Zero-Request — بدون 1000/1)."""
+        return await self.refresh_prestige_data(force=False)
 
     def get_quest_info(self, quest_key_or_id: str | int) -> Dict[str, Any]:
         """
-        جلب بيانات وإحصائيات مهمة معينة من meritoriousTaskCtrl في ذاكرة اللعبة.
+        جلب بيانات وإحصائيات مهمة معينة من meritoriousTaskCtrl في الذاكرة الحية (Zero-Request).
+        حالات gTaskStatus (wholeDefine.lua): 1=PREAPER, 2=PROCESS, 3=COMPLETE, 4=REWARD, 5=OVER.
         """
         if isinstance(quest_key_or_id, int):
             qid = quest_key_or_id
@@ -211,7 +212,7 @@ class PrestigeTask(BaseTask):
 
         merit_ctrl = self.conn.init_data.get("meritoriousTaskCtrl", {})
         if not isinstance(merit_ctrl, dict):
-            return {"found": False, "c_num": 0, "l_num": 0, "is_done": False, "remaining": 0}
+            return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "status": 0, "is_done": False, "remaining": 0}
 
         # 1. فحص taskData (القاموس الرئيسي لمهام الهيبة اليومية)
         task_data = merit_ctrl.get("taskData", {})
@@ -221,13 +222,14 @@ class PrestigeTask(BaseTask):
                 c_num = int(t_obj.get("cNum", t_obj.get("c_num", 0)))
                 l_num = int(t_obj.get("lNum", t_obj.get("l_num", 0)))
                 status = int(t_obj.get("status", 0))
-                is_done = (status == 4) or (l_num > 0 and c_num >= l_num)
+                is_done = (status in (3, 4, 5)) or (l_num > 0 and c_num >= l_num)
                 remaining = max(0, l_num - c_num) if l_num > 0 else 0
                 return {
                     "found": True,
                     "task_id": qid,
                     "c_num": c_num,
                     "l_num": l_num,
+                    "status": status,
                     "is_done": is_done,
                     "remaining": remaining,
                 }
@@ -244,14 +246,16 @@ class PrestigeTask(BaseTask):
             if t_id and int(t_id) == qid:
                 c_num = int(task_obj.get("c_num", task_obj.get("cNum", 0)))
                 l_num = int(task_obj.get("l_num", task_obj.get("lNum", 0)))
+                status = int(task_obj.get("status", 0))
                 is_finish = int(task_obj.get("is_finish", task_obj.get("isFinish", 0)))
-                is_done = (is_finish == 1) or (l_num > 0 and c_num >= l_num)
+                is_done = (status in (3, 4, 5)) or (is_finish == 1) or (l_num > 0 and c_num >= l_num)
                 remaining = max(0, l_num - c_num) if l_num > 0 else 0
                 return {
                     "found": True,
                     "task_id": qid,
                     "c_num": c_num,
                     "l_num": l_num,
+                    "status": status,
                     "is_done": is_done,
                     "remaining": remaining,
                 }
@@ -265,11 +269,12 @@ class PrestigeTask(BaseTask):
                 "task_id": qid,
                 "c_num": c_val,
                 "l_num": 1,
+                "status": 3 if c_val >= 1 else 2,
                 "is_done": c_val >= 1,
                 "remaining": 0 if c_val >= 1 else 1,
             }
 
-        return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "is_done": False, "remaining": 0}
+        return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "status": 0, "is_done": False, "remaining": 0}
 
     def query_prestige_summary(self, keys: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
         """فحص حالة مهام الهيبة الداخلية."""
@@ -313,15 +318,33 @@ class PrestigeTask(BaseTask):
 
     async def run_smuggler_store(self) -> Dict[str, Any]:
         """
-        تنفيذ عمليات الشراء من متجر المهربين / التاجر المتجول حتى إتمام عمليات الشراء المطلوبة بالموارد:
-          - فحص مسبق: إذا كانت المهمة مكتملة بالفعل في meritoriousTaskCtrl يتم تخطيها فوراً.
+        تنفيذ عمليات الشراء من متجر المهربين / التاجر المتجول بالاعتماد الكامل على الذاكرة الحية:
+          - فحص مسبق من meritoriousTaskCtrl (Zero-Request):
+            * إذا كانت المهمة #4112022 غير مفتوحة/غير موجودة -> تخطي فوري لحفظ الموارد.
+            * إذا كانت مكتملة (status in 3,4,5 أو cNum >= lNum) -> تخطي فوري.
+          - قراءة بيانات المتجر مباشرة من init_data["storesCtrl"] المحدّث عبر NOTIFY_SHOP (23)
+            دون إرسال 1024/1 (مع مسار احتياطي نادر فقط إذا كان storesCtrl غائباً بالكامل).
           - شراء البضائع بالموارد العادية حصراً (1002=قمح, 1003=خشب, 1004=حديد, 1005=فضة/ألماس).
-          - استبعاد أي سلعة تباع بالذهب (1001, 1006) منعاً باتاً.
+          - استبعاد الذهب والعملات الخاصة نهائياً وممنوع التحديث بالذهب (refreshGold == 0 فقط).
         """
         q_info = self.get_quest_info("smuggler")
+        if not q_info["found"]:
+            self.log.info(
+                "⏭️ [ذاكرة حية] مهمة متجر المهربين (#4112022) غير مفتوحة أو غير متاحة في الحساب حالياً "
+                "— يتم التخطي لحفظ الموارد."
+            )
+            return {
+                "success": True,
+                "skipped": True,
+                "reason": "quest_not_open",
+                "purchased_count": 0,
+                "items": [],
+                "message": "المهمة غير مفتوحة في الهيبة (#4112022)",
+            }
+
         if q_info["is_done"]:
             self.log.info(
-                f"✨ [استعلام مسبق] مهمة متجر المهربين مكتملة مسبقاً ({q_info['c_num']}/{q_info['l_num']}) "
+                f"✨ [ذاكرة حية] مهمة متجر المهربين مكتملة مسبقاً ({q_info['c_num']}/{q_info['l_num']}) "
                 f"— يتم تخطي الخطوة 1 بالكامل لتوفير الموارد!"
             )
             return {
@@ -329,50 +352,69 @@ class PrestigeTask(BaseTask):
                 "skipped": True,
                 "purchased_count": 0,
                 "items": [],
-                "message": f"مكتملة مسبقاً ({q_info['c_num']}/{q_info['l_num']})"
+                "message": f"مكتملة مسبقاً ({q_info['c_num']}/{q_info['l_num']})",
             }
 
         needed_buys = self.target_smuggler_buys
-        if q_info["found"] and q_info["remaining"] > 0:
+        if q_info["remaining"] > 0:
             needed_buys = min(self.target_smuggler_buys, q_info["remaining"])
-            self.log.info(f"🎯 [استعلام مسبق] تقدم المتجر الحالي: {q_info['c_num']}/{q_info['l_num']} — المطلوب إنجازه: {needed_buys} مشتريات فقط")
+            self.log.info(
+                f"🎯 [ذاكرة حية] تقدم المتجر الحالي: {q_info['c_num']}/{q_info['l_num']} "
+                f"— المطلوب إنجازه: {needed_buys} مشتريات فقط"
+            )
 
         self.log.info(f"🛒 ───【 الخطوة 1: متجر المهربين (المطلوب: {needed_buys} عمليات شراء بالموارد) 】───")
         store_res = {"success": True, "skipped": False, "purchased_count": 0, "items": []}
 
-        # الاستعلام الأولي عن المتجر (1024/1)
-        resp = await self.conn.query("1024", "1", {}, timeout=6)
-        if not resp or str(resp.get("err", "0")) != "0":
-            self.log.warning("⚠️ تعذر استلام بيانات متجر المهربين (1024/1)")
-            store_res["success"] = False
+        # قراءة بيانات المتجر من الذاكرة الحية أولاً (storesCtrl يصل مع الدخول ويتحدث بإشعار 23)
+        store_data = self.conn.init_data.get("storesCtrl")
+        if not isinstance(store_data, dict) or not store_data:
+            # مسار احتياطي نادر فقط إذا كان storesCtrl غير متوفر في الذاكرة
+            resp = await self.conn.query("1024", "1", {}, timeout=6)
+            if not resp or str(resp.get("err", "0")) != "0":
+                self.log.warning("⚠️ تعذر استلام بيانات متجر المهربين (1024/1)")
+                store_res["success"] = False
+                return store_res
+            store_data = resp.get("data", {})
+            if isinstance(store_data, dict):
+                self.conn.init_data["storesCtrl"] = dict(store_data)
+
+        if not store_data.get("isOpen", False):
+            self.log.info("🚪 كشك متجر المهربين مغلق حالياً بالقلعة (storesCtrl.isOpen=False).")
+            store_res["skipped"] = True
             return store_res
 
-        store_data = resp.get("data", {})
-        if not store_data.get("isOpen", True):
-            self.log.info("🚪 كشك متجر المهربين غير متاح حالياً بالقلعة.")
-            return store_res
-
-        shop_items: List[Dict[str, Any]] = list(store_data.get("shopItemArray", []))
+        shop_items: List[Dict[str, Any]] = list(store_data.get("shopItemArray") or [])
         refresh_gold = int(store_data.get("refreshGold", 0))
         resources = self._get_castle_resources()
+        last_live_resources = dict(resources)
         purchased_items: List[Dict[str, Any]] = []
         total_refreshes = 0
         consecutive_errors = 0
         max_refreshes = 30
 
+        def _sync_live_resources() -> Dict[int, float]:
+            """مزامنة رصيد الموارد لحظياً مع cityCtrl.reslist (المحدّث عبر NOTIFY_CITY)."""
+            live_now = self._get_castle_resources()
+            for rid, val in live_now.items():
+                if val != last_live_resources.get(rid):
+                    resources[rid] = val
+                    last_live_resources[rid] = val
+            return resources
+
         def _has_buyable_item(items: List[Dict[str, Any]]) -> bool:
             """فحص هل توجد أي سلعة معروضة حالياً يمكن شراؤها بالموارد العادية ورصيدها متوفر."""
+            cur_res = _sync_live_resources()
             for itm in items:
                 if not isinstance(itm, dict):
                     continue
                 sid = itm.get("shopItemID")
                 pt = itm.get("pricetype")
                 pr = float(itm.get("price", 0))
-                ib = itm.get("isBuy", 0)
-                if ib == 1 or not sid:
+                if not sid:
                     continue
                 if pt in ALLOWED_SMUGGLER_CURRENCIES and pt not in DISALLOWED_CURRENCIES:
-                    if resources.get(pt, 0) >= pr:
+                    if cur_res.get(pt, 0) >= pr:
                         return True
             return False
 
@@ -381,15 +423,22 @@ class PrestigeTask(BaseTask):
                 self.log.warning("⚠️ انقطع الاتصال بالسيرفر أثناء الشراء من المتجر!")
                 break
 
+            # فحص لحظي من الذاكرة الحية (NOTIFY_UNIVERSAL_TASK 1025) لإيقاف الشراء فور اكتمال المهمة
+            if self.get_quest_info("smuggler")["is_done"]:
+                self.log.info("✨ [ذاكرة حية] اكتملت مهمة متجر المهربين أثناء التنفيذ — إيقاف فوري لحفظ الموارد!")
+                break
+
             purchased_in_this_pass = False
 
             # فحص وشراء السلع المعروضة مع الشراء الفوري المتتالي لأي سلعة بديلة تنزل بالموارد
             for idx in range(len(shop_items)):
-                if len(purchased_items) >= needed_buys:
+                if len(purchased_items) >= needed_buys or self.get_quest_info("smuggler")["is_done"]:
                     break
 
                 # حلقة الشراء المتتالي في نفس الخانة طالما تنزل سلع بديلة بالموارد
                 while len(purchased_items) < needed_buys:
+                    if self.get_quest_info("smuggler")["is_done"]:
+                        break
                     if idx >= len(shop_items):
                         break
                     itm = shop_items[idx]
@@ -398,9 +447,8 @@ class PrestigeTask(BaseTask):
                     shop_id = itm.get("shopItemID")
                     ptype = itm.get("pricetype")
                     price = float(itm.get("price", 0))
-                    is_buy = itm.get("isBuy", 0)
 
-                    if is_buy == 1 or not shop_id:
+                    if not shop_id:
                         break
 
                     # استبعاد الذهب والعملات الخاصة نهائياً
@@ -410,7 +458,7 @@ class PrestigeTask(BaseTask):
                     curr_info = ALLOWED_SMUGGLER_CURRENCIES[ptype]
                     curr_name = curr_info["name"]
                     curr_icon = curr_info["icon"]
-                    avail_bal = resources.get(ptype, 0)
+                    avail_bal = _sync_live_resources().get(ptype, 0)
 
                     if avail_bal < price:
                         break
@@ -421,7 +469,14 @@ class PrestigeTask(BaseTask):
                     buy_resp = await self.conn.query("1024", "3", {"shopItemID": int(shop_id)}, timeout=6)
                     if buy_resp and str(buy_resp.get("err", "0")) == "0":
                         consecutive_errors = 0
-                        resources[ptype] = max(0, resources[ptype] - price)
+                        # إذا كان NOTIFY_CITY قد حدّث cityCtrl.reslist بالفعل نعتمد القيمة الحية، وإلا نخصم مؤقتاً
+                        live_after = self._get_castle_resources().get(ptype, 0)
+                        if live_after != last_live_resources.get(ptype):
+                            resources[ptype] = live_after
+                            last_live_resources[ptype] = live_after
+                        else:
+                            resources[ptype] = max(0, resources[ptype] - price)
+
                         purchased_items.append({"shop_id": shop_id, "currency": curr_name, "price": price})
                         self.log.info(
                             f"✅ [متجر المهربين ({len(purchased_items)}/{needed_buys})] "
@@ -429,28 +484,35 @@ class PrestigeTask(BaseTask):
                         )
                         purchased_in_this_pass = True
 
-                        # استبدال السلعة المشتراة بالسلعة البديلة الجديدة فوراً في نفس الخانة ومتابعة فحصها
+                        # استبدال السلعة المشتراة بالسلعة البديلة الجديدة فوراً ومزامنة storesCtrl بالذاكرة الحية
                         new_item = buy_resp.get("data", {}).get("newShopItem")
                         if new_item and isinstance(new_item, dict):
                             shop_items[idx] = new_item
                             self.log.debug(f"🔄 نزلت سلعة بديلة في الخانة #{idx} (shopItemID: {new_item.get('shopItemID')})")
                         else:
                             shop_items[idx] = {}
+                        live_stores = self.conn.init_data.get("storesCtrl")
+                        if isinstance(live_stores, dict):
+                            live_stores["shopItemArray"] = list(shop_items)
+                        if not (new_item and isinstance(new_item, dict)):
                             break
                     else:
                         consecutive_errors += 1
                         err_c = buy_resp.get("err") if buy_resp else "timeout"
                         self.log.warning(f"⚠️ تعذر شراء السلعة #{shop_id} (كود: {err_c})")
-                        if consecutive_errors >= 3:
-                            break
                         break
 
-            if len(purchased_items) >= needed_buys:
+            if len(purchased_items) >= needed_buys or self.get_quest_info("smuggler")["is_done"]:
                 break
 
             # تأكيد انتهاء سلع الموارد: إذا تم الشراء في هذه الجولة ولا زالت توجد سلع بالموارد، نكرر الفحص
             if purchased_in_this_pass and _has_buyable_item(shop_items):
                 continue
+
+            # قراءة أحدث refreshGold من الذاكرة الحية (في حال وصل NOTIFY_SHOP 23 أثناء التنفيذ)
+            live_stores = self.conn.init_data.get("storesCtrl")
+            if isinstance(live_stores, dict) and "refreshGold" in live_stores:
+                refresh_gold = int(live_stores.get("refreshGold", refresh_gold))
 
             # إذا لم تعد هناك أي سلعة معروضة أو بديلة بالموارد، نلجأ للتحديث المجاني فقط
             if refresh_gold == 0 and total_refreshes < max_refreshes:
@@ -463,6 +525,11 @@ class PrestigeTask(BaseTask):
                     ref_data = ref_resp.get("data", {})
                     shop_items = list(ref_data.get("shopItemArray", []))
                     refresh_gold = int(ref_data.get("refreshGold", 0))
+                    if isinstance(live_stores, dict):
+                        live_stores["shopItemArray"] = list(shop_items)
+                        live_stores["refreshGold"] = refresh_gold
+                        if "refreshTimes" in ref_data:
+                            live_stores["refreshTimes"] = ref_data["refreshTimes"]
                     consecutive_errors = 0
                 else:
                     consecutive_errors += 1
@@ -484,11 +551,24 @@ class PrestigeTask(BaseTask):
 
     async def run_watermill_step(self) -> Dict[str, Any]:
         """
-        تشغيل مهمة الساقية لتفعيل جميع مباني الموارد (مزارع، مناشر، مناجم) لمهام الهيبة:
-          - فحص مسبق: إذا كانت مهمة الهيبة مكتملة بالفعل (4112027) يتم تخطيها فوراً لحفظ نقاط التحالف.
-          - مسموح بالشراء من متجر التحالف بالكامل لضمان التفعيل عند الحاجة.
+        تشغيل مهمة الساقية لمهام الهيبة اليومية (4112027):
+          - إذا كانت المهمة 4112027 غير مدرجة/غير مفتوحة في meritoriousTaskCtrl للقلعة (found=False) تُتخطى فوراً.
+          - إذا كانت مكتملة مسبقاً (is_done=True) تُتخطى فوراً.
+          - تحترم إعدادات متجر التحالف الخاصة بالقلعة (watermill_config) ولا تشتري قسراً على القلاع المعطل فيها الشراء،
+            وتكتفي بالعدد المتبقي لإنجاز مهمة الهيبة (max_activations = remaining).
         """
         q_info = self.get_quest_info("watermill")
+        if not q_info.get("found"):
+            self.log.info(
+                "⏭️ [استعلام مسبق] مهمة تعزيز الموارد (4112027) غير مفتوحة في مهام الهيبة لهذه القلعة — تم التخطي."
+            )
+            return {
+                "success": True,
+                "skipped": True,
+                "activated": 0,
+                "message": "غير متاحة في مهام الهيبة لهذه القلعة",
+            }
+
         if q_info["is_done"]:
             self.log.info(
                 f"✨ [استعلام مسبق] مهمة تعزيز إنتاج الموارد (الساقية) في الهيبة مكتملة مسبقاً ({q_info['c_num']}/{q_info['l_num']}) "
@@ -501,13 +581,28 @@ class PrestigeTask(BaseTask):
                 "message": f"مكتملة مسبقاً في الهيبة ({q_info['c_num']}/{q_info['l_num']})"
             }
 
-        self.log.info("💧 ───【 الخطوة 2: الساقية — تفعيل جميع مباني إنتاج الموارد لمهام الهيبة 】───")
+        wm_user_cfg = self.config.get("watermill_config")
+        if isinstance(wm_user_cfg, dict) and wm_user_cfg:
+            wm_enabled = bool(wm_user_cfg.get("enabled", True))
+            allow_buy = wm_enabled and bool(
+                wm_user_cfg.get("allow_shop_buy", wm_user_cfg.get("auto_buy", True))
+            )
+        else:
+            allow_buy = bool(
+                self.config.get("allow_shop_buy", self.config.get("auto_buy", True))
+            )
+
+        remaining_needed = int(q_info.get("remaining", 0) or 0)
+        self.log.info(
+            f"💧 ───【 الخطوة 2: الساقية لمهام الهيبة (المتبقي: {remaining_needed or 'الكل'} | شراء المتجر: {'مسموح' if allow_buy else 'معطل'}) 】───"
+        )
         try:
             wm_cfg = {
                 "types": "all",
-                "allow_shop_buy": True,
-                "auto_buy": True,
-                "allow_alliance_shop": True,
+                "allow_shop_buy": allow_buy,
+                "auto_buy": allow_buy,
+                "allow_alliance_shop": allow_buy,
+                "max_activations": remaining_needed,
             }
             watermill_task = WatermillTask(self.conn, wm_cfg)
             self._forward_subtask_logs(watermill_task)
@@ -576,8 +671,8 @@ class PrestigeTask(BaseTask):
 
             details[t_type] = {"c_num": c_num, "l_num": l_num, "status": status}
 
-            # حالة 4: مكتملة وجاهزة للاستلام، حالة 1: تم استلامها، أو العدد المنجز وصل للمستهدف
-            if status in (1, 4) or (l_num > 0 and c_num >= l_num):
+            # gTaskStatus (wholeDefine.lua): 1=PREAPER, 2=PROCESS, 3=COMPLETE, 4=REWARD, 5=OVER
+            if status in (3, 4, 5) or (l_num > 0 and c_num >= l_num):
                 completed_types.append(t_type)
             else:
                 needed_types.append(t_type)
@@ -948,13 +1043,15 @@ class PrestigeTask(BaseTask):
         daily_point = merit.get("dailyPoint", 0)
         task_data = merit.get("taskData", {})
 
-        ready_count = sum(1 for t in task_data.values() if t.get("status") == 4)
-        in_progress_count = sum(1 for t in task_data.values() if t.get("status") == 2)
+        # gTaskStatus (wholeDefine.lua): 1=PREAPER, 2=PROCESS, 3=COMPLETE, 4=REWARD, 5=OVER
+        ready_count = sum(1 for t in task_data.values() if isinstance(t, dict) and int(t.get("status", 0)) == 3)
+        claimed_count = sum(1 for t in task_data.values() if isinstance(t, dict) and int(t.get("status", 0)) in (4, 5))
+        in_progress_count = sum(1 for t in task_data.values() if isinstance(t, dict) and int(t.get("status", 0)) in (1, 2))
 
         self.log.info("🎖️ ───【 ملخص بيانات الهيبة والمجد 】───")
         self.log.info(f"   • مستوى الهيبة/المجد: {merit_lv} | نقاط المجد: {merit_exp:,}")
         self.log.info(f"   • نقاط النشاط اليومي الحالية: {daily_point} نقطة")
-        self.log.info(f"   • المهام المكتملة الجاهزة للاستلام: {ready_count} مهمة | قيد الإنجاز: {in_progress_count}")
+        self.log.info(f"   • المهام الجاهزة للاستلام: {ready_count} | المُستلمة: {claimed_count} | قيد الإنجاز: {in_progress_count}")
 
     # ════════════════════════════════════════════════════════════════
     #  دورة العمل الرئيسية للمهمة (run)
@@ -969,14 +1066,13 @@ class PrestigeTask(BaseTask):
                 subtask.log.propagate = False
 
     async def run(self) -> TaskResult:
-        """تنفيذ دورة مهام الهيبة اليومية داخل القلعة حصراً."""
+        """تنفيذ دورة مهام الهيبة اليومية داخل القلعة حصراً بالاعتماد على الذاكرة الحية."""
         self.log.info(f"🎖️ خطوات مهام الهيبة: المهربين ({self.target_smuggler_buys})، الساقية، التدريب (250)، الحصن، وسام الحرب")
 
-        # 0. تجديد بيانات مهام الهيبة من السيرفر للحصول على أحدث حالة
-        self.log.info("🔄 [تجديد البيانات] جاري استعلام السيرفر لأحدث حالة مهام الهيبة...")
+        # 0. التحقق من جاهزية بيانات مهام الهيبة في الذاكرة الحية (Zero-Request — بدون 1000/1)
         await self._refresh_merit_data()
 
-        # 0.1 الاستعلام المسبق وفحص حالة مهام الهيبة من السيرفر (المهام الداخلية)
+        # 0.1 الفحص المسبق لحالة مهام الهيبة من الذاكرة الحية (المهام الداخلية)
         quests_status = self.query_prestige_summary(["smuggler", "watermill", "fortress", "badge_exchange"])
         self.log_prestige_overview(quests_status)
 

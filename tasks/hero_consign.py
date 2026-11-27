@@ -305,9 +305,121 @@ class HeroConsignTask(BaseTask):
          - استلام صندوق الهدايا التراكمي (SUB 7) عند وصول العداد التراكمي إلى 15 مهمة.
     """
     name = "hero_consign"
+    DEFAULT_VOYAGE_WISH_LIST = [8009, 8010, 8008]
+    MIN_ACTION_STAMINA = 10
+    CLAIM_SAFETY_BUFFER_SEC = 5
+    _VOYAGE_BLOCKED_UNTIL: Dict[str, int] = {}
 
     def __init__(self, conn: GameConnection, config: dict = None):
         super().__init__(conn, config or {})
+
+    def _get_server_now(self) -> int:
+        """قراءة توقيت السيرفر المرجعي (مطابق لـ timeCtrl:getServerTime في msgCtrl_dec.lua:47-51)."""
+        mem_eng = getattr(self.conn, "memory_engine", None) if self.conn else None
+        if mem_eng is not None and hasattr(mem_eng, "get_server_time"):
+            return int(mem_eng.get_server_time())
+        raw_tc = self.conn.init_data.get("timeCtrl", 0) if (self.conn and isinstance(self.conn.init_data, dict)) else 0
+        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and raw_tc > 1_000_000_000:
+            return int(float(raw_tc))
+        return int(time.time())
+
+    def _get_castle_cache_key(self) -> str:
+        """مفتاح فريد للقلعة لتخزين التهدئة المؤقتة عند تعذر الترحال."""
+        uid = self.get_my_uid() if hasattr(self, "get_my_uid") else ""
+        if uid:
+            return str(uid)
+        email = getattr(self, "email", "")
+        if email:
+            return str(email)
+        return str(id(self.conn))
+
+    def _get_voyage_ctrl(self) -> Dict[str, Any]:
+        """استخراج قاموس heroVoyageAgCtrl بأمان من الذاكرة الحية."""
+        if not self.conn or not isinstance(self.conn.init_data, dict):
+            return {}
+        raw_voyage = self.conn.init_data.get("heroVoyageAgCtrl", {})
+        if isinstance(raw_voyage, list):
+            return raw_voyage[0] if (raw_voyage and isinstance(raw_voyage[0], dict)) else {}
+        return raw_voyage if isinstance(raw_voyage, dict) else {}
+
+    @staticmethod
+    def _extract_heroes_list(raw_heroes: Any) -> List[Dict[str, Any]]:
+        """استخراج قائمة الأبطال بأمان سواء كانت heroCtrl قائمة أو قاموساً."""
+        if isinstance(raw_heroes, list):
+            return [h for h in raw_heroes if isinstance(h, dict)]
+        if isinstance(raw_heroes, dict):
+            inner = raw_heroes.get("heroes")
+            if isinstance(inner, list):
+                return [h for h in inner if isinstance(h, dict)]
+            return [v for v in raw_heroes.values() if isinstance(v, dict)]
+        return []
+
+    @staticmethod
+    def _normalize_consign_slots(raw_tasks: Any) -> List[Tuple[int, Dict[str, Any]]]:
+        """
+        إرجاع خانات التكليف مع الحفاظ الصارم على فهرس الخانة الموضعي (1..15):
+          - قائمة: [(1, slot1), (2, slot2), ...]
+          - قاموس متفرق بمفاتيح رقمية {"2": slot2}: [(2, slot2)] مرتبة رقمياً دون ضغط الفهارس!
+        """
+        slots: List[Tuple[int, Dict[str, Any]]] = []
+        if isinstance(raw_tasks, list):
+            for idx_0, item in enumerate(raw_tasks):
+                if isinstance(item, dict):
+                    slots.append((idx_0 + 1, item))
+        elif isinstance(raw_tasks, dict):
+            numeric_items: List[Tuple[int, Dict[str, Any]]] = []
+            for k, v in raw_tasks.items():
+                if isinstance(v, dict) and str(k).isdigit() and int(str(k)) >= 1:
+                    numeric_items.append((int(str(k)), v))
+            numeric_items.sort(key=lambda pair: pair[0])
+            slots.extend(numeric_items)
+        return slots
+
+    @staticmethod
+    def _apply_consign_tasks_delta(voyage: Dict[str, Any], fresh_tasks: Any) -> None:
+        """تحديث consignTasks موضعياً دون تدمير الخانات الـ 15 عند وصول تحديث جزئي."""
+        if isinstance(fresh_tasks, list):
+            voyage["consignTasks"] = [x for x in fresh_tasks if isinstance(x, dict)]
+            return
+        if not isinstance(fresh_tasks, dict) or not fresh_tasks:
+            return
+        if not all(str(k).isdigit() and int(str(k)) >= 1 for k in fresh_tasks.keys()):
+            return
+        cur = voyage.get("consignTasks")
+        if isinstance(cur, list):
+            for k, v in fresh_tasks.items():
+                slot_idx = int(str(k)) - 1
+                if 0 <= slot_idx < len(cur) and isinstance(v, dict):
+                    if isinstance(cur[slot_idx], dict):
+                        cur[slot_idx].update(v)
+                    else:
+                        cur[slot_idx] = dict(v)
+        elif isinstance(cur, dict):
+            for k, v in fresh_tasks.items():
+                if isinstance(v, dict):
+                    cur[str(k)] = dict(v)
+
+    @staticmethod
+    def _get_used_physical_voyages(voyage: Dict[str, Any]) -> int:
+        """قراءة عداد رحلات الترحال المنفذة اليوم سواء أرسله السيرفر كقاموس {"1": N} أو قائمة [N]."""
+        vc = voyage.get("voyageCount", {}) if isinstance(voyage, dict) else {}
+        if isinstance(vc, dict):
+            val = vc.get("1", vc.get(1, 0))
+            return int(float(val or 0))
+        if isinstance(vc, list) and vc:
+            return int(float(vc[0] or 0))
+        return 0
+
+    @staticmethod
+    def _has_valid_wish_list(wish_list: Any) -> bool:
+        """التحقق من اكتمال خانات الأمنيات الثلاث قبل إرسال طلب الترحال 3148/3."""
+        if isinstance(wish_list, list):
+            valid_ids = [x for x in wish_list if isinstance(x, (int, str)) and str(x).isdigit() and int(x) > 0]
+            return len(valid_ids) >= 3
+        if isinstance(wish_list, dict) and wish_list:
+            valid_ids = [v for v in wish_list.values() if isinstance(v, (int, str)) and str(v).isdigit() and int(v) > 0]
+            return len(valid_ids) >= 3
+        return False
 
     async def run(self) -> TaskResult:
         if not bool(self.config.get("enabled", True)):
@@ -315,30 +427,37 @@ class HeroConsignTask(BaseTask):
 
         # انتظار تحميل حزم التهيئة الأولية
         for _ in range(12):
-            if 'heroVoyageAgCtrl' in self.conn.init_data and 'heroCtrl' in self.conn.init_data:
+            if self.conn and 'heroVoyageAgCtrl' in self.conn.init_data and 'heroCtrl' in self.conn.init_data:
                 break
             await asyncio.sleep(0.5)
 
-        raw_voyage = self.conn.init_data.get('heroVoyageAgCtrl', {}) if self.conn else {}
-        if isinstance(raw_voyage, list):
-            voyage = raw_voyage[0] if (raw_voyage and isinstance(raw_voyage[0], dict)) else {}
-        elif isinstance(raw_voyage, dict):
-            voyage = raw_voyage
-        else:
-            voyage = {}
+        voyage = self._get_voyage_ctrl()
+        if not voyage:
+            return TaskResult.ok("⏭️ ميزة رحلات وتكليف الأبطال غير مهيأة أو مقفلة في هذه القلعة")
 
-        if not voyage or not isinstance(voyage, dict):
-            msg = "لم يتم العثور على بيانات تكليف الأبطال (heroVoyageAgCtrl) في حزم التهيئة."
-            self.log.warning(msg)
-            return TaskResult.fail(msg)
+        castle_lv = self.get_castle_level()
+        server_now = self._get_server_now()
+        unlock_time = int(float(voyage.get("unlockTime", 0) or 0))
+        initial_slots = self._normalize_consign_slots(voyage.get("consignTasks"))
 
-        raw_heroes = self.conn.init_data.get('heroCtrl', []) if self.conn else []
-        player_hero_ids = [h.get('id') for h in raw_heroes if isinstance(h, dict) and h.get('id')]
+        if (
+            castle_lv < 40
+            or (unlock_time <= 0 and not initial_slots)
+            or (unlock_time > 0 and server_now > 0 and unlock_time > server_now)
+        ):
+            return TaskResult.ok(f"⏭️ ميزة رحلات وتكليف الأبطال مقفلة (مستوى القلعة {castle_lv}/40)")
 
-        # ── المرحلة الأولى: رحلات الأبطال (Hero Voyage / Travel) ──
-        cur_travel_hero = voyage.get('heroId', 0) if isinstance(voyage, dict) else 0
-        if not cur_travel_hero or cur_travel_hero == 0:
-            target_hero_id = 5502011 if 5502011 in player_hero_ids else (player_hero_ids[0] if player_hero_ids else 5502011)
+        heroes_list = self._extract_heroes_list(self.conn.init_data.get('heroCtrl', []) if self.conn else [])
+        player_hero_ids: List[int] = []
+        for h in heroes_list:
+            raw_hid = h.get('id') or h.get('heroId') or h.get('cId')
+            if raw_hid is not None and str(raw_hid).isdigit() and int(raw_hid) > 0:
+                player_hero_ids.append(int(raw_hid))
+
+        # ── المرحلة الأولى: رحلات الأبطال (Hero Voyage / Travel - SUB 1, 2, 3) ──
+        cur_travel_hero = int(voyage.get('heroId', 0) or 0)
+        if cur_travel_hero <= 0 and player_hero_ids:
+            target_hero_id = 5502011 if 5502011 in player_hero_ids else player_hero_ids[0]
             self.log.info(f"[*] لم يتم تحديد بطل للترحال، جاري اختيار البطل {target_hero_id}...")
             r_choose = await self.conn.query("3148", "1", {"cId": target_hero_id}, timeout=8.0)
             if _is_resp_ok(r_choose):
@@ -350,60 +469,99 @@ class HeroConsignTask(BaseTask):
                 err_c = _get_resp_err(r_choose)
                 self.log.warning(f"    ✗ فشل اختيار البطل للترحال: {err_c}")
 
-        voyage_count = voyage.get('voyageCount', {}) if isinstance(voyage, dict) else {}
-        used_physical = int(voyage_count.get("1", 0)) if isinstance(voyage_count, dict) else 0
+        used_physical = self._get_used_physical_voyages(voyage)
         max_physical_travels = 10
         remaining_travels = max(0, max_physical_travels - used_physical)
 
         completed_travels = 0
-        if remaining_travels > 0 and cur_travel_hero:
-            self.log.info(f"🚀 بدء تنفيذ رحلات الأبطال المتبقية ({remaining_travels} رحلات)...")
-            while remaining_travels > 0:
-                r_travel = await self.conn.query("3148", "3", {
-                    "isItem": 0,
-                    "isGuide": False,
-                    "amount": 1
-                }, timeout=8.0)
+        castle_key = self._get_castle_cache_key()
+        blocked_until = self._VOYAGE_BLOCKED_UNTIL.get(castle_key, 0)
 
-                if _is_resp_ok(r_travel):
-                    completed_travels += 1
-                    remaining_travels -= 1
-                    v_data = r_travel.get('data', {}) if isinstance(r_travel, dict) else {}
-                    if isinstance(v_data, dict) and 'voyageCount' in v_data:
-                        voyage['voyageCount'] = v_data['voyageCount']
-                    self.log.info(f"    ✓ تم تنفيذ رحلة الترحال #{completed_travels} بنجاح.")
-                else:
-                    err_t = _get_resp_err(r_travel)
-                    self.log.warning(f"    ✗ توقف الترحال: {err_t}")
-                    break
+        if remaining_travels > 0 and cur_travel_hero > 0:
+            if blocked_until > self._get_server_now():
+                self.log.debug("ℹ️ تم تخطي الترحال مؤقتاً حتى التحديث اليومي لمنع الطلبات المرفوضة.")
+            elif self.get_lord_stamina() < self.MIN_ACTION_STAMINA:
+                self.log.info(
+                    f"ℹ️ تخطي رحلات الترحال مؤقتاً: طاقة اللورد ({self.get_lord_stamina()}) أقل من الحد الآمن ({self.MIN_ACTION_STAMINA})."
+                )
+            else:
+                # تهيئة قائمة الأمنيات (SUBCMD_HEROVOYAGE_WISH = 3148/2) إن كانت فارغة قبل الترحال
+                wish_ready = self._has_valid_wish_list(voyage.get('wishList'))
+                if not wish_ready:
+                    r_wish = await self.conn.query(
+                        "3148", "2", {"wishList": list(self.DEFAULT_VOYAGE_WISH_LIST)}, timeout=8.0
+                    )
+                    if _is_resp_ok(r_wish):
+                        voyage['wishList'] = list(self.DEFAULT_VOYAGE_WISH_LIST)
+                        wish_ready = True
+                        await asyncio.sleep(random.uniform(1.2, 2.0))
+                    else:
+                        err_w = _get_resp_err(r_wish)
+                        refresh_ts = int(float(voyage.get('shopRefreshTime', 0) or 0))
+                        now_s = self._get_server_now()
+                        self._VOYAGE_BLOCKED_UNTIL[castle_key] = refresh_ts if refresh_ts > now_s else (now_s + 14400)
+                        self.log.warning(f"    ✗ تعذر ضبط قائمة أمنيات الترحال ({err_w}) — إيقاف الترحال لهذه الدورة.")
 
-                await asyncio.sleep(random.uniform(1.6, 2.8))
+                if wish_ready:
+                    self.log.info(f"🚀 بدء تنفيذ رحلات الأبطال المتبقية ({remaining_travels} رحلات)...")
+                    while remaining_travels > 0:
+                        if self.get_lord_stamina() < self.MIN_ACTION_STAMINA:
+                            self.log.info(
+                                f"    ⏸️ توقف الترحال استباقياً: طاقة اللورد الحالية ({self.get_lord_stamina()}) أقل من {self.MIN_ACTION_STAMINA}."
+                            )
+                            break
+
+                        r_travel = await self.conn.query("3148", "3", {
+                            "isItem": 0,
+                            "isGuide": False,
+                            "amount": 1
+                        }, timeout=8.0)
+
+                        if _is_resp_ok(r_travel):
+                            completed_travels += 1
+                            remaining_travels -= 1
+                            new_used = used_physical + completed_travels
+                            v_data = r_travel.get('data', {}) if isinstance(r_travel, dict) else {}
+                            if isinstance(v_data, dict) and 'voyageCount' in v_data:
+                                voyage['voyageCount'] = v_data['voyageCount']
+                            else:
+                                vc_cur = voyage.get('voyageCount')
+                                if isinstance(vc_cur, dict):
+                                    vc_cur["1"] = new_used
+                                else:
+                                    voyage['voyageCount'] = {"1": new_used}
+                            self.log.info(f"    ✓ تم تنفيذ رحلة الترحال #{completed_travels} بنجاح.")
+                        else:
+                            err_t = _get_resp_err(r_travel)
+                            now_s = self._get_server_now()
+                            refresh_ts = int(float(voyage.get('shopRefreshTime', 0) or 0))
+                            if err_t in ("8032", "10002", "10003"):
+                                self._VOYAGE_BLOCKED_UNTIL[castle_key] = now_s + 1800
+                            else:
+                                self._VOYAGE_BLOCKED_UNTIL[castle_key] = refresh_ts if refresh_ts > now_s else (now_s + 14400)
+                            self.log.warning(f"    ✗ توقف الترحال: {err_t}")
+                            break
+
+                        await asyncio.sleep(random.uniform(1.6, 2.8))
         else:
             self.log.debug(f"ℹ️ رحلات الأبطال (الترحال): مكتملة مسبقاً ({used_physical}/10).")
 
-        # ── المرحلة الثانية: استلام جوائز مهام التكليف المنجزة (Award Consign) ──
-        raw_consign_tasks = voyage.get('consignTasks', []) if isinstance(voyage, dict) else []
-        if isinstance(raw_consign_tasks, dict):
-            consign_tasks = [v for v in raw_consign_tasks.values() if isinstance(v, dict)]
-        elif isinstance(raw_consign_tasks, list):
-            consign_tasks = [t for t in raw_consign_tasks if isinstance(t, dict)]
-        else:
-            consign_tasks = []
+        # ── المرحلة الثانية: استلام جوائز مهام التكليف المنجزة (Award Consign - SUB 5) ──
+        voyage = self._get_voyage_ctrl() or voyage
+        consign_slots = self._normalize_consign_slots(voyage.get('consignTasks'))
+        now_ts = self._get_server_now()
 
-        now_ts = int(time.time())
-
-        ready_to_claim = []
-        for idx_0, t in enumerate(consign_tasks):
-            if not isinstance(t, dict):
-                continue
-            idx_1 = idx_0 + 1
-            status = t.get('status', 1)
-            start_time = t.get('startTime', 0)
-            tid = t.get('id', 0)
-            duration = get_task_duration(tid)
-
-            if status == 3 or (status == 2 and start_time > 0 and now_ts >= (start_time + duration)):
-                ready_to_claim.append((idx_1, t))
+        # الحالة في السيرفر: 1 = غير مبدوءة | 2 = جارية أو منتهية بانتظار الاستلام | 3 = مستلمة مسبقاً!
+        ready_to_claim: List[Tuple[int, Dict[str, Any]]] = []
+        for idx_1, t in consign_slots:
+            status = int(t.get('status', 1) or 1)
+            start_time = int(float(t.get('startTime', 0) or 0))
+            tid = int(t.get('id', 0) or 0)
+            if status == 2 and start_time > 0 and tid > 0:
+                end_time = int(float(t.get('endTime', 0) or 0))
+                finish_ts = end_time if end_time > start_time else (start_time + get_task_duration(tid))
+                if now_ts >= (finish_ts + self.CLAIM_SAFETY_BUFFER_SEC):
+                    ready_to_claim.append((idx_1, t))
 
         claimed_count = 0
         if ready_to_claim:
@@ -412,47 +570,37 @@ class HeroConsignTask(BaseTask):
                 resp = await self.conn.query("3148", "5", {"index": idx_1}, timeout=8.0)
                 if _is_resp_ok(resp):
                     claimed_count += 1
+                    t['status'] = 3
+                    voyage['consignNum'] = int(voyage.get('consignNum', 0) or 0) + 1
                     self.log.info(f"    ✓ تم استلام جائزة الخانة #{idx_1} بنجاح.")
                     r_data = resp.get('data', {}) if isinstance(resp, dict) else {}
                     if isinstance(r_data, dict):
                         if 'consignTasks' in r_data:
-                            fresh_tasks = r_data['consignTasks']
-                            if isinstance(fresh_tasks, dict):
-                                consign_tasks = [v for v in fresh_tasks.values() if isinstance(v, dict)]
-                            elif isinstance(fresh_tasks, list):
-                                consign_tasks = [x for x in fresh_tasks if isinstance(x, dict)]
-                            voyage['consignTasks'] = consign_tasks
+                            self._apply_consign_tasks_delta(voyage, r_data['consignTasks'])
                         if 'consignNum' in r_data:
                             voyage['consignNum'] = r_data['consignNum']
                 else:
                     err_c = _get_resp_err(resp)
                     self.log.warning(f"    ✗ تعذر استلام جائزة الخانة #{idx_1}: {err_c}")
+                    if err_c in ("2001", "ERR_CONSIGN_STATUS_ERROR"):
+                        break
 
                 await asyncio.sleep(random.uniform(1.5, 2.7))
 
-            fresh_voyage = self.conn.init_data.get('heroVoyageAgCtrl', voyage) if self.conn else voyage
-            if isinstance(fresh_voyage, list):
-                voyage = fresh_voyage[0] if (fresh_voyage and isinstance(fresh_voyage[0], dict)) else voyage
-            elif isinstance(fresh_voyage, dict):
-                voyage = fresh_voyage
-            raw_consign_tasks = voyage.get('consignTasks', consign_tasks) if isinstance(voyage, dict) else consign_tasks
-            if isinstance(raw_consign_tasks, dict):
-                consign_tasks = [v for v in raw_consign_tasks.values() if isinstance(v, dict)]
-            elif isinstance(raw_consign_tasks, list):
-                consign_tasks = [x for x in raw_consign_tasks if isinstance(x, dict)]
+            voyage = self._get_voyage_ctrl() or voyage
+            consign_slots = self._normalize_consign_slots(voyage.get('consignTasks'))
         else:
             self.log.debug("ℹ️ لا توجد صناديق/جوائز مهام منجزة جاهزة للاستلام حالياً. المتابعة إلى تكليف الأبطال...")
 
-        # ── المرحلة الثالثة: تكليف الأبطال (Hero Consign) ──
+        # ── المرحلة الثالثة: تكليف الأبطال (Hero Consign - SUB 4) ──
         consign_count = int(voyage.get('consignCount', 0) or 0) if isinstance(voyage, dict) else 0
         daily_limit = 5
         remaining = max(0, daily_limit - consign_count)
 
+        # استبعاد الأبطال المشغولين فعلياً في مهام تكليف جارية (status == 2) فقط دون استبعاد حراس السور
         busy_hero_ids = set()
-        for t in consign_tasks:
-            if not isinstance(t, dict):
-                continue
-            if t.get('status') == 2:
+        for _, t in consign_slots:
+            if int(t.get('status', 1) or 1) == 2:
                 heros = t.get('heros')
                 if isinstance(heros, list):
                     busy_hero_ids.update([int(x) for x in heros if str(x).isdigit()])
@@ -460,17 +608,18 @@ class HeroConsignTask(BaseTask):
                     busy_hero_ids.update([int(x) for x in heros.values() if str(x).isdigit()])
 
         available_heroes = []
-        for h in raw_heroes:
-            if not isinstance(h, dict):
+        for h in heroes_list:
+            raw_hid = h.get('id') or h.get('heroId') or h.get('cId')
+            if raw_hid is None or not str(raw_hid).isdigit():
                 continue
-            hid = h.get('id')
-            if not hid or hid in busy_hero_ids:
+            hid = int(raw_hid)
+            if hid <= 0 or hid in busy_hero_ids:
                 continue
             meta = HEROES_META.get(hid, {})
             available_heroes.append({
                 'id': hid,
-                'lv': int(h.get('lv', 1)),
-                'star': int(h.get('star', 1)),
+                'lv': int(h.get('lv', 1) or 1),
+                'star': int(h.get('star', 1) or 1),
                 'quality': meta.get('quality', 0),
                 'type': meta.get('type', 0),
             })
@@ -478,12 +627,9 @@ class HeroConsignTask(BaseTask):
         executed_count = 0
         if remaining > 0:
             solvable_tasks = []
-            for idx_0, t in enumerate(consign_tasks):
-                if not isinstance(t, dict):
-                    continue
-                idx_1 = idx_0 + 1
+            for idx_1, t in consign_slots:
                 cid = t.get('condition')
-                status = t.get('status', 1)
+                status = int(t.get('status', 1) or 1)
                 if status == 1:
                     sol = solve_task(available_heroes, cid)
                     if sol:
@@ -496,40 +642,58 @@ class HeroConsignTask(BaseTask):
             )
 
             if solvable_tasks:
-                self.log.info(f"🚀 بدء تنفيذ مهام التكليف المتاحة (المتبقي: {remaining})...")
-                for idx_1, t, _ in solvable_tasks:
-                    if remaining <= 0:
-                        break
-                    if not isinstance(t, dict):
-                        continue
-                    cid = t.get('condition')
-                    sol = solve_task(available_heroes, cid)
-                    if not sol:
-                        continue
+                if self.get_lord_stamina() < self.MIN_ACTION_STAMINA:
+                    self.log.info(
+                        f"ℹ️ تخطي بدء مهام تكليف جديدة: طاقة اللورد ({self.get_lord_stamina()}) أقل من الحد الآمن ({self.MIN_ACTION_STAMINA}) لتجنب كود 8032."
+                    )
+                else:
+                    self.log.info(f"🚀 بدء تنفيذ مهام التكليف المتاحة (المتبقي: {remaining})...")
+                    for idx_1, t, _ in solvable_tasks:
+                        if remaining <= 0:
+                            break
+                        if self.get_lord_stamina() < self.MIN_ACTION_STAMINA:
+                            self.log.info(
+                                f"    ⏸️ توقف بدء مهام التكليف استباقياً: طاقة اللورد ({self.get_lord_stamina()}) أقل من {self.MIN_ACTION_STAMINA}."
+                            )
+                            break
+                        cid = t.get('condition')
+                        sol = solve_task(available_heroes, cid)
+                        if not sol:
+                            continue
 
-                    resp = await self.conn.query("3148", "4", {
-                        "index": idx_1,
-                        "heroIds": sol
-                    }, timeout=8.0)
+                        resp = await self.conn.query("3148", "4", {
+                            "index": idx_1,
+                            "heroIds": sol
+                        }, timeout=8.0)
 
-                    if _is_resp_ok(resp):
-                        executed_count += 1
-                        remaining -= 1
-                        self.log.info(f"    ✓ تم بدء مهمة التكليف #{idx_1} بنجاح بالأبطال {sol}")
-                        used_set = set(sol)
-                        available_heroes = [h for h in available_heroes if h['id'] not in used_set]
-                    else:
-                        err_msg = _get_resp_err(resp)
-                        self.log.warning(f"    ✗ فشل تنفيذ المهمة #{idx_1}: {err_msg}")
-                        break
+                        if _is_resp_ok(resp):
+                            executed_count += 1
+                            remaining -= 1
+                            t['status'] = 2
+                            t['startTime'] = self._get_server_now()
+                            t['heros'] = list(sol)
+                            voyage['consignCount'] = int(voyage.get('consignCount', 0) or 0) + 1
+                            r_data = resp.get('data', {}) if isinstance(resp, dict) else {}
+                            if isinstance(r_data, dict):
+                                if 'consignTasks' in r_data:
+                                    self._apply_consign_tasks_delta(voyage, r_data['consignTasks'])
+                                if 'consignCount' in r_data:
+                                    voyage['consignCount'] = r_data['consignCount']
+                            self.log.info(f"    ✓ تم بدء مهمة التكليف #{idx_1} بنجاح بالأبطال {sol}")
+                            used_set = set(sol)
+                            available_heroes = [h for h in available_heroes if h['id'] not in used_set]
+                        else:
+                            err_msg = _get_resp_err(resp)
+                            self.log.warning(f"    ✗ فشل تنفيذ المهمة #{idx_1}: {err_msg}")
+                            break
 
-                    await asyncio.sleep(random.uniform(1.6, 2.9))
+                        await asyncio.sleep(random.uniform(1.6, 2.9))
             else:
                 self.log.info("ℹ️ لا توجد مهام تكليف جاهزة تتوفر شروطها مع الأبطال المتاحين حالياً.")
         else:
             self.log.info(f"ℹ️ استنفد الحد اليومي لمهام التكليف ({consign_count}/{daily_limit}).")
 
-        # فحص صندوق الهدايا التراكمي
+        # فحص صندوق الهدايا التراكمي (SUB 7)
         gift_claimed = False
         consign_num = int(voyage.get('consignNum', 0) or 0) if isinstance(voyage, dict) else 0
         if (consign_num // 15) > 0:
@@ -537,6 +701,11 @@ class HeroConsignTask(BaseTask):
             r_gift = await self.conn.query("3148", "7", {}, timeout=6.0)
             if _is_resp_ok(r_gift):
                 gift_claimed = True
+                g_data = r_gift.get('data', {}) if isinstance(r_gift, dict) else {}
+                if isinstance(g_data, dict) and 'consignNum' in g_data:
+                    voyage['consignNum'] = g_data['consignNum']
+                else:
+                    voyage['consignNum'] = max(0, consign_num - 15)
                 self.log.info("    ✓ تم استلام صندوق الهدايا التراكمي بنجاح.")
 
         msg = (

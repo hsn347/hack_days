@@ -3,15 +3,19 @@ import { AdminLayout } from '../components/layout/AdminLayout'
 import {
   ShieldCheck, Globe, RefreshCw, Zap, CheckCircle2,
   XCircle, Server, ChevronDown, ChevronUp,
-  ArrowRightLeft, Check, Sparkles
+  ArrowRightLeft, Check, Sparkles, Unlink, UserMinus, Search, X
 } from 'lucide-react'
 import { clsx } from 'clsx'
 import {
   getAdminProxies,
   testAdminProxy,
   toggleAdminNetworkMode,
+  getAdminProxyBoundUsers,
+  unbindAllAdminProxies,
+  unbindUserAdminProxies,
   type ProxyCardInfo,
-  type NetworkMode
+  type NetworkMode,
+  type BoundProxyUser
 } from '../lib/botApi'
 import toast from 'react-hot-toast'
 
@@ -34,6 +38,16 @@ export function AdminProxiesPage() {
   const [targetMode, setTargetMode] = useState<NetworkMode | null>(null)
   const [serverIp, setServerIp] = useState<string>('')
   const [isToggling, setIsToggling] = useState(false)
+
+  // Unbind All & User Modals State
+  const [showUnbindAllModal, setShowUnbindAllModal] = useState(false)
+  const [isUnbindingAll, setIsUnbindingAll] = useState(false)
+  const [showUnbindUserModal, setShowUnbindUserModal] = useState(false)
+  const [boundUsers, setBoundUsers] = useState<BoundProxyUser[]>([])
+  const [loadingBoundUsers, setLoadingBoundUsers] = useState(false)
+  const [userSearch, setUserSearch] = useState('')
+  const [confirmingUid, setConfirmingUid] = useState<string | null>(null)
+  const [unbindingUid, setUnbindingUid] = useState<string | null>(null)
 
   const fetchProxies = async (isManual = false) => {
     if (isManual) setRefreshing(true)
@@ -96,6 +110,61 @@ export function AdminProxiesPage() {
     }
   }
 
+  const openUnbindUserModal = async () => {
+    setShowUnbindUserModal(true)
+    setUserSearch('')
+    setConfirmingUid(null)
+    setLoadingBoundUsers(true)
+    try {
+      const res = await getAdminProxyBoundUsers()
+      setBoundUsers(res.users || [])
+    } catch (err: any) {
+      toast.error(err.message || 'تعذر جلب المستخدمين المربوطين')
+    } finally {
+      setLoadingBoundUsers(false)
+    }
+  }
+
+  const handleConfirmUnbindAll = async () => {
+    setIsUnbindingAll(true)
+    try {
+      const res = await unbindAllAdminProxies()
+      setShowUnbindAllModal(false)
+      toast.success(res.message || 'تم فك ربط جميع القلاع بنجاح')
+      fetchProxies()
+    } catch (err: any) {
+      toast.error(err.message || 'فشل فك ربط القلاع')
+    } finally {
+      setIsUnbindingAll(false)
+    }
+  }
+
+  const handleUnbindUser = async (user: BoundProxyUser) => {
+    setUnbindingUid(user.uid)
+    try {
+      const res = await unbindUserAdminProxies(user.uid)
+      setBoundUsers(prev => prev.filter(u => u.uid !== user.uid))
+      setConfirmingUid(null)
+      toast.success(res.message || `تم فك ربط قلاع ${user.username}`)
+      fetchProxies()
+    } catch (err: any) {
+      toast.error(err.message || 'فشل فك ربط قلاع المستخدم')
+    } finally {
+      setUnbindingUid(null)
+    }
+  }
+
+  const filteredBoundUsers = React.useMemo(() => {
+    const q = userSearch.trim().toLowerCase()
+    if (!q) return boundUsers
+    return boundUsers.filter(u =>
+      u.username.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q) ||
+      u.uid.toLowerCase().includes(q) ||
+      u.bound_castles.some(em => em.toLowerCase().includes(q))
+    )
+  }, [boundUsers, userSearch])
+
   const toggleExpand = (ip: string) => {
     setExpandedIps(prev => {
       const next = new Set(prev)
@@ -152,7 +221,7 @@ export function AdminProxiesPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 self-end sm:self-auto">
+          <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto">
             {/* 3-way Mode Switcher */}
             <div className="flex items-center p-1 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200/80 dark:border-white/10 text-xs gap-1">
               {/* Option 1: Static Residential (Paid - Default) */}
@@ -215,6 +284,24 @@ export function AdminProxiesPage() {
                 <span>مباشر</span>
               </button>
             </div>
+
+            <button
+              onClick={openUnbindUserModal}
+              disabled={totalCastles === 0}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <UserMinus size={13} />
+              <span>فك ربط مستخدم</span>
+            </button>
+
+            <button
+              onClick={() => setShowUnbindAllModal(true)}
+              disabled={totalCastles === 0}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 transition cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Unlink size={13} />
+              <span>فك ربط الكل</span>
+            </button>
 
             <button
               onClick={() => fetchProxies(true)}
@@ -341,6 +428,156 @@ export function AdminProxiesPage() {
                   {isToggling ? <RefreshCw size={13} className="animate-spin" /> : <Check size={14} />}
                   <span>تأكيد التبديل</span>
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Unbind All Modal */}
+        {showUnbindAllModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+            <div className="bg-white dark:bg-[#0c140f] border border-slate-200 dark:border-rose-500/30 rounded-2xl w-full max-w-md p-5 shadow-2xl space-y-4" dir="rtl">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-xl border shrink-0 bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400">
+                  <Unlink size={20} />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-base">
+                    فك ربط كل القلاع
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    القلاع المربوطة: <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{totalCastles} قلعة</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                ستُوزّع تلقائياً في دورتها القادمة دون مقاطعة البوتات المتصلة حالياً.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  onClick={() => setShowUnbindAllModal(false)}
+                  disabled={isUnbindingAll}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  onClick={handleConfirmUnbindAll}
+                  disabled={isUnbindingAll}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isUnbindingAll ? <RefreshCw size={13} className="animate-spin" /> : <Unlink size={14} />}
+                  <span>تأكيد الفك</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Unbind User Modal */}
+        {showUnbindUserModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+            <div className="bg-white dark:bg-[#0c140f] border border-slate-200 dark:border-emerald-500/30 rounded-2xl w-full max-w-lg p-5 shadow-2xl space-y-3.5" dir="rtl">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl border shrink-0 bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400">
+                    <UserMinus size={18} />
+                  </div>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-base">
+                    فك ربط مستخدم
+                  </h3>
+                </div>
+                <button
+                  onClick={() => {
+                    setShowUnbindUserModal(false)
+                    setConfirmingUid(null)
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+                  aria-label="إغلاق"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="relative">
+                <Search size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="بحث بالاسم أو الإيميل أو القلعة..."
+                  className="w-full pr-9 pl-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500/50"
+                />
+              </div>
+
+              <div className="max-h-80 overflow-y-auto space-y-2 pl-1">
+                {loadingBoundUsers ? (
+                  <div className="flex items-center justify-center py-10 text-emerald-500">
+                    <RefreshCw size={18} className="animate-spin" />
+                  </div>
+                ) : filteredBoundUsers.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                    {boundUsers.length === 0 ? 'لا يوجد مستخدمون بقلاع مربوطة' : 'لا توجد نتائج مطابقة'}
+                  </div>
+                ) : (
+                  filteredBoundUsers.map((u) => {
+                    const isConfirming = confirmingUid === u.uid
+                    const isBusy = unbindingUid === u.uid
+                    return (
+                      <div
+                        key={u.uid}
+                        className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/70 dark:border-white/10"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                              {u.username}
+                            </span>
+                            <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                              {u.bound_castles_count} قلعة
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            {u.email}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isConfirming ? (
+                            <>
+                              <button
+                                onClick={() => handleUnbindUser(u)}
+                                disabled={isBusy}
+                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {isBusy && <RefreshCw size={11} className="animate-spin" />}
+                                <span>تأكيد؟</span>
+                              </button>
+                              <button
+                                onClick={() => setConfirmingUid(null)}
+                                disabled={isBusy}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-white/10 cursor-pointer"
+                                aria-label="إلغاء"
+                              >
+                                <X size={13} />
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmingUid(u.uid)}
+                              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 cursor-pointer"
+                            >
+                              <Unlink size={12} />
+                              <span>فك الربط</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
               </div>
             </div>
           </div>

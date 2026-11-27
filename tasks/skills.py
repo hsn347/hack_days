@@ -63,6 +63,7 @@ if _ROOT_DIR not in sys.path:
 
 import asyncio
 import logging
+import math
 import random
 import time
 import argparse
@@ -71,6 +72,36 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from tasks.base_task import BaseTask, TaskResult
 from game_client import GameConnection
 from core.session_manager import SessionManager
+
+
+# ════════════════════════════════════════════════════════════════════
+#  ثوابت كود اللعبة: البافات المرتبطة بالمهارات وشروط فتح الأطقم
+# ════════════════════════════════════════════════════════════════════
+
+SKILL_BUFF_MAP: Dict[str, Tuple[int, ...]] = {
+    "gather": (4507,),
+    "warehouse": (5350, 5351),
+    "fast_dig": (5429,),
+}
+
+BUFF_DEFAULT_DURATIONS: Dict[int, int] = {
+    4507: 7200,   # ساعتان (الجمع السريع 12022)
+    5350: 14400,  # 4 ساعات (حصاد الموارد Lv.1 58120)
+    5351: 28800,  # 8 ساعات (حصاد الموارد Lv.2 58121)
+    5429: 7200,   # ساعتان (الاستخراج السريع 12028)
+}
+
+SKILL_SET_UNLOCK_REQUIREMENTS: Dict[str, Tuple[int, int]] = {
+    # set_id -> (min_castle_lv, min_vip_lv)
+    "1": (1, 0),
+    "2": (10, 0),
+    "3": (10, 7),
+    "4": (10, 12),
+}
+
+BEAUTY_UNLOCK_CASTLE_LV = 15
+RESOURCE_FARM_BIDS = (201, 202, 203, 204)
+SKILL_CD_SAFETY_BUFFER_SEC = 1.0
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -140,7 +171,8 @@ SKILL_ALIASES: Dict[str, str] = {
 
 def find_skill_location(
     data_source: Any,
-    skill_identifier: Union[int, str]
+    skill_identifier: Union[int, str],
+    server_now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     دالة فحص وتحديد الطقم أو الأطقم التي تتواجد فيها مهارة معينة.
@@ -151,6 +183,7 @@ def find_skill_location(
           * قاموس conn.init_data الكامل
           * كائن GameConnection
       - skill_identifier: معرف المهارة برقم (مثال: 13021) أو اسم/مفتاح (مثال: 'stamina' أو 'الطاقة الوافرة')
+      - server_now: توقيت السيرفر الموثق (اختياري؛ يتم استخراجه تلقائياً من memory_engine إن وُجد)
 
     المخرجات:
       قاموس يحتوي على:
@@ -162,19 +195,44 @@ def find_skill_location(
         - recommended_set: الطقم الأفضل للاستخدام (النشط إن وجد، أو أول طقم يحوي المهارة)
         - needs_set_switch: هل يلزم إرسال أمر تبديل الطقم (1002/23) لتفعيلها؟
         - sets: قائمة تفصيلية بكل الأطقم التي وُجدت بها المهارة ونقاطها واسم الطقم
-        - cooldown: تفاصيل وقت التبريد المتبقي إن وُجد
+        - cooldown: تفاصيل وقت التبريد المتبقي إن وُجد (معتمدة على توقيت السيرفر و isWaitCB)
     """
-    # 1. استخراج قاموس lordSkillCtrl بمرونة
+    # 1. استخراج قاموس lordSkillCtrl وتوقيت السيرفر الموثق بمرونة
     lord_skill: Dict[str, Any] = {}
+    resolved_now: Optional[float] = float(server_now) if server_now is not None else None
+
+    if hasattr(data_source, "memory_engine") and data_source.memory_engine is not None and resolved_now is None:
+        get_srv = getattr(data_source.memory_engine, "get_server_now", None) or getattr(data_source.memory_engine, "get_server_time", None)
+        if callable(get_srv):
+            try:
+                resolved_now = float(get_srv())
+            except Exception:
+                resolved_now = None
+
     if hasattr(data_source, "init_data"):
-        lord_skill = getattr(data_source, "init_data", {}).get("lordSkillCtrl", {})
+        init_d = getattr(data_source, "init_data", {}) or {}
+        lord_skill = init_d.get("lordSkillCtrl", {}) if isinstance(init_d, dict) else {}
+        if resolved_now is None and isinstance(init_d, dict):
+            tc = init_d.get("timeCtrl")
+            if isinstance(tc, (int, float)) and not isinstance(tc, bool) and tc > 1_000_000_000:
+                resolved_now = float(tc)
     elif isinstance(data_source, dict):
         if "lordSkillCtrl" in data_source:
-            lord_skill = data_source.get("lordSkillCtrl", {})
+            lord_skill = data_source.get("lordSkillCtrl", {}) or {}
+            if resolved_now is None:
+                tc = data_source.get("timeCtrl")
+                if isinstance(tc, (int, float)) and not isinstance(tc, bool) and tc > 1_000_000_000:
+                    resolved_now = float(tc)
         elif "setListData" in data_source or "activeSetID" in data_source:
             lord_skill = data_source
         else:
-            lord_skill = data_source.get("lordSkillCtrl", {})
+            lord_skill = data_source.get("lordSkillCtrl", {}) or {}
+
+    if not isinstance(lord_skill, dict):
+        lord_skill = {}
+
+    if resolved_now is None:
+        resolved_now = time.time()
 
     # 2. تحديد المعرف الرقمي وبيانات المهارة المستهدفة
     target_str = str(skill_identifier).strip().lower()

@@ -209,12 +209,12 @@ def _pick_combat_heroes(heroes: list, max_count: int = 2, busy: Set[int] = None,
         hid = hero.get('id')
         if not hid or hid in busy:
             continue
-        if hero.get('status', {}).get('state', 0) != 0:
+        hid_str = str(hid)
+        if hid_str.startswith('5502') or hid_str.startswith('5503'):
             continue
 
-        hid_str = str(hid)
-        # استبعاد أبطال الجمع (5502xxx) والدعم (5503xxx) نهائياً من أي معركة
-        if hid_str.startswith('5502') or hid_str.startswith('5503'):
+        # في heroDef.lua: فقط state == 1 (battle) مشغول بمسيرة؛ حالة 2 (garrison على السور) متاحة
+        if str(hero.get('status', {}).get('state', 0)) == '1':
             continue
 
         skills = hero.get('skillList', {})
@@ -954,8 +954,12 @@ class MonsterTask(BaseTask):
         while sent_count < max_marches:
             current_target_idx = sent_count + 1
 
-            self.log.debug(f"🚀 محاولة إرسال مسيرة الهجوم رقم ({current_target_idx}/{max_marches})...")
-            result_code = await self._send_one_attack(map_type, sub_type, min_lv, max_lv, search_range, formation_id, troops_cfg)
+            if await self.get_available_marches_count() <= 0:
+                result_code = "QUEUE_FULL"
+            else:
+                self._busy.update(await self.get_live_busy_hero_ids())
+                self.log.debug(f"🚀 محاولة إرسال مسيرة الهجوم رقم ({current_target_idx}/{max_marches})...")
+                result_code = await self._send_one_attack(map_type, sub_type, min_lv, max_lv, search_range, formation_id, troops_cfg)
             last_result = result_code
 
             if result_code == "SUCCESS":
@@ -973,7 +977,7 @@ class MonsterTask(BaseTask):
                     break
 
                 cur_act = await self.get_active_marches_count()
-                max_q = max(getattr(self, '_max_castle_queues', 0), max(1, cur_act))
+                max_q = await self.get_max_marches_capacity()
                 self._max_castle_queues = max_q
 
                 queue_freed = False
@@ -1001,7 +1005,7 @@ class MonsterTask(BaseTask):
                         )
 
                 if queue_freed:
-                    self._busy.clear()
+                    self._busy = await self.get_live_busy_hero_ids()
                     self._used_army.clear()
                     await self._load_heroes()
                     continue
@@ -1021,7 +1025,7 @@ class MonsterTask(BaseTask):
                     wait_cycles += 1
                     self.log.info(f"⏳ [أبطال مشغولون ({wait_cycles}/{max_wait_cycles})] بانتظار عودة الأبطال من المسيرات (انتظار {wait_interval:.0f} ثانية)...")
                     await asyncio.sleep(wait_interval)
-                    self._busy.clear()
+                    self._busy = await self.get_live_busy_hero_ids()
                     self._used_army.clear()
                     await self._load_heroes()
                     continue
@@ -1156,6 +1160,7 @@ class MonsterTask(BaseTask):
 
         if not self._heroes:
             await self._load_heroes()
+        self._busy.update(await self.get_live_busy_hero_ids())
 
         if form_heroes:
             flat_heroes = []
@@ -1172,7 +1177,7 @@ class MonsterTask(BaseTask):
                     hid = int(h)
                     if hid not in self._busy:
                         hero_data = next((x for x in self._heroes if x.get('id') == hid), None)
-                        if hero_data and hero_data.get('status', {}).get('state', 0) == 0:
+                        if hero_data and str(hero_data.get('status', {}).get('state', 0)) != '1':
                             available_form_heroes.append(hid)
 
             if len(available_form_heroes) >= 2:
@@ -1201,7 +1206,7 @@ class MonsterTask(BaseTask):
             elif len(chosen_heroes) == 1:
                 self.log.debug(f"⚔️ بطل حرب واحد متاح بالقلعة: {chosen_heroes}")
             else:
-                any_cands = [int(h['id']) for h in self._heroes if isinstance(h, dict) and h.get('id') and int(h['id']) not in self._busy and h.get('status', {}).get('state', 0) == 0]
+                any_cands = [int(h['id']) for h in self._heroes if isinstance(h, dict) and h.get('id') and int(h['id']) not in self._busy and str(h.get('status', {}).get('state', 0)) != '1']
                 if any_cands:
                     chosen_heroes = any_cands[:2]
                     self.log.debug(f"⚠️ بديل اضطراري: تم اختيار أي أبطال متاحين ({len(chosen_heroes)}): {chosen_heroes}")
@@ -1472,6 +1477,22 @@ class MonsterTask(BaseTask):
                     }
                 }
 
+            # فحص لحظي لطاقة اللورد والذاكرة الحية قبل الإرسال لمنع 8032 و 8004 و 9007020
+            required_stamina = 20 if map_type == 35 else 5
+            if self.get_lord_stamina() < required_stamina:
+                await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+                return "STAMINA_EMPTY"
+            prev_active = await self.get_active_marches_count()
+            if prev_active >= await self.get_max_marches_capacity(allow_network=False):
+                await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+                return "QUEUE_FULL"
+            live_busy = await self.get_live_busy_hero_ids()
+            if any(hid in live_busy for hid in chosen_heroes):
+                self._busy.update(live_busy)
+                await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+                return "HERO_BUSY"
+
+            pre_army_snapshot = self.snapshot_raw_total_army()
             r_attack = await self.conn.query('1007', '2', attack_payload)
             if not r_attack:
                 await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
@@ -1480,12 +1501,12 @@ class MonsterTask(BaseTask):
             err = str(r_attack.get('err', '0'))
             if err == '0':
                 self.log.info(f"✅ هجوم ناجح! → {target_id} (لفل {t_lv}) | أبطال={chosen_heroes} | جنود={total_troops:,}")
-                # ✅ نجاح — تثبيت الاستبعاد في الملف
+                # ✅ نجاح — تثبيت الاستبعاد في الملف ومزامنة وصول إشعار المسيرة
                 await self._exclude_mgr.confirm(self.uid, target_id, kingdom_id=kingdom_id)
                 for hid in chosen_heroes:
                     self._busy.add(hid)
-                for item in army_list:
-                    self._used_army[item['id']] = self._used_army.get(item['id'], 0) + item['num']
+                await self.wait_for_march_sync_after_dispatch(prev_active)
+                self.record_dispatched_army(army_list, pre_army_snapshot)
                 await asyncio.sleep(round(random.uniform(6.5, 9.5), 2))
                 return "SUCCESS"
             elif err in ('8004', '9007004'):

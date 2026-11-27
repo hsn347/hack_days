@@ -61,8 +61,8 @@ class PrestigeBoxTask(BaseTask):
         super().__init__(conn, config or {})
 
     async def _refresh_merit_data(self) -> Dict[str, Any]:
-        """تجديد بيانات مهام الهيبة ونقاط النشاط اليومي من السيرفر مباشرة عبر BaseTask."""
-        await self.refresh_prestige_data(force=True)
+        """قراءة بيانات مهام الهيبة ونقاط النشاط اليومي من الذاكرة الحية (Zero-Request — بدون 1000/1)."""
+        await self.refresh_prestige_data(force=False)
         return self.conn.init_data.get("meritoriousTaskCtrl", {})
 
     def get_ready_boxes(self, merit_data: Dict[str, Any]) -> Tuple[int, List[int], List[int]]:

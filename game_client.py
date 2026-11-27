@@ -488,7 +488,7 @@ class GateClient:
         self._explicit_close: bool = False
         self._last_query_time: float = 0.0  # توقيت آخر طلب API
         self.log_callback: Optional[Callable[[str], Any]] = None
-        self.memory_terminal_trace: bool = True
+        self.memory_terminal_trace: bool = False
         self._connect_started_at: float = 0.0
         self._last_notify_at: float = 0.0
         self._last_idle_notify_log_at: float = 0.0
@@ -933,25 +933,16 @@ class GateClient:
         exists = ctrl_name in self.init_data
         return exists, self.init_data.get(ctrl_name, {})
 
-    async def wait_for_memory_ready(self, timeout: float = 30.0, auto_fetch_missing: bool = True, grace_period: float = 0.0) -> bool:
+    async def wait_for_memory_ready(self, timeout: float = 30.0, auto_fetch_missing: bool = False, grace_period: float = 0.0) -> bool:
         """
-        بوابة جاهزية الذاكرة الصارمة (Strict Memory Readiness Gate).
-        تتحقق من اكتمال كافة المتحكمات الأساسية CRITICAL_STARTUP_CONTROLLERS في الذاكرة الحية.
-        في حال نقص أي متحكم وكان auto_fetch_missing=True، ترسل الاستعلامات التعويضية المحددة:
-          - cityCtrl: CMD 1001 / Sub 1
-          - lordInfoCtrl: CMD 1002 / Sub 7
-          - queueCtrl: CMD 1003 / Sub 1
-          - armyCtrl: CMD 1005 / Sub 1
-          - backpackCtrl: CMD 1004 / Sub 1
-          - local_queues: CMD 1007 / Sub 1000
-        تنتظر حتى اكتمال البيانات أو انقضاء مهلة timeout مع إعطاء مهلة سماح (grace_period) لبث السيرفر التلقائي.
+        بوابة جاهزية الذاكرة الصارمة (Strict Memory Readiness Gate — Zero-Request).
+        تنتظر اكتمال كافة المتحكمات الأساسية CRITICAL_STARTUP_CONTROLLERS في الذاكرة الحية
+        القادمة تلقائياً من حزمة التهيئة الأولية (1000/1) دون إرسال أي طلبات تعويضية إضافية.
 
         Returns:
             True إذا اكتملت الذاكرة وأصبحت جاهزة، False إذا انتهت المهلة دون اكتمالها.
         """
         start_time = time.time()
-        fallback_sent = False
-        effective_grace = grace_period if grace_period > 0.0 else (2.0 if timeout >= 5.0 else 0.0)
 
         while time.time() - start_time < timeout:
             if not self._alive:
@@ -959,34 +950,11 @@ class GateClient:
 
             res = self.memory_engine.is_memory_ready()
             is_ready = res[0] if isinstance(res, tuple) else bool(res)
-            missing = res[1] if (isinstance(res, tuple) and len(res) > 1) else []
 
             if is_ready:
                 return True
 
-            if auto_fetch_missing and not fallback_sent and (time.time() - start_time >= effective_grace):
-                fallback_sent = True
-                missing_set = set(missing) if missing else {
-                    c for c in ("cityCtrl", "lordInfoCtrl", "queueCtrl", "armyCtrl", "heroCtrl", "backpackCtrl")
-                    if c not in self.init_data
-                }
-
-                # إرسال استعلامات التعويض المحددة في CONTROLLER_WHITELIST_SPEC
-                if any(k.startswith("cityCtrl") for k in missing_set):
-                    self.send_nowait('1001', '1', {})
-                if any(k.startswith("lordInfoCtrl") for k in missing_set):
-                    uid = getattr(self.creds, 'uid', '') if hasattr(self, 'creds') else ''
-                    self.send_nowait('1002', '7', {'uid': uid} if uid else {})
-                if any(k.startswith("queueCtrl") for k in missing_set):
-                    self.send_nowait('1003', '1', {})
-                if any(k.startswith("armyCtrl") or k.startswith("heroCtrl") for k in missing_set):
-                    self.send_nowait('1005', '1', {})
-                if any(k.startswith("backpackCtrl") for k in missing_set):
-                    self.send_nowait('1004', '1', {})
-                if not getattr(self.memory_engine, 'local_queues_synced', False) or not self.local_queues_map:
-                    self.send_nowait('1007', '1000', {})
-
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.2)
 
         # فحص أخير عند انتهاء المهلة
         res = self.memory_engine.is_memory_ready()
@@ -1228,7 +1196,7 @@ class GameConnection:
             return self._gate.check_and_merge_controller(ctrl_name)
         return False, {}
 
-    async def wait_for_memory_ready(self, timeout: float = 30.0, auto_fetch_missing: bool = True, grace_period: float = 0.0) -> bool:
+    async def wait_for_memory_ready(self, timeout: float = 30.0, auto_fetch_missing: bool = False, grace_period: float = 0.0) -> bool:
         """تفويض مباشر لبوابة جاهزية الذاكرة في GateClient."""
         if self._gate:
             return await self._gate.wait_for_memory_ready(timeout=timeout, auto_fetch_missing=auto_fetch_missing, grace_period=grace_period)

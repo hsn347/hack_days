@@ -115,9 +115,12 @@ class StrongholdTask(BaseTask):
         while sent_count < max_marches:
             current_target_idx = sent_count + 1
 
-
-            self.log.debug(f"🚀 محاولة إرسال مسيرة المعقل رقم ({current_target_idx}/{max_marches})...")
-            result_code = await self._send_one_stronghold(min_lv, max_lv, search_range, formation_id, troops_cfg)
+            if await self.get_available_marches_count() <= 0:
+                result_code = "QUEUE_FULL"
+            else:
+                self._busy.update(await self.get_live_busy_hero_ids())
+                self.log.debug(f"🚀 محاولة إرسال مسيرة المعقل رقم ({current_target_idx}/{max_marches})...")
+                result_code = await self._send_one_stronghold(min_lv, max_lv, search_range, formation_id, troops_cfg)
             last_result = result_code
 
             if result_code == "SUCCESS":
@@ -135,7 +138,7 @@ class StrongholdTask(BaseTask):
                     break
 
                 cur_act = await self.get_active_marches_count()
-                max_q = max(getattr(self, '_max_castle_queues', 0), max(1, cur_act))
+                max_q = await self.get_max_marches_capacity()
                 self._max_castle_queues = max_q
 
                 queue_freed = False
@@ -163,7 +166,7 @@ class StrongholdTask(BaseTask):
                         )
 
                 if queue_freed:
-                    self._busy.clear()
+                    self._busy = await self.get_live_busy_hero_ids()
                     self._used_army.clear()
                     await self._load_heroes()
                     continue
@@ -180,7 +183,7 @@ class StrongholdTask(BaseTask):
                     wait_cycles += 1
                     self.log.info(f"⏳ [أبطال مشغولون ({wait_cycles}/{max_wait_cycles})] بانتظار عودة الأبطال من المسيرات (انتظار {wait_interval:.0f} ثانية)...")
                     await asyncio.sleep(wait_interval)
-                    self._busy.clear()
+                    self._busy = await self.get_live_busy_hero_ids()
                     self._used_army.clear()
                     await self._load_heroes()
                     continue
@@ -364,6 +367,21 @@ class StrongholdTask(BaseTask):
                 "pets": pets_list
             }
 
+            # فحص لحظي لطاقة اللورد (20) والذاكرة الحية قبل الإرسال لمنع 8032 و 8004 و 9007020
+            if self.get_lord_stamina() < 20:
+                await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+                return "STAMINA_EMPTY"
+            prev_active = await self.get_active_marches_count()
+            if prev_active >= await self.get_max_marches_capacity(allow_network=False):
+                await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+                return "QUEUE_FULL"
+            live_busy = await self.get_live_busy_hero_ids()
+            if any(hid in live_busy for hid in chosen_heroes):
+                self._busy.update(live_busy)
+                await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
+                return "HERO_BUSY"
+
+            pre_army_snapshot = self.snapshot_raw_total_army()
             r_attack = await self.conn.query('1007', '2', attack_payload)
             if not r_attack:
                 await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
@@ -372,12 +390,12 @@ class StrongholdTask(BaseTask):
             err = str(r_attack.get('err', '0'))
             if err == '0':
                 self.log.info(f"✅ [المعقل] إرسال مسيرة بنجاح إلى معقل لفل {t_lv} عند ({tx}, {ty}) | جنود: {total_troops:,}")
-                # ✅ نجاح — تثبيت الاستبعاد في الملف
+                # ✅ نجاح — تثبيت الاستبعاد في الملف ومزامنة وصول إشعار المسيرة
                 await self._exclude_mgr.confirm(self.uid, target_id, kingdom_id=kingdom_id)
                 for hid in chosen_heroes:
                     self._busy.add(hid)
-                for item in army_list:
-                    self._used_army[item['id']] = self._used_army.get(item['id'], 0) + item['num']
+                await self.wait_for_march_sync_after_dispatch(prev_active)
+                self.record_dispatched_army(army_list, pre_army_snapshot)
                 return "SUCCESS"
             elif err in ('8004', '9007004'):
                 self.log.info(f"🛑 اكتملت طوابير المسيرات للقلعة (كود {err})")
@@ -417,8 +435,8 @@ class StrongholdTask(BaseTask):
                         await self._exclude_mgr.confirm(self.uid, target_id, kingdom_id=kingdom_id)
                         for hid in chosen_heroes:
                             self._busy.add(hid)
-                        for item in army_list:
-                            self._used_army[item['id']] = self._used_army.get(item['id'], 0) + item['num']
+                        await self.wait_for_march_sync_after_dispatch(prev_active)
+                        self.record_dispatched_army(army_list, pre_army_snapshot)
                         return "SUCCESS"
                 # تنبيه: خطأ 8035 هو خطأ سعة مسيرة وليس انشغال معقل — لا نستبعد المعقل من قاعدة البيانات
                 self.log.warning(f"⚠️ خطأ 8035 في المعقل {target_id} | تحرير الهدف وتعديل سقف السعة دون حظر المعقل...")

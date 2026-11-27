@@ -50,8 +50,9 @@ from game_client import GameConnection
 ITEM_SMALL_BOOST = 400101   # مكافأة الجمع الصغيرة (8 ساعات)
 ITEM_LARGE_BOOST = 400102   # مكافأة الجمع الكبيرة (24 ساعة)
 
-BUFF_SMALL_BOOST = 5008     # معرّف تعزيز الصغيرة في السيرفر (effectType = 17)
-BUFF_LARGE_BOOST = 5009     # معرّف تعزيز الكبيرة في السيرفر (effectType = 17)
+BUFF_SMALL_BOOST = 5008     # معرّف تعزيز الصغيرة في السيرفر (effectType = 17, 50% لمدة 8 ساعات)
+BUFF_LARGE_BOOST = 5009     # معرّف تعزيز الكبيرة في السيرفر (effectType = 17, 50% لمدة 24 ساعة)
+BUFF_MEGA_BOOST  = 5048     # معرّف تعزيز المتقدمة في السيرفر (effectType = 17, 100% لمدة 24 ساعة من buff.lua)
 
 DURATION_SMALL_SEC = 8 * 3600    # 28,800 ثانية
 DURATION_LARGE_SEC = 24 * 3600   # 86,400 ثانية
@@ -76,6 +77,7 @@ BOOST_CONFIGS: Dict[int, Dict[str, Any]] = {
 BUFF_TO_ITEM: Dict[int, int] = {
     BUFF_SMALL_BOOST: ITEM_SMALL_BOOST,
     BUFF_LARGE_BOOST: ITEM_LARGE_BOOST,
+    BUFF_MEGA_BOOST:  ITEM_LARGE_BOOST,
 }
 
 
@@ -112,20 +114,22 @@ class GatherBoostTask(BaseTask):
             rem = session_expire - now
             return True, {"source": "session_cache", "expire_ts": session_expire}, rem
 
-        # 2. استعلام السيرفر لتحديث قائمة التعزيزات النشطة (1019/1 - REQ_INIT_BUFFDATA)
-        try:
-            r_buff = await self.conn.query('1019', '1', {}, timeout=6)
-            if r_buff and str(r_buff.get('err', '0')) == '0':
-                data = r_buff.get('data')
-                if isinstance(data, list):
-                    self.conn.init_data['buffCtrl'] = data
-                elif isinstance(data, dict) and 'buffCtrl' in data:
-                    self.conn.init_data['buffCtrl'] = data['buffCtrl']
-        except Exception as e:
-            self.log.debug(f"استعلام 1019/1 لتحديث التعزيزات: {e}")
+        # 2. قراءة قائمة التعزيزات من الذاكرة الحية أولاً (Zero-Request)، ولا نستعلم 1019/1 إلا عند غيابها
+        init_data = getattr(self.conn, 'init_data', {}) or {}
+        if not isinstance(init_data.get('buffCtrl'), list):
+            try:
+                r_buff = await self.conn.query('1019', '1', {}, timeout=6)
+                if r_buff and str(r_buff.get('err', '0')) == '0':
+                    data = r_buff.get('data')
+                    if isinstance(data, list):
+                        self.conn.init_data['buffCtrl'] = data
+                    elif isinstance(data, dict) and 'buffCtrl' in data:
+                        self.conn.init_data['buffCtrl'] = data['buffCtrl']
+            except Exception as e:
+                self.log.debug(f"استعلام 1019/1 لتحديث التعزيزات: {e}")
+            init_data = getattr(self.conn, 'init_data', {}) or {}
 
         # 3. فحص مصفوفة التعزيزات (buffCtrl) في بيانات القلعة
-        init_data = getattr(self.conn, 'init_data', {}) or {}
         buff_ctrl = init_data.get('buffCtrl', [])
 
         if isinstance(buff_ctrl, list):
@@ -133,20 +137,24 @@ class GatherBoostTask(BaseTask):
                 if not isinstance(b, dict):
                     continue
                 b_id = b.get('id')
-                if b_id in BUFF_TO_ITEM:
-                    item_id = BUFF_TO_ITEM[b_id]
+                try:
+                    b_id_int = int(b_id)
+                except (TypeError, ValueError):
+                    continue
+                if b_id_int in BUFF_TO_ITEM:
+                    item_id = BUFF_TO_ITEM[b_id_int]
                     b_cfg = BOOST_CONFIGS[item_id]
-                    begin_time = int(b.get('beginTime', 0))
+                    begin_time = int(b.get('beginTime', 0) or 0)
                     duration = b_cfg['duration_sec']
-                    end_time = int(b.get('endTime', 0)) or (begin_time + duration if begin_time > 0 else 0)
+                    end_time = int(b.get('endTime', 0) or 0) or (begin_time + duration if begin_time > 0 else 0)
 
                     if end_time > now:
                         rem = end_time - now
                         self.conn.gather_boost_expire_ts = end_time
                         return True, {
-                            "buff_id": b_id,
+                            "buff_id": b_id_int,
                             "item_id": item_id,
-                            "name": b_cfg['name'],
+                            "name": "مكافأة الجمع 100%" if b_id_int == BUFF_MEGA_BOOST else b_cfg['name'],
                             "duration_str": b_cfg['duration_str'],
                             "begin_time": begin_time,
                             "end_time": end_time
@@ -156,19 +164,20 @@ class GatherBoostTask(BaseTask):
 
     async def get_bag_boost_items(self) -> Dict[int, int]:
         """
-        استعلام الحقيبة 1004/1 واستخراج رصيد مكافآت الجمع المتوفرة.
-        يعيد قاموس {item_id: count}.
+        جلب رصيد مكافآت الجمع من الذاكرة الحية (backpackCtrl) أولاً بصفر طلبات شبكية،
+        مع استعلام 1004/1 احتياطياً فقط عند غياب بيانات الحقيبة عن الذاكرة.
         """
         counts = {ITEM_SMALL_BOOST: 0, ITEM_LARGE_BOOST: 0}
         try:
-            r_bag = await self.conn.query('1004', '1', {}, timeout=8)
-            if not r_bag or str(r_bag.get('err', '0')) != '0':
-                self.log.warning(f"⚠️ فشل استعلام الحقيبة 1004/1: {r_bag.get('err') if r_bag else 'timeout'}")
-                return counts
-
-            data = r_bag.get('data', {})
-            # معالجة القاموس سواء كان data مباشرة أو داخل itemList
-            items_dict = data.get('itemList', data) if isinstance(data, dict) else {}
+            init_data = getattr(self.conn, 'init_data', {}) or {}
+            items_dict = init_data.get('backpackCtrl') if isinstance(init_data, dict) else None
+            if not items_dict:
+                r_bag = await self.conn.query('1004', '1', {}, timeout=8)
+                if not r_bag or str(r_bag.get('err', '0')) != '0':
+                    self.log.warning(f"⚠️ فشل استعلام الحقيبة 1004/1: {r_bag.get('err') if r_bag else 'timeout'}")
+                    return counts
+                data = r_bag.get('data', {})
+                items_dict = data.get('itemList', data) if isinstance(data, dict) else {}
 
             if isinstance(items_dict, dict):
                 for k, v in items_dict.items():

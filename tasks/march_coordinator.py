@@ -383,32 +383,18 @@ class MarchCoordinatorTask(BaseTask):
             subtask.log.propagate = True
 
     async def _refresh_merit_data(self, force: bool = False) -> bool:
-        """تحديث بيانات الهيبة مع كبح الاستعلامات المكررة."""
-        now = time.time()
-        if not force and "meritoriousTaskCtrl" in self.conn.init_data and (now - self._last_merit_sync < 120.0):
-            return True
-        try:
-            r = await self.conn.query("1000", "1", {}, timeout=6)
-            if r and isinstance(r, dict):
-                data_obj = r.get("data", {})
-                retdata = data_obj.get("retdata", {}) if isinstance(data_obj, dict) else (r.get("retdata", {}) if isinstance(r.get("retdata"), dict) else {})
-                if isinstance(retdata, dict) and "meritoriousTaskCtrl" in retdata:
-                    merit = retdata["meritoriousTaskCtrl"]
-                    if isinstance(merit, dict):
-                        self.conn.init_data["meritoriousTaskCtrl"] = merit
-                        self._last_merit_sync = now
-                        return True
-        except Exception:
-            pass
-
-        return False
+        """التحقق من توفر بيانات الهيبة في الذاكرة الحية (Zero-Request — بدون 1000/1)."""
+        ok = await self.refresh_prestige_data(force=False)
+        if ok:
+            self._last_merit_sync = time.time()
+        return ok
 
     def _get_quest_info(self, quest_key_or_id) -> Dict[str, Any]:
-        """جلب تفاصيل مهمة الهيبة من الذاكرة الحية."""
+        """جلب تفاصيل مهمة الهيبة من الذاكرة الحية وفق gTaskStatus (3=COMPLETE, 4=REWARD, 5=OVER)."""
         qid = quest_key_or_id if isinstance(quest_key_or_id, int) else PRESTIGE_QUEST_IDS.get(str(quest_key_or_id).strip().lower(), 0)
         merit_ctrl = self.conn.init_data.get("meritoriousTaskCtrl", {})
         if not isinstance(merit_ctrl, dict):
-            return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "is_done": False, "remaining": 0}
+            return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "status": 0, "is_done": False, "remaining": 0}
 
         # فحص taskData
         task_data = merit_ctrl.get("taskData", {})
@@ -417,16 +403,16 @@ class MarchCoordinatorTask(BaseTask):
             if isinstance(t, dict):
                 c, l, s = int(t.get("cNum", 0)), int(t.get("lNum", 0)), int(t.get("status", 0))
                 return {"found": True, "task_id": qid, "c_num": c, "l_num": l, "status": s,
-                        "is_done": (s == 4) or (l > 0 and c >= l), "remaining": max(0, l - c) if l > 0 else 0}
+                        "is_done": (s in (3, 4, 5)) or (l > 0 and c >= l), "remaining": max(0, l - c) if l > 0 else 0}
 
         # فحص قائمة tasks
         for t in merit_ctrl.get("tasks", []):
             if isinstance(t, dict) and int(t.get("id", 0)) == qid:
                 c, l, s = int(t.get("cNum", 0)), int(t.get("lNum", 0)), int(t.get("status", 0))
                 return {"found": True, "task_id": qid, "c_num": c, "l_num": l, "status": s,
-                        "is_done": (s == 4) or (l > 0 and c >= l), "remaining": max(0, l - c) if l > 0 else 0}
+                        "is_done": (s in (3, 4, 5)) or (l > 0 and c >= l), "remaining": max(0, l - c) if l > 0 else 0}
 
-        return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "is_done": False, "remaining": 0}
+        return {"found": False, "task_id": qid, "c_num": 0, "l_num": 0, "status": 0, "is_done": False, "remaining": 0}
 
     # ══════════════════════════════════════════════════════════════════════
     #  أولوية 0: وحش الذهب Abra

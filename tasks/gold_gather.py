@@ -46,6 +46,7 @@ import json
 import logging
 import math
 import random
+import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -58,6 +59,15 @@ _DB_DIR = os.path.join(_ROOT_DIR, "database")
 SHARED_HISTORY_FILE = os.path.join(_DB_DIR, "shared_gather_history.json")
 _LEGACY_HISTORY_FILE = os.path.join(_ROOT_DIR, "shared_gather_history.json")
 SHARED_HISTORY_TTL  = 45 * 60  # صلاحية حجز الهدف: 45 دقيقة (مدة الذهاب والجمع والعودة)
+_SHARED_HISTORY_LOCK = threading.Lock()
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -101,83 +111,82 @@ def get_active_shared_history(ttl: int = SHARED_HISTORY_TTL) -> Tuple[Dict[str, 
     active_targets: Dict[str, dict] = {}
     active_coords: Set[Tuple[int, int]] = set()
 
-    if not os.path.exists(SHARED_HISTORY_FILE) and os.path.exists(_LEGACY_HISTORY_FILE):
-        try:
-            os.makedirs(_DB_DIR, exist_ok=True)
-            import shutil
-            shutil.move(_LEGACY_HISTORY_FILE, SHARED_HISTORY_FILE)
-        except Exception:
-            pass
-
-    if not os.path.exists(SHARED_HISTORY_FILE):
-        return active_targets, active_coords
-
-    try:
-        with open(SHARED_HISTORY_FILE, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return active_targets, active_coords
-
-        cleaned = {}
-        for target_id, info in data.items():
-            if not isinstance(info, dict):
-                continue
-            ts = float(info.get('time', 0))
-            if (now - ts) < ttl:
-                cleaned[target_id] = info
-                active_targets[str(target_id)] = info
-                tx, ty = info.get('x'), info.get('y')
-                if tx is not None and ty is not None:
-                    try:
-                        active_coords.add((int(tx), int(ty)))
-                    except Exception:
-                        pass
-
-        # إعادة حفظ النسخة المُنظَّفة إذا حُذفت سجلات قديمة
-        if len(cleaned) != len(data):
+    with _SHARED_HISTORY_LOCK:
+        if not os.path.exists(SHARED_HISTORY_FILE) and os.path.exists(_LEGACY_HISTORY_FILE):
             try:
-                with open(SHARED_HISTORY_FILE, 'w', encoding='utf-8') as f:
-                    json.dump(cleaned, f, ensure_ascii=False, indent=2)
+                os.makedirs(_DB_DIR, exist_ok=True)
+                import shutil
+                shutil.move(_LEGACY_HISTORY_FILE, SHARED_HISTORY_FILE)
             except Exception:
                 pass
-    except Exception:
-        pass
+
+        if not os.path.exists(SHARED_HISTORY_FILE):
+            return active_targets, active_coords
+
+        try:
+            with open(SHARED_HISTORY_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return active_targets, active_coords
+
+            cleaned = {}
+            for target_id, info in data.items():
+                if not isinstance(info, dict):
+                    continue
+                ts = float(info.get('time', 0))
+                if (now - ts) < ttl:
+                    cleaned[target_id] = info
+                    active_targets[str(target_id)] = info
+                    tx, ty = info.get('x'), info.get('y')
+                    if tx is not None and ty is not None:
+                        try:
+                            active_coords.add((int(tx), int(ty)))
+                        except Exception:
+                            pass
+
+            # إعادة حفظ النسخة المُنظَّفة بشكل ذري إذا حُذفت سجلات قديمة
+            if len(cleaned) != len(data):
+                try:
+                    _atomic_write_json(SHARED_HISTORY_FILE, cleaned)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     return active_targets, active_coords
 
 
 def record_shared_target(target_id: str, x: int, y: int, email: str = "", uid: Any = "", tag: str = ""):
-    """تسجيل منجم تم إرسال مسيرة إليه لحظياً ليتم استبعاده عبر كافة الحسابات"""
+    """تسجيل منجم تم إرسال مسيرة إليه لحظياً ليتم استبعاده عبر كافة الحسابات بشكل آمن."""
     now = time.time()
     time_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
 
-    data = {}
-    if os.path.exists(SHARED_HISTORY_FILE):
-        try:
-            with open(SHARED_HISTORY_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
+    with _SHARED_HISTORY_LOCK:
+        data = {}
+        if os.path.exists(SHARED_HISTORY_FILE):
+            try:
+                with open(SHARED_HISTORY_FILE, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
                 data = {}
+
+        data[str(target_id)] = {
+            "id": str(target_id),
+            "x": int(x),
+            "y": int(y),
+            "time": now,
+            "time_str": time_str,
+            "email": str(email),
+            "uid": str(uid),
+            "tag": str(tag)
+        }
+
+        try:
+            _atomic_write_json(SHARED_HISTORY_FILE, data)
         except Exception:
-            data = {}
-
-    data[str(target_id)] = {
-        "id": str(target_id),
-        "x": int(x),
-        "y": int(y),
-        "time": now,
-        "time_str": time_str,
-        "email": str(email),
-        "uid": str(uid),
-        "tag": str(tag)
-    }
-
-    try:
-        os.makedirs(_DB_DIR, exist_ok=True)
-        with open(SHARED_HISTORY_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+            pass
 
 
 def generate_covering_centers(points: List[Tuple[float, float]], radius: float = 25.0) -> List[Tuple[int, int]]:
@@ -256,7 +265,7 @@ def _pick_gather_heroes(heroes: list, max_count: int = 2, busy: Set[int] = None)
         hid = hero.get('id')
         if not hid or hid in busy:
             continue
-        if hero.get('status', {}).get('state', 0) != 0:
+        if str(hero.get('status', {}).get('state', 0)) == '1':
             continue
 
         skills = hero.get('skillList', {})
@@ -347,17 +356,8 @@ class GoldGatherTask(BaseTask):
         self.min_ratio          : float  = DEFAULT_MIN_RES_RATIO
         self._learned_max_march_troops: Optional[int] = None
 
-    def _capture_local_queues(self, cmd, sub, packet):
-        if isinstance(packet, dict):
-            data = packet.get('data', {})
-            if isinstance(data, dict) and data.get('notifyID') == 'NOTIFY_LOCAL_QUEUE_SYNC':
-                nd = data.get('notifyData', [])
-                if isinstance(nd, list):
-                    self._my_active_queues = nd
-
     async def on_start(self):
         """تهيئة الاتصال وتحميل بيانات الأبطال والمسيرات وتثبيت معرف المملكة"""
-        self.conn.add_packet_listener(self._capture_local_queues)
         for _ in range(25):
             if self.conn._gate and getattr(self.conn._gate, 'heroes', None):
                 break
@@ -388,53 +388,33 @@ class GoldGatherTask(BaseTask):
                 pass
 
     def _get_my_active_targets(self) -> Tuple[Set[str], Set[Tuple[int, int]]]:
-        """استخراج أهداف وإحداثيات كافة المسيرات النشطة الخاصة بقلعتنا لمنع استهدافها مجدداً"""
+        """استخراج أهداف وإحداثيات وأبطال كافة المسيرات النشطة الخاصة بقلعتنا حصراً من الذاكرة الحية."""
         target_ids: Set[str] = set()
         target_coords: Set[Tuple[int, int]] = set()
 
-        all_queue_data = []
-        if getattr(self, '_my_active_queues', None):
-            all_queue_data.extend(self._my_active_queues)
-        if getattr(self.conn, 'local_queues', None):
-            all_queue_data.extend(self.conn.local_queues)
+        my_uid = str(getattr(self, "uid", "") or "").strip()
+        own_queues = self.extract_live_march_queues(self.conn, my_uid)
 
-        for p in self.conn.cached_packets.values():
-            if isinstance(p, dict):
-                d = p.get('data', {})
-                if isinstance(d, dict) and d.get('notifyID') == 'NOTIFY_LOCAL_QUEUE_SYNC':
-                    nd = d.get('notifyData', [])
-                    if isinstance(nd, list):
-                        all_queue_data.extend(nd)
+        for q in own_queues:
+            # تسجيل جميع الأبطال المشاركين في أي مسيرة نشطة للقلعة (بما فيها العائدة والحشود و from.heros)
+            self._busy.update(self.extract_queue_hero_ids(q, my_uid))
 
-        for item in all_queue_data:
-            q_list = item.get('data', []) if isinstance(item, dict) else (item if isinstance(item, list) else [])
-            for q in q_list:
-                if not isinstance(q, dict):
-                    continue
-                # status: 1 = متجه للهدف, 2 = يجمع حالياً بالهدف
-                if q.get('status') in (1, 2):
-                    to_info = q.get('to', {})
-                    if isinstance(to_info, dict):
-                        tid = to_info.get('id') or to_info.get('mapObjId')
-                        if tid:
-                            target_ids.add(str(tid))
-                        tx, ty = to_info.get('x'), to_info.get('y')
-                        if tx is not None and ty is not None:
-                            try:
-                                target_coords.add((int(tx), int(ty)))
-                            except Exception:
-                                pass
-
-                    # حفظ الأبطال المشغولين في المسيرة لتجنب اختيارهم
-                    h_list = q.get('heros') or q.get('data', {}).get('heros') or []
-                    if isinstance(h_list, list):
-                        for h in h_list:
-                            hid = h if isinstance(h, int) else (h.get('id') if isinstance(h, dict) else None)
-                            if hid:
-                                self._busy.add(int(hid))
+            # status: 0/7 = حشد، 1 = متجه للهدف، 2 = يجمع حالياً بالهدف، 4 = مرابط
+            if q.get('status') in (0, 1, 2, 4, 7):
+                to_info = q.get('to', {})
+                if isinstance(to_info, dict) and to_info.get('mapType') != 4:
+                    tid = to_info.get('id') or to_info.get('mapObjId')
+                    if tid:
+                        target_ids.add(str(tid))
+                    tx, ty = to_info.get('x'), to_info.get('y')
+                    if tx is not None and ty is not None:
+                        try:
+                            target_coords.add((int(tx), int(ty)))
+                        except Exception:
+                            pass
 
         return target_ids, target_coords
-
+    
     async def _load_heroes(self):
         """جلب بيانات أبطال الحساب من الذاكرة الحية."""
         hctrl = self.conn.init_data.get('heroCtrl') if hasattr(self.conn, 'init_data') else None
@@ -773,9 +753,20 @@ class GoldGatherTask(BaseTask):
         successful_alliances: List[str] = []
         sample_check_mines: List[Dict[str, Any]] = []
 
-        # 3. استعلام طوابير القلعة المشغولة حالياً وأهدافها مسبقاً
+        # 3. فحص استباقي صارم لطوابير القلعة والأبطال المشغولين من الذاكرة الحية قبل مسح الخريطة
+        if not check_only and await self.get_available_marches_count() <= 0:
+            self.log.info("🛑 جميع طوابير مسيرات القلعة ممتلئة بالذاكرة الحية — تخطي مسح التحالفات لمنع كود 8004.")
+            return TaskResult.fail(
+                "🛑 طوابير المسيرات بالقلعة مكتملة بالكامل (QUEUES_FULL_SKIP)",
+                sent=0,
+                alliances=[],
+                queue_full=True,
+                stop_reason="QUEUES_FULL_SKIP",
+            )
+
+        self._busy.update(await self.get_live_busy_hero_ids())
         my_target_ids, my_target_coords = self._get_my_active_targets()
-        current_active_queues = len(my_target_coords)
+        current_active_queues = await self.get_active_marches_count()
         self.log.info(f"🚩 طوابير المسيرات المشغولة حالياً بقلعتك: {current_active_queues}")
         for (mx, my) in my_target_coords:
             self.log.info(f"   ↳ مسيرة نشطة سابقة متجهة نحو ({mx}, {my})")
@@ -884,6 +875,11 @@ class GoldGatherTask(BaseTask):
             # إرسال المسيرات نحو الحقول المكتشفة في هذا التحالف
             cmd_opting_retries = 0
             while mines and (all_marches_mode or sent_count < max_marches):
+                if await self.get_available_marches_count() <= 0:
+                    self.log.info("🏁 اكتملت جميع الفيالق بالذاكرة الحية — إيقاف إرسال مسيرات ذهب إضافية لمنع كود 8004.")
+                    stop_reason = "QUEUES_FULL_SKIP"
+                    break
+
                 if failed_attempts >= max_failed_attempts:
                     self.log.warning(f"⚠️ تم الوصول للحد الأقصى من المحاولات المتتالية غير الناجحة ({max_failed_attempts}).")
                     break
@@ -1163,17 +1159,18 @@ class GoldGatherTask(BaseTask):
         tx, ty    = mine['x'], mine['y']
         cur_res   = mine['remain']
 
-        # 1. اختيار أبطال الجمع تلقائياً (بطلان كهدف أساسي وفق الهرم)
+        # 1. اختيار أبطال الجمع تلقائياً مع استبعاد الأبطال المشغولين بالذاكرة الحية (والسماح بالجمع بدون أبطال كاللعبة)
         if not self._heroes:
             await self._load_heroes()
+        self._busy.update(await self.get_live_busy_hero_ids())
         chosen_heroes = _pick_gather_heroes(self._heroes, max_count=2, busy=self._busy)
-        if not chosen_heroes:
-            self.log.warning("⚠️ لا يوجد أي بطل متاح بالقلعة!")
-            return "NO_HEROES"
+        if chosen_heroes:
+            self.log.info(f"   🦸 الأبطال المختارون لجمع الذهب ({len(chosen_heroes)}): {chosen_heroes}")
+        else:
+            self.log.info("   🦸 الأبطال المختارون لجمع الذهب (0): إرسال المسيرة بدون أبطال لانشغال الجميع.")
 
-        self.log.info(f"   🦸 الأبطال المختارون لجمع الذهب ({len(chosen_heroes)}): {chosen_heroes}")
-
-        # 2. اختيار الحيوان الأليف تلقائياً
+        # 2. اختيار الحيوان الأليف تلقائياً بعد تحديث الحيوانات النشطة
+        self._used_pets.update(await self.get_live_busy_pet_ids())
         pets_list = select_gathering_pet(self.conn, self._used_pets)
 
         # 3. جلب معرف المملكة من الذاكرة الحية (Zero-Request)
@@ -1186,7 +1183,6 @@ class GoldGatherTask(BaseTask):
         if not kingdom_id:
             uid_int = int(self.uid) if str(self.uid).isdigit() else self.uid
             try:
-                self.log.warning("🛑🛑🛑🛑🛑🛑")
                 r_map = await self.conn.query('1002', '7', {"uid": uid_int})
                 if r_map and 'data' in r_map:
                     kingdom_id = r_map['data'].get('base', {}).get('partition', 0)
@@ -1303,10 +1299,19 @@ class GoldGatherTask(BaseTask):
         self.log.info(f"   ⏳ [محاكاة بشرية] تجهيز تفاصيل المسيرة ({prep_wait} ثانية)...")
         await asyncio.sleep(prep_wait)
 
-        # 7. إرسال حزمة المسيرة 1007/2
+        # 7. فحص لحظي صارم بالذاكرة الحية قبل إرسال حزمة المسيرة 1007/2 لمنع 8004 و 9007020
+        prev_active = await self.get_active_marches_count()
+        if prev_active >= await self.get_max_marches_capacity(allow_network=False):
+            return "QUEUES_FULL_SKIP"
+        live_busy = await self.get_live_busy_hero_ids()
+        if chosen_heroes and any(hid in live_busy for hid in chosen_heroes):
+            self._busy.update(live_busy)
+            return "HERO_BUSY"
+
+        pre_army_snapshot = self.snapshot_raw_total_army()
         r_march = await self.conn.query('1007', '2', {
             "needSend": False,
-            "runePages": {},
+            "runePages": [1],
             "heros": chosen_heroes,
             "matrixType": 3,
             "mapId": int(kingdom_id),
@@ -1334,8 +1339,8 @@ class GoldGatherTask(BaseTask):
             self.log.info(f"✅ مسيرة جمع ناجحة! → {target_id} عند ({tx}, {ty}) | أبطال={chosen_heroes}")
             for hid in chosen_heroes:
                 self._busy.add(hid)
-            for item in army_list:
-                self._used_army[item['id']] = self._used_army.get(item['id'], 0) + item['num']
+            await self.wait_for_march_sync_after_dispatch(prev_active)
+            self.record_dispatched_army(army_list, pre_army_snapshot)
             return "SUCCESS"
         elif err in ('8004', '9007004'):
             self.log.info(f"🛑 اكتملت طوابير المسيرات (كود {err})")
