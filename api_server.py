@@ -890,12 +890,17 @@ def _bot_thread(req: StartBotRequest):
                     c_data = {}
                     if "power" in rmap:
                         c_data["lord_power"] = rmap["power"]
+                    if "castle_level" in rmap and rmap["castle_level"] >= 1:
+                        c_data["castle_level"] = rmap["castle_level"]
+                        c_data["castle_level_synced"] = True
                     sync_castle_resources_db(
                         email,
                         {"resources": r_data, "castle_info": c_data} if c_data else {"resources": r_data},
                         user_id=user_id,
                         castle_id=castle_id,
                     )
+                    if "castle_level" in c_data:
+                        _notify_user_status_change(user_id, castle_id)
             except Exception as ex:
                 log.debug(f"Resource sync parse error: {ex}")
             return
@@ -3386,12 +3391,18 @@ async def get_castle_data(email: str, user_id: Optional[str] = None, castle_id: 
         walls_lv   = 0
 
         for b in blist:
-            bid = int(b.get("bid", 0))
-            lv  = int(b.get("lv", 0))
+            if not isinstance(b, dict):
+                continue
+            binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+            try:
+                bid = int(binfo.get("bid", 0) or 0)
+                lv  = int(binfo.get("lv", 0) or 0)
+            except (TypeError, ValueError):
+                continue
             if bid == 101:
-                castle_lv = lv
+                castle_lv = max(castle_lv, lv)
             elif bid == 102:
-                walls_lv  = lv
+                walls_lv  = max(walls_lv, lv)
 
         now_iso = datetime.now(timezone.utc).isoformat()
         res_data = {
@@ -3412,10 +3423,11 @@ async def get_castle_data(email: str, user_id: Optional[str] = None, castle_id: 
             "last_updated":         now_iso,
         }
         cinfo_data = {
-            "lord_name":    str(base_info.get("nickName", email.split("@")[0])),
-            "lord_power":   int(fc_info.get("totalFc", 0)),
-            "castle_level": max(1, castle_lv),
-            "walls_level":  walls_lv,
+            "lord_name":            str(base_info.get("nickName", email.split("@")[0])),
+            "lord_power":           int(fc_info.get("totalFc", 0)),
+            "castle_level":         castle_lv,
+            "castle_level_synced":  castle_lv >= 1,
+            "walls_level":          walls_lv,
             "server_id":    int(base_info.get("partition", 1)) if str(base_info.get("partition", "")).isdigit() else 1,
             "coordinates":  coords,
             "uid":          str(base_info.get("uid", getattr(account, "user_id", ""))),

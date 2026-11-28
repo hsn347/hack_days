@@ -49,6 +49,7 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from tasks.base_task import BaseTask, TaskResult
+from core.castle_level_policy import is_march_priority_allowed
 from game_client import GameConnection
 from tasks.stronghold import StrongholdTask
 from tasks.gather import GatherTask
@@ -1343,9 +1344,23 @@ class MarchManagerTask(BaseTask):
         requested_marches = int(cfg.get("max_marches", 0))
         self.log.info(f"💰 [جمع الذهب] بدء المسح والجمع (تحالفات: {len(locations)})")
 
-        # 1. فحص الجيش قبل أي شيء (المنسق سيتولى الانتظار إذا كانت القوات بالخارج)
-        has_army = await self.ensure_army_or_wait("لجمع الذهب")
-        if not has_army:
+        # 1. فحص امتلاء الفيالق أولاً بالذاكرة الحية: عند الامتلاء تجاوز فوري بدون أي انتظار
+        if await self.get_available_marches_count() <= 0:
+            self.log.info("⏭️ [أولوية 8: تجاوز جمع الذهب] جميع الفيالق ممتلئة بالذاكرة الحية — تجاوز جمع الذهب بدون انتظار.")
+            return {"status": "skipped", "reason": "queues_full", "sent": 0}
+
+        # 2. فحص توفر قوات القلعة بدون انتظار (جمع الذهب لا ينتظر عودة الفيالق)
+        castle_troops = await self.get_total_available_castle_army()
+        if castle_troops < 50:
+            active_now = await self.get_active_marches_count()
+            if active_now > 0:
+                self.log.info(
+                    f"⏭️ [أولوية 8: تجاوز جمع الذهب] القوات بالقلعة غير كافية ({castle_troops}) لوجود {active_now} مسيرة نشطة بالخارج — تجاوز بدون انتظار."
+                )
+                return {"status": "skipped", "reason": "no_army_skip", "sent": 0}
+            self.log.warning(
+                f"🛑 [أولوية 8: تجاوز جمع الذهب] لا توجد قوات كافية بالقلعة ({castle_troops}) ولا مسيرات نشطة بالخارج — خروج فوري."
+            )
             return {"status": "critical_no_army", "sent": 0}
 
         total_sent = 0
@@ -1359,7 +1374,7 @@ class MarchManagerTask(BaseTask):
 
             self._busy_heroes = await self.get_live_busy_hero_ids()
 
-            # 2. تجهيز الإعدادات لتشغيل المهمة
+            # 3. تجهيز الإعدادات لتشغيل المهمة
             gold_cfg = dict(cfg)
             gold_cfg["busy_heroes"] = list(self._busy_heroes)
             if requested_marches > 0:
@@ -1370,7 +1385,7 @@ class MarchManagerTask(BaseTask):
             else:
                 gold_cfg["max_marches"] = free_queues
 
-            # 3. تشغيل المهمة الفرعية
+            # 4. تشغيل المهمة الفرعية
             gold_task = GoldGatherTask(self.conn, gold_cfg)
             self._forward_subtask_logs(gold_task)
 
@@ -1387,20 +1402,24 @@ class MarchManagerTask(BaseTask):
                 stop_reason in ("QUEUES_FULL_SKIP", "QUEUE_FULL")
                 or "QUEUES_FULL_SKIP" in err_msg
                 or "QUEUE_FULL" in err_msg
+                or bool(res_data.get("queue_full"))
             )
 
-            # 4. تقييم النتائج وتحديد الخطوة التالية
+            # 5. تقييم النتائج وتحديد الخطوة التالية (بدون أي انتظار لعودة الفيالق أو الجيش)
             if res is not None and res.success and sent_this_round > 0:
                 if is_queues_full:
                     self.log.info(f"⏭️ [أولوية 8: تجاوز جمع الذهب] امتلأت جميع الفيالق ({stop_reason}) — إنهاء الأولوية دون انتظار.")
                     break
                 if stop_reason in ("NO_ARMY", "8009") or "NO_ARMY" in err_msg:
-                    has_army = await self.ensure_army_or_wait("لمتابعة جمع الذهب", is_retry=True)
-                    if not has_army:
-                        return {"status": "critical_no_army", "sent": total_sent}
-                    continue
+                    self.log.info(
+                        f"⏭️ [أولوية 8: إنهاء جمع الذهب] نفدت القوات المتاحة بالقلعة بعد إرسال {total_sent} مسيرة — إنهاء الأولوية بدون انتظار."
+                    )
+                    break
                 if stop_reason in ("NO_HEROES", "CMD_OPTING"):
                     self.log.info(f"⏭️ [أولوية 8] توقف جمع الذهب ({stop_reason}) — الانتقال للأولوية التالية.")
+                    break
+                if await self.get_available_marches_count() <= 0:
+                    self.log.info("⏭️ [أولوية 8: تجاوز جمع الذهب] امتلأت جميع الفيالق بعد الإرسال — إنهاء الأولوية بدون انتظار.")
                     break
                 await asyncio.sleep(round(random.uniform(1.8, 3.2), 2))
                 continue
@@ -1410,10 +1429,10 @@ class MarchManagerTask(BaseTask):
                 break
 
             if stop_reason in ("NO_ARMY", "8009") or "NO_ARMY" in err_msg:
-                has_army = await self.ensure_army_or_wait("لمتابعة جمع الذهب", is_retry=True)
-                if not has_army:
-                    return {"status": "critical_no_army", "sent": total_sent}
-                continue
+                self.log.info(
+                    f"⏭️ [أولوية 8: تجاوز جمع الذهب] نفدت القوات المتاحة بالقلعة ({stop_reason or 'NO_ARMY'}) — تجاوز جمع الذهب بدون انتظار."
+                )
+                break
 
             if stop_reason in ("NO_HEROES", "CMD_OPTING"):
                 self.log.warning(f"⚠️ [أولوية 8] تعذر استكمال جمع الذهب ({stop_reason}) — الانتقال للأولوية التالية.")
@@ -1434,10 +1453,10 @@ class MarchManagerTask(BaseTask):
 
     async def execute_priority_gather(self) -> Dict[str, Any]:
         """
-        تنفيذ أولوية الجمع الخارجي المفتوح بالاعتماد على وحدة gather.py:
+        تنفيذ أولوية الجمع الخارجي المفتوح بالاعتماد على وحدة gather_2.py:
           - لا تتطلب طاقة (Stamina).
           - تستغل كافة الفيالق الشاغرة المتبقية بالقلعة حتى تمتلئ الطوابير بالكامل.
-          - المنسق يتولى إدارة الانتظار بذكاء إذا نفدت الفيالق.
+          - عند امتلاء الفيالق أو نفاد القوات بالقلعة، يتم التجاوز/الإنهاء فوراً دون أي انتظار.
         """
         cfg = self.config.get("gather", {})
         if not cfg.get("enabled", False):
@@ -1462,10 +1481,24 @@ class MarchManagerTask(BaseTask):
 
         self.log.info(f"🌾 [الجمع المفتوح] بدء جمع ({res_name}) لفل {target_lv}")
 
-        # فحص ذكي مسبق للجيش (الجمع لا يتطلب طاقة)
-        has_army = await self.ensure_army_or_wait("للجمع المفتوح")
-        if not has_army:
-            return {"status": "critical_no_army"}
+        # 1. فحص امتلاء الفيالق أولاً بالذاكرة الحية قبل أي إجراء (حتى قبل مكافأة الجمع)
+        if await self.get_available_marches_count() <= 0:
+            self.log.info(f"⏭️ [أولوية 9: تجاوز الجمع] جميع الفيالق ممتلئة بالذاكرة الحية — تجاوز جمع {res_name} بدون انتظار.")
+            return {"status": "skipped", "reason": "queues_full", "sent": 0}
+
+        # 2. فحص توفر قوات القلعة بدون انتظار (الجمع العادي لا ينتظر عودة الفيالق)
+        castle_troops = await self.get_total_available_castle_army()
+        if castle_troops < 50:
+            active_now = await self.get_active_marches_count()
+            if active_now > 0:
+                self.log.info(
+                    f"⏭️ [أولوية 9: تجاوز الجمع] القوات بالقلعة غير كافية ({castle_troops}) لوجود {active_now} مسيرة نشطة بالخارج — تجاوز جمع {res_name} بدون انتظار."
+                )
+                return {"status": "skipped", "reason": "no_army_skip", "sent": 0}
+            self.log.warning(
+                f"🛑 [أولوية 9: تجاوز الجمع] لا توجد قوات كافية بالقلعة ({castle_troops}) ولا مسيرات نشطة بالخارج — خروج فوري."
+            )
+            return {"status": "critical_no_army", "sent": 0}
 
         # فحص وتفعيل مكافأة سرعة الجمع من الحقيبة إذا كانت مفعلة في الإعدادات
         if cfg.get("use_boost", False):
@@ -1508,37 +1541,47 @@ class MarchManagerTask(BaseTask):
             self._used_pets.update(gather_task._used_pets)
 
             # معالجة الرد القادم من مهمة الجمع
-            sent_this_round = res.data.get("sent", 0) if res.data else 0
+            res_data = res.data if (res is not None and isinstance(res.data, dict)) else {}
+            sent_this_round = res_data.get("sent", 0)
             total_sent += sent_this_round
-            stop_reason = res.data.get("stop_reason") if res.data else None
-            err_msg = str(res.error) if res.error else ""
+            stop_reason = res_data.get("stop_reason")
+            err_msg = str(res.error) if (res is not None and res.error) else ""
 
-            if res.success and sent_this_round > 0:
+            is_queues_full = (
+                stop_reason in ("QUEUES_FULL_SKIP", "QUEUE_FULL")
+                or "QUEUES_FULL_SKIP" in err_msg
+                or "QUEUE_FULL" in err_msg
+                or bool(res_data.get("queue_full"))
+            )
+
+            if res is not None and res.success and sent_this_round > 0:
                 # إذا امتلأت الفيالق بعد الإرسال → تجاوز المهمة فوراً دون انتظار
-                if stop_reason == "QUEUES_FULL_SKIP":
+                if is_queues_full:
                     self.log.info(f"⏭️ [أولوية 9: تجاوز الجمع] امتلأت جميع الفيالق ({stop_reason}) — إنهاء الأولوية دون انتظار.")
                     break
-                # إذا توقف بسبب نفاد القوات أثناء الإرسال → انتظر فوراً
+                # إذا توقف بسبب نفاد القوات أثناء الإرسال → إنهاء فوري دون انتظار
                 if stop_reason in ("NO_ARMY", "8009") or "NO_ARMY" in err_msg:
-                    has_army = await self.ensure_army_or_wait(f"لمتابعة جمع {res_name}", is_retry=True)
-                    if not has_army:
-                        return {"status": "critical_no_army", "sent": total_sent}
-                    continue
-                # وإلا: نجاح عادي، انتظر قليلاً وكمّل
+                    self.log.info(
+                        f"⏭️ [أولوية 9: إنهاء الجمع] نفدت القوات المتاحة بالقلعة بعد إرسال {total_sent} مسيرة — إنهاء جمع {res_name} بدون انتظار."
+                    )
+                    break
+                if await self.get_available_marches_count() <= 0:
+                    self.log.info(f"⏭️ [أولوية 9: تجاوز الجمع] امتلأت جميع الفيالق بعد الإرسال — إنهاء جمع {res_name} بدون انتظار.")
+                    break
+                # وإلا: نجاح عادي مع وجود فيالق شاغرة، انتظر قليلاً وكمّل
                 await asyncio.sleep(round(random.uniform(4.0, 7.0), 2))
                 continue
 
-            # إذا أبلغت المهمة عن امتلاء الفيالق عبر QUEUES_FULL_SKIP → تجاوز المهمة فوراً دون انتظار
-            if stop_reason == "QUEUES_FULL_SKIP" or "QUEUES_FULL_SKIP" in err_msg:
-                self.log.info(f"⏭️ [أولوية 9: تجاوز الجمع] جميع الفيالق ممتلئة بالكامل ({stop_reason}) — تجاوز جمع {res_name} بدون انتظار.")
+            # إذا أبلغت المهمة عن امتلاء الفيالق → تجاوز المهمة فوراً دون انتظار
+            if is_queues_full:
+                self.log.info(f"⏭️ [أولوية 9: تجاوز الجمع] جميع الفيالق ممتلئة بالكامل ({stop_reason or 'QUEUES_FULL_SKIP'}) — تجاوز جمع {res_name} بدون انتظار.")
                 break
 
-                
             if stop_reason in ("NO_ARMY", "8009") or "NO_ARMY" in err_msg:
-                has_army = await self.ensure_army_or_wait(f"لمتابعة جمع {res_name}", is_retry=True)
-                if not has_army:
-                    return {"status": "critical_no_army", "sent": total_sent}
-                continue
+                self.log.info(
+                    f"⏭️ [أولوية 9: تجاوز الجمع] نفدت القوات المتاحة بالقلعة ({stop_reason or 'NO_ARMY'}) — تجاوز جمع {res_name} بدون انتظار."
+                )
+                break
                 
             elif stop_reason == "NO_TARGET" or "NO_TARGET" in err_msg:
                 self.log.warning(f"⚠️ [أولوية 9] لا توجد حقول ({res_name}) قريبة متاحة باللفل المطلوب حالياً — سيتم إنهاء هذه الأولوية.")
@@ -1586,11 +1629,21 @@ class MarchManagerTask(BaseTask):
             "gather": self.execute_priority_gather,
         }
 
+        live_castle_lv = self.extract_castle_level_from_init(getattr(self.conn, "init_data", None))
+
         for p_key in self.priority_order:
             # فحص انتهاء الوقت الكلي للمهمة
             if self.is_time_expired():
                 self.log.warning("⏱️ انتهت المهلة الزمنية للمهمة (20 دقيقة) — إيقاف متابعة باقي الأولويات.")
                 break
+
+            combat_cfg = self.config.get("combat")
+            combat_choice = str(combat_cfg.get("choice", "invaders") or "invaders") if isinstance(combat_cfg, dict) else "invaders"
+            allowed, lock_reason = is_march_priority_allowed(p_key, live_castle_lv, combat_choice=combat_choice)
+            if not allowed:
+                self.log.info(f"⏭️ تخطي: {p_key} ({lock_reason})")
+                pipeline_results[p_key] = {"status": "skipped", "reason": "castle_level_locked", "detail": lock_reason}
+                continue
 
             handler = handlers.get(p_key)
             if not handler:

@@ -133,6 +133,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                     castle_name TEXT DEFAULT '',
                     lord_power INTEGER DEFAULT 0,
                     castle_level INTEGER DEFAULT 1,
+                    castle_level_synced INTEGER DEFAULT 0,
                     walls_level INTEGER DEFAULT 0,
                     server_id INTEGER DEFAULT 1,
                     coord_x INTEGER DEFAULT 0,
@@ -256,6 +257,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                     "image_id": "INTEGER DEFAULT 0",
                     "loop_interval": "INTEGER DEFAULT 40",
                     "proxy_index": "INTEGER DEFAULT -1",
+                    "castle_level_synced": "INTEGER DEFAULT 0",
                 }
                 for col_name, col_def in new_cols.items():
                     if col_name not in existing_cols:
@@ -1237,6 +1239,7 @@ def get_user_castles(user_id: str, db_path: Optional[str] = None) -> List[Dict[s
                 except Exception:
                     d["config"] = {}
                 d["is_active"] = bool(d.get("is_active", 1))
+                d["castle_level_synced"] = bool(d.get("castle_level_synced", 0))
                 result.append(d)
     except Exception as e:
         log.warning(f"⚠️ خطأ أثناء جلب قلاع المستخدم ({user_id}): {e}")
@@ -1578,6 +1581,7 @@ def get_castle_by_id(castle_id: str, user_id: Optional[str] = None, db_path: Opt
                 except Exception:
                     d["config"] = {}
                 d["is_active"] = bool(d.get("is_active", 1))
+                d["castle_level_synced"] = bool(d.get("castle_level_synced", 0))
                 return d
     except Exception as e:
         log.warning(f"⚠️ خطأ أثناء جلب القلعة ({castle_id}): {e}")
@@ -1675,15 +1679,15 @@ def update_castle_config(
     try:
         conn.execute("BEGIN IMMEDIATE")
 
-        # 1. جلب الإعدادات والنسخة الحالية للقلعة
+        # 1. جلب الإعدادات والنسخة الحالية ومستوى القلعة للتحقق من سياسة القفل
         if user_id:
             cur = conn.execute(
-                "SELECT config, version FROM castle_states WHERE castle_id = ? AND user_id = ?",
+                "SELECT config, version, castle_level, castle_level_synced FROM castle_states WHERE castle_id = ? AND user_id = ?",
                 (castle_id, user_id)
             )
         else:
             cur = conn.execute(
-                "SELECT config, version FROM castle_states WHERE castle_id = ?",
+                "SELECT config, version, castle_level, castle_level_synced FROM castle_states WHERE castle_id = ?",
                 (castle_id,)
             )
         row = cur.fetchone()
@@ -1706,7 +1710,7 @@ def update_castle_config(
                     "error": f"Concurrency conflict: expected version {expected_version}, but current version is {current_version}"
                 })
 
-        # 3. دمج التعديلات وتطهيرها
+        # 3. دمج التعديلات وتطهيرها وتطبيق سياسة القلاع مستوى 35 وما أقل تلقائياً
         current_config: Dict[str, Any] = {}
         if row_dict.get("config"):
             try:
@@ -1717,6 +1721,9 @@ def update_castle_config(
                 current_config = {}
 
         merged_config = _sanitize_castle_config(_deep_merge_dict(current_config, config_dict))
+        from core.castle_level_policy import is_low_castle, enforce_low_castle_config
+        if is_low_castle(row_dict.get("castle_level"), bool(row_dict.get("castle_level_synced", 0))):
+            merged_config, _ = enforce_low_castle_config(merged_config)
         config_json = json.dumps(merged_config, ensure_ascii=False)
         new_version = current_version + 1
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -2017,7 +2024,9 @@ def upsert_castle_resources(
 
     lord_name = str(cinfo.get("lord_name", "")) if cinfo.get("lord_name") else None
     lord_power = int(cinfo.get("lord_power", 0) or 0)
-    castle_level = int(cinfo.get("castle_level", 1) or 1)
+    raw_castle_level = int(cinfo.get("castle_level", 0) or 0)
+    castle_level = raw_castle_level if raw_castle_level >= 1 else 0
+    castle_level_synced = 1 if (bool(cinfo.get("castle_level_synced", False)) and castle_level >= 1) else 0
     walls_level = int(cinfo.get("walls_level", 0) or 0)
     server_id = int(cinfo.get("server_id", 1) or 1)
     coords = cinfo.get("coordinates") or {}
@@ -2055,7 +2064,12 @@ def upsert_castle_resources(
                     safe_diamond = ?,
                     lord_name = COALESCE(?, lord_name),
                     lord_power = CASE WHEN ? > 0 THEN ? ELSE lord_power END,
-                    castle_level = CASE WHEN ? > 1 THEN ? ELSE castle_level END,
+                    castle_level = CASE
+                        WHEN ? = 1 AND ? >= 1 THEN ?
+                        WHEN ? > 1 THEN ?
+                        ELSE castle_level
+                    END,
+                    castle_level_synced = CASE WHEN ? = 1 THEN 1 ELSE castle_level_synced END,
                     walls_level = CASE WHEN ? > 0 THEN ? ELSE walls_level END,
                     server_id = CASE WHEN ? > 0 THEN ? ELSE server_id END,
                     coord_x = CASE WHEN ? > 0 THEN ? ELSE coord_x END,
@@ -2070,7 +2084,9 @@ def upsert_castle_resources(
                     safe_food, safe_wood, safe_iron, safe_diamond,
                     lord_name,
                     lord_power, lord_power,
+                    castle_level_synced, castle_level, castle_level,
                     castle_level, castle_level,
+                    castle_level_synced,
                     walls_level, walls_level,
                     server_id, server_id,
                     coord_x, coord_x,
@@ -2161,6 +2177,7 @@ def get_all_castles(user_id: Optional[str] = None, db_path: Optional[str] = None
                 except Exception:
                     d["config"] = {}
                 d["is_active"] = bool(d.get("is_active", 1))
+                d["castle_level_synced"] = bool(d.get("castle_level_synced", 0))
                 result.append(d)
     except Exception as e:
         log.warning(f"⚠️ خطأ أثناء استرجاع القلاع محلياً: {e}")

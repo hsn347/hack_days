@@ -459,6 +459,7 @@ class GateClient:
         self._reader  = None
         self._writer  = None
         self._pending: Dict[int, asyncio.Future] = {}
+        self._pending_req_data: Dict[int, dict] = {}
         self._cmd_pending: Dict[Tuple[str, str], asyncio.Future] = {}
 
         # ── محرك الذاكرة الحية المركزي وقفل التزامن ────────────────────
@@ -772,6 +773,7 @@ class GateClient:
                 if not fut.done():
                     fut.set_exception(ConnectionError("Gate disconnected"))
             self._pending.clear()
+            self._pending_req_data.clear()
             self._cmd_pending.clear()
             
             if was_alive and not self._explicit_close:
@@ -819,7 +821,8 @@ class GateClient:
             mem_report = None
             if isinstance(c, dict):
                 try:
-                    _, mem_report = self.memory_engine.ingest_packet_with_report(c)
+                    req_data = self._pending_req_data.get(sess) if sess != 0 else None
+                    _, mem_report = self.memory_engine.ingest_packet_with_report(c, req_data=req_data)
                     if mem_report.get("is_notification"):
                         self._last_notify_at = time.time()
                         self._notify_count += 1
@@ -890,6 +893,13 @@ class GateClient:
             if fut and not fut.done():
                 fut.get_loop().call_soon_threadsafe(fut.set_result, r)
             else:
+                # رصد أي رد مرفوض لم يرتبط بطلب query() منتظر (مثل send_nowait أو 1000/1)
+                if not r.get('ok'):
+                    self._log_rejected_request(cmd or f"sess#{sess}", sub, "فشل البوابة (ok=False)", is_code=False)
+                elif cmd != '1009':
+                    err_code = self._extract_server_error(c)
+                    if err_code is not None:
+                        self._log_rejected_request(cmd or f"sess#{sess}", sub, err_code, is_code=True)
                 # Push notification
                 if isinstance(c, dict):
                     data_obj = c.get('data', {})
@@ -976,8 +986,39 @@ class GateClient:
         except Exception:
             pass
 
+    @staticmethod
+    def _extract_server_error(content: Any) -> Optional[str]:
+        """استخراج كود الرفض من رد السيرفر (أي قيمة غير '0' في err أو code بلا استثناء)."""
+        if not isinstance(content, dict):
+            return None
+        if "err" in content and content["err"] is not None:
+            raw_err = content["err"]
+        elif "code" in content and content["code"] is not None:
+            raw_err = content["code"]
+        else:
+            return None
+        err_s = str(raw_err).strip()
+        if not err_s or err_s == "0":
+            return None
+        return err_s
+
+    def _log_rejected_request(self, cmd: str, subcmd: str, reason: str, is_code: bool = True) -> None:
+        """طباعة مختصرة وموحدة لأي طلب يرفضه السيرفر أو يفشل شبكياً باستثناء نبض القلب 1037/1."""
+        try:
+            cmd_s = str(cmd).strip()
+            sub_s = str(subcmd).strip()
+            if (cmd_s, sub_s) in {('1037', '1'), ('1037', '')}:
+                return
+            req_id = f"{cmd_s}/{sub_s}" if sub_s else cmd_s
+            if is_code:
+                self._emit_log(f"❌ {req_id} ➔ كود: {reason}")
+            else:
+                self._emit_log(f"❌ {req_id} ➔ {reason}")
+        except Exception:
+            pass
+
     def _log_network_action(self, cmd: str, subcmd: str, data: Any, content: Any, elapsed: float, error: str = "", is_nowait: bool = False):
-        """مُعطّل لصالح _log_sent_request المبسطة."""
+        """مُعطّل لصالح _log_sent_request و _log_rejected_request المبسطة."""
         return
 
     async def query(self, cmd: str, subcmd: str, data: dict = None, timeout: float = 15, client_data: list = None) -> Optional[dict]:
@@ -1002,6 +1043,8 @@ class GateClient:
         loop = asyncio.get_event_loop()
         fut: asyncio.Future = loop.create_future()
         self._pending[sess] = fut
+        if isinstance(data, dict) and data:
+            self._pending_req_data[sess] = dict(data)
         self._cmd_pending[cmd_key] = fut
 
         if self.spy_mode:
@@ -1014,12 +1057,27 @@ class GateClient:
 
         try:
             result = await asyncio.wait_for(fut, timeout=timeout)
-            content = result.get('content') if (result and result.get('ok')) else None
+            if not result or not result.get('ok'):
+                self._log_rejected_request(str_cmd, str_sub, "فشل البوابة (ok=False)", is_code=False)
+                return None
+            content = result.get('content')
+            if content is None:
+                self._log_rejected_request(str_cmd, str_sub, "رد غير قابل للقراءة", is_code=False)
+                return None
+            err_code = self._extract_server_error(content)
+            if err_code is not None:
+                self._log_rejected_request(str_cmd, str_sub, err_code, is_code=True)
             return content
-        except (asyncio.TimeoutError, ConnectionError):
+        except asyncio.TimeoutError:
+            self._log_rejected_request(str_cmd, str_sub, f"انتهت المهلة ({timeout:g}ث)", is_code=False)
+            return None
+        except ConnectionError:
+            if not self._explicit_close:
+                self._log_rejected_request(str_cmd, str_sub, "انقطاع الاتصال بالبوابة", is_code=False)
             return None
         finally:
             self._pending.pop(sess, None)
+            self._pending_req_data.pop(sess, None)
             self._cmd_pending.pop(cmd_key, None)
 
     def send_nowait(self, cmd: str, subcmd: str, data: dict = None):
@@ -1059,6 +1117,7 @@ class GateClient:
                 except Exception:
                     pass
         self._pending.clear()
+        self._pending_req_data.clear()
         self._cmd_pending.clear()
         if self._writer:
             try:

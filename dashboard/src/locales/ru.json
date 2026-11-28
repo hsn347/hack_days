@@ -425,6 +425,8 @@
     "secondaryWind": "Второе дыхание",
     "fastDig": "Быстрая добыча",
     "comingSoon": "Скоро",
+    "castle36Required": "Замок 36+",
+    "castle36Tooltip": "Открывается с ур. замка 36+",
     "troyEvent": "Событие Трои",
     "troyDesc": "Собирает награды события Трои",
     "basicDungeon": "Базовое подземелье",

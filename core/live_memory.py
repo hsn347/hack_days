@@ -71,7 +71,7 @@ ALLOWED_CONTROLLERS: FrozenSet[str] = frozenset({
     "kingdomMapCtrl",
     "buyStaminaCtrl",
 
-    # --- Feature & Activity Tasks (24) ---
+    # --- Feature & Activity Tasks (25) ---
     "salesRoomAgCtrl",
     "pyramidCtrl",
     "heroVoyageAgCtrl",
@@ -90,12 +90,14 @@ ALLOWED_CONTROLLERS: FrozenSet[str] = frozenset({
     "exchangeStoreAgCtrl",
     "generalAtyMgr",
     "activityShowCtrl",
+    "newEscortAgCtrl",
     "godBeastCtrl",
     "equipmentCtrl",
     "playerCtrl",
     "itemShop",
     "shopItemBuyTimesMgr",
     "storesCtrl",
+    "boeBagCtrl",
 
     # --- Aliases & Internal State Keys (4) ---
     "lord",
@@ -223,6 +225,15 @@ DEFAULT_KEY_MAPS: Dict[str, KeySpec] = {
     # Equipment items: match by eid (equipment ID)
     "equipmentCtrl.equipment_array": ("eid", "id"),
     "equipment_array": ("eid", "id"),
+
+    # Dynamic bags (boeBagCtrl: 100=RUNE, 101=NORMAL, 102=HERO_EQUIP, 103=HERO_TACTICS, 104=BATTLE_SHIP_EQUIP, 105=HERO_JUN_QI)
+    # Multiple Regalia/Rune entries share the same template `id`, so identity MUST be `nDynamicId`.
+    "boeBagCtrl.100": ("nDynamicId", "dynamicId"),
+    "boeBagCtrl.101": ("nDynamicId", "dynamicId"),
+    "boeBagCtrl.102": ("nDynamicId", "dynamicId"),
+    "boeBagCtrl.103": ("nDynamicId", "dynamicId"),
+    "boeBagCtrl.104": ("nDynamicId", "dynamicId"),
+    "boeBagCtrl.105": ("nDynamicId", "dynamicId"),
 }
 
 GENERIC_CANDIDATE_KEYS = (
@@ -441,7 +452,10 @@ def smart_deep_merge(
                     for slot_k, slot_v in update_val.items():
                         slot_idx = int(str(slot_k)) - 1
                         if 0 <= slot_idx < len(new_slots):
-                            if isinstance(new_slots[slot_idx], MutableMapping) and isinstance(slot_v, Mapping):
+                            if isinstance(slot_v, Mapping) and ("id" in slot_v or "condition" in slot_v):
+                                # Full slot replacement prevents stale startTime/heros when a slot resets to status=1
+                                new_slots[slot_idx] = copy.deepcopy(slot_v)
+                            elif isinstance(new_slots[slot_idx], MutableMapping) and isinstance(slot_v, Mapping):
                                 smart_deep_merge(
                                     target=new_slots[slot_idx],
                                     update=slot_v,
@@ -450,6 +464,12 @@ def smart_deep_merge(
                                     in_place=True,
                                     delete_marker=delete_marker,
                                 )
+                                try:
+                                    if int(slot_v.get("status", 0) or 0) == 1:
+                                        new_slots[slot_idx].pop("startTime", None)
+                                        new_slots[slot_idx].pop("endTime", None)
+                                except (TypeError, ValueError):
+                                    pass
                             else:
                                 new_slots[slot_idx] = copy.deepcopy(slot_v)
                     dest[key] = new_slots
@@ -534,6 +554,116 @@ def is_own_march_queue(queue_item: Any, my_uid: Any) -> bool:
     return owner_uid == my_uid_s
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Shared Alliance Treasure Help Closure Registry (Cross-Castle Synchronization)
+# ══════════════════════════════════════════════════════════════════════════════
+
+_AT_CLOSED_LOCK = threading.Lock()
+_AT_CLOSED_HELP_CHESTS: Dict[Tuple[int, int, int], float] = {}
+_AT_INFLIGHT_HELP_TARGETS: Set[Tuple[int, int, int]] = set()
+AT_DEFAULT_CLOSED_TTL_SEC = 14400.0  # 4 hours minimum; dynamically extended to endtime + 600s (capped at 24h)
+
+
+def _safe_pos_int(val: Any) -> int:
+    try:
+        iv = int(float(val))
+        return iv if iv > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def mark_alliance_treasure_help_closed(
+    aid: Any,
+    own_uid: Any,
+    index: Any,
+    endtime: Any = 0,
+    now_ts: Any = 0,
+    min_ttl: float = AT_DEFAULT_CLOSED_TTL_SEC,
+) -> None:
+    """Marks (aid, own_uid, index) as helped/claimed across all bot castles in the same alliance."""
+    aid_i = _safe_pos_int(aid)
+    uid_i = _safe_pos_int(own_uid)
+    idx_i = _safe_pos_int(index)
+    if aid_i <= 0 or uid_i <= 0 or idx_i <= 0:
+        return
+    end_i = _safe_pos_int(endtime)
+    now_i = _safe_pos_int(now_ts)
+    rem = max(0, end_i - now_i) if (end_i > 0 and now_i > 0) else 0
+    ttl = min(86400.0, max(float(min_ttl), float(rem + 600)))
+    now_m = time.monotonic()
+    t_key = (aid_i, uid_i, idx_i)
+    with _AT_CLOSED_LOCK:
+        if len(_AT_CLOSED_HELP_CHESTS) > 512:
+            expired = [k for k, v in _AT_CLOSED_HELP_CHESTS.items() if v <= now_m]
+            for ek in expired:
+                _AT_CLOSED_HELP_CHESTS.pop(ek, None)
+        exp = now_m + ttl
+        prev_exp = _AT_CLOSED_HELP_CHESTS.get(t_key, 0.0)
+        if exp > prev_exp:
+            _AT_CLOSED_HELP_CHESTS[t_key] = exp
+
+
+def is_alliance_treasure_help_closed(aid: Any, own_uid: Any, index: Any) -> bool:
+    """Checks whether (aid, own_uid, index) is closed or currently being helped in-flight."""
+    aid_i = _safe_pos_int(aid)
+    uid_i = _safe_pos_int(own_uid)
+    idx_i = _safe_pos_int(index)
+    if aid_i <= 0 or uid_i <= 0 or idx_i <= 0:
+        return False
+    now_m = time.monotonic()
+    t_key = (aid_i, uid_i, idx_i)
+    with _AT_CLOSED_LOCK:
+        exp = _AT_CLOSED_HELP_CHESTS.get(t_key)
+        if exp is not None:
+            if exp > now_m:
+                return True
+            _AT_CLOSED_HELP_CHESTS.pop(t_key, None)
+        return t_key in _AT_INFLIGHT_HELP_TARGETS
+
+
+def try_acquire_alliance_treasure_help(aid: Any, own_uid: Any, index: Any) -> bool:
+    """Atomically claims an in-flight help lock for (aid, own_uid, index) if not already closed."""
+    aid_i = _safe_pos_int(aid)
+    uid_i = _safe_pos_int(own_uid)
+    idx_i = _safe_pos_int(index)
+    if aid_i <= 0 or uid_i <= 0 or idx_i <= 0:
+        return False
+    now_m = time.monotonic()
+    t_key = (aid_i, uid_i, idx_i)
+    with _AT_CLOSED_LOCK:
+        if len(_AT_CLOSED_HELP_CHESTS) > 512:
+            expired = [k for k, v in _AT_CLOSED_HELP_CHESTS.items() if v <= now_m]
+            for ek in expired:
+                _AT_CLOSED_HELP_CHESTS.pop(ek, None)
+        exp = _AT_CLOSED_HELP_CHESTS.get(t_key)
+        if exp is not None and exp > now_m:
+            return False
+        if t_key in _AT_INFLIGHT_HELP_TARGETS:
+            return False
+        _AT_INFLIGHT_HELP_TARGETS.add(t_key)
+        return True
+
+
+def release_alliance_treasure_help(
+    aid: Any,
+    own_uid: Any,
+    index: Any,
+    mark_closed: bool = False,
+    endtime: Any = 0,
+    now_ts: Any = 0,
+    min_ttl: float = AT_DEFAULT_CLOSED_TTL_SEC,
+) -> None:
+    """Releases the in-flight help lock and optionally marks (aid, own_uid, index) closed."""
+    aid_i = _safe_pos_int(aid)
+    uid_i = _safe_pos_int(own_uid)
+    idx_i = _safe_pos_int(index)
+    t_key = (aid_i, uid_i, idx_i)
+    with _AT_CLOSED_LOCK:
+        _AT_INFLIGHT_HELP_TARGETS.discard(t_key)
+    if mark_closed:
+        mark_alliance_treasure_help_closed(aid_i, uid_i, idx_i, endtime=endtime, now_ts=now_ts, min_ttl=min_ttl)
+
+
 class LiveMemoryEngine:
     """
     Central in-memory state engine for the Empire game bot.
@@ -550,24 +680,46 @@ class LiveMemoryEngine:
         self._thread_lock = threading.RLock()
         self._async_lock: Optional[asyncio.Lock] = None
         self.last_ingest_report: Optional[Dict[str, Any]] = None
-        self._server_time_anchor: float = 0.0
-        self._server_time_mono: float = 0.0
+        self._server_time_anchor: Optional[Tuple[float, float]] = None
         raw_tc = self.init_data.get("timeCtrl") if isinstance(self.init_data, dict) else None
-        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and raw_tc > 1_000_000_000:
-            self._server_time_anchor = float(raw_tc)
-            self._server_time_mono = time.monotonic()
+        if raw_tc is not None:
+            self._record_server_time(raw_tc)
+        self._at_can_help_synced_mono: Optional[float] = None
+        if isinstance(self.init_data, dict):
+            raw_atc = self.init_data.get("allianceTreasureCtrl")
+            if isinstance(raw_atc, dict):
+                eff_atc = (
+                    raw_atc.get("data")
+                    if ("otherInfo" not in raw_atc and isinstance(raw_atc.get("data"), dict))
+                    else raw_atc
+                )
+                if isinstance(eff_atc, dict):
+                    if "canHelpList" in eff_atc and eff_atc.get("canHelpList") is not None:
+                        self._at_can_help_synced_mono = time.monotonic()
+                    self._sync_closed_treasure_helps_from_atc(eff_atc)
 
     def get_server_time(self) -> float:
         """Returns authoritative server Unix timestamp matching Lua timeCtrl:getServerTime()."""
+        return self.get_server_now()
+
+    def get_dynamic_bag_count(self, bag_type: Union[int, str]) -> Optional[int]:
+        """
+        Returns live item count for boeBagCtrl[str(bag_type)] (e.g. 105=HERO_JUN_QI, 100=RUNE).
+        Returns None if boeBagCtrl has not been loaded into init_data yet.
+        """
         with self._thread_lock:
-            if self._server_time_anchor > 0 and self._server_time_mono > 0:
-                return self._server_time_anchor + max(0.0, time.monotonic() - self._server_time_mono)
-            raw_tc = self.init_data.get("timeCtrl") if isinstance(self.init_data, dict) else None
-            if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and raw_tc > 1_000_000_000:
-                self._server_time_anchor = float(raw_tc)
-                self._server_time_mono = time.monotonic()
-                return self._server_time_anchor
-            return time.time()
+            boe_bag = self.init_data.get("boeBagCtrl")
+            if not isinstance(boe_bag, dict):
+                return None
+            bag_key = str(bag_type).strip()
+            entries = boe_bag.get(bag_key)
+            if entries is None and bag_key.isdigit():
+                entries = boe_bag.get(int(bag_key))
+            if isinstance(entries, list):
+                return sum(1 for item in entries if isinstance(item, dict))
+            if isinstance(entries, dict):
+                return sum(1 for item in entries.values() if isinstance(item, dict))
+            return 0
 
     def _resolve_owner_uid(self) -> str:
         if self.owner_uid:
@@ -732,6 +884,9 @@ class LiveMemoryEngine:
         "1000209": ("_handle_notify_hero_voyage", ("heroVoyageAgCtrl",), True),
         "HERO_VOYAGE": ("_handle_notify_hero_voyage", ("heroVoyageAgCtrl",), True),
         "NOTIFY_HERO_VOYAGE": ("_handle_notify_hero_voyage", ("heroVoyageAgCtrl",), True),
+        "1029": ("_handle_notify_boe_dynamic_bag", ("boeBagCtrl",), True),
+        "BOE_DYNAMIC_BAG": ("_handle_notify_boe_dynamic_bag", ("boeBagCtrl",), True),
+        "NOTIFY_BOE_DYNAMIC_BAG": ("_handle_notify_boe_dynamic_bag", ("boeBagCtrl",), True),
         "1025": ("_handle_notify_universal_task", ("meritoriousTaskCtrl",), True),
         "UNIVERSAL_TASK": ("_handle_notify_universal_task", ("meritoriousTaskCtrl",), True),
         "NOTIFY_UNIVERSAL_TASK": ("_handle_notify_universal_task", ("meritoriousTaskCtrl",), True),
@@ -750,9 +905,19 @@ class LiveMemoryEngine:
         "95": ("_handle_notify_vip", ("vipCtrl",), True),
         "VIP": ("_handle_notify_vip", ("vipCtrl",), True),
         "NOTIFY_VIP": ("_handle_notify_vip", ("vipCtrl",), True),
+        "3": ("_handle_notify_alliance", ("allianceCtrl",), True),
+        "ALLIANCE": ("_handle_notify_alliance", ("allianceCtrl",), True),
+        "NOTIFY_ALLIANCE": ("_handle_notify_alliance", ("allianceCtrl",), True),
+        "NOTIFY_ALLIANCE_UPDATE": ("_handle_notify_alliance", ("allianceCtrl",), True),
+        "1111": ("_handle_notify_new_escort", ("newEscortAgCtrl",), True),
+        "NEW_ESCORT": ("_handle_notify_new_escort", ("newEscortAgCtrl",), True),
+        "NOTIFY_NEW_ESCORT": ("_handle_notify_new_escort", ("newEscortAgCtrl",), True),
+        "1038": ("_handle_notify_king_group_aty", ("newEscortAgCtrl",), True),
+        "KING_GROUP_ATY": ("_handle_notify_king_group_aty", ("newEscortAgCtrl",), True),
+        "NOTIFY_KING_GROUP_ATY": ("_handle_notify_king_group_aty", ("newEscortAgCtrl",), True),
     }
 
-    def ingest_packet_with_report(self, packet: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def ingest_packet_with_report(self, packet: Any, req_data: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """
         Ingests an incoming server packet and returns (init_data, report) where `report`
         describes notification arrival, merge outcome (merged/unhandled/failed/skipped),
@@ -786,11 +951,11 @@ class LiveMemoryEngine:
             cmd = str(packet.get("cmd", ""))
             subcmd = str(packet.get("subcmd", ""))
             pkt_time = packet.get("time")
-            if isinstance(pkt_time, (int, float)) and not isinstance(pkt_time, bool) and pkt_time > 1_000_000_000:
-                self._server_time_anchor = float(pkt_time)
-                self._server_time_mono = time.monotonic()
-                if "timeCtrl" in self.init_data:
-                    self.init_data["timeCtrl"] = float(pkt_time)
+            has_pkt_time = (
+                isinstance(pkt_time, (int, float))
+                and not isinstance(pkt_time, bool)
+                and self._record_server_time(pkt_time) is not None
+            )
             notify_id, notify_data, is_1009 = self._extract_notification_envelope(packet)
             is_notification = bool(notify_id is not None or is_1009)
 
@@ -831,10 +996,11 @@ class LiveMemoryEngine:
                 if controllers:
                     merged_controllers = list(controllers.keys())
                     smart_deep_merge(self.init_data, controllers, in_place=True)
-                    tc_val = controllers.get("timeCtrl")
-                    if isinstance(tc_val, (int, float)) and not isinstance(tc_val, bool) and tc_val > 1_000_000_000:
-                        self._server_time_anchor = float(tc_val)
-                        self._server_time_mono = time.monotonic()
+                    if "timeCtrl" in controllers:
+                        if has_pkt_time:
+                            self._record_server_time(pkt_time)
+                        else:
+                            self._record_server_time(self.init_data.get("timeCtrl"))
                     if "local_queues" in controllers and isinstance(self.init_data.get("local_queues"), list):
                         self._sync_local_queues_from_list(self.init_data["local_queues"])
                     elif (
@@ -842,6 +1008,29 @@ class LiveMemoryEngine:
                         and "local_queues" in self.init_data
                     ):
                         self.init_data["local_queues"] = self.get_own_local_queues()
+                    if "allianceTreasureCtrl" in controllers:
+                        inc_atc = controllers.get("allianceTreasureCtrl")
+                        if isinstance(inc_atc, dict):
+                            inc_eff = (
+                                inc_atc.get("data")
+                                if ("canHelpList" not in inc_atc and isinstance(inc_atc.get("data"), dict))
+                                else inc_atc
+                            )
+                            if (
+                                isinstance(inc_eff, dict)
+                                and "canHelpList" in inc_eff
+                                and inc_eff.get("canHelpList") is not None
+                            ):
+                                self._at_can_help_synced_mono = time.monotonic()
+                        live_atc = self.init_data.get("allianceTreasureCtrl")
+                        if isinstance(live_atc, dict):
+                            eff_live_atc = (
+                                live_atc.get("data")
+                                if ("otherInfo" not in live_atc and isinstance(live_atc.get("data"), dict))
+                                else live_atc
+                            )
+                            if isinstance(eff_live_atc, dict):
+                                self._sync_closed_treasure_helps_from_atc(eff_live_atc)
                     controller_status = "merged"
 
                 # 2.1 Sync storesCtrl (Smuggler Store) from CMD 1024 responses (1024/1, 1024/2, 1024/3)
@@ -860,7 +1049,7 @@ class LiveMemoryEngine:
                             merged_controllers.append("lordSkillCtrl")
                         controller_status = "merged"
 
-                # 2.2 Sync queueCtrl (Hospital Cure Queue 1202) from CMD 1005/4 response
+                # 2.3 Sync queueCtrl (Hospital Cure Queue 1202) from CMD 1005/4 response
                 # Matches Lua armyCtrl:cureWoundedArmyRsp (armyCtrl_dec.lua:635-661)
                 if cmd == "1005" and subcmd == "4" and str(packet.get("err", "-1")) == "0":
                     p_data = packet.get("data")
@@ -868,16 +1057,39 @@ class LiveMemoryEngine:
                         if "queueCtrl" not in merged_controllers:
                             merged_controllers.append("queueCtrl")
                         controller_status = "merged"
+
+                # 2.4 Sync allianceTreasureCtrl from CMD 2015 responses (2015/1..7)
+                # Matches Lua allianceTreasureCtrl_dec.lua:121-265 (reads ret.rspdata / ret.data)
+                if cmd == "2015":
+                    if self._sync_alliance_treasure_from_response(subcmd, packet, req_data=req_data):
+                        if "allianceTreasureCtrl" not in merged_controllers:
+                            merged_controllers.append("allianceTreasureCtrl")
+                        controller_status = "merged"
+
+                # 2.5 Sync allianceCtrl from CMD 1010 responses (1010/1, 39, 48, 50, 75, 81)
+                if cmd == "1010" and str(packet.get("err", "-1")) == "0":
+                    if self._sync_alliance_from_response(subcmd, packet):
+                        if "allianceCtrl" not in merged_controllers:
+                            merged_controllers.append("allianceCtrl")
+                        controller_status = "merged"
+
+                # 2.6 Sync savingsBankAgCtrl from CMD 6023 responses (6023/1 deposit, 6023/2 withdraw)
+                # Matches Lua savingBankCtrl.lua:76-79 (slip = rsp.data.slip) & 102-106 (slip = nil)
+                if cmd == "6023" and str(packet.get("err", "-1")) == "0":
+                    if self._sync_savings_bank_from_response(subcmd, packet):
+                        if "savingsBankAgCtrl" not in merged_controllers:
+                            merged_controllers.append("savingsBankAgCtrl")
+                        controller_status = "merged"
+
+                # 2.7 Sync newEscortAgCtrl from CMD 3139 responses (3139/1, 4, 5, 6, 7, 14)
+                if cmd == "3139":
+                    if self._sync_new_escort_from_response(subcmd, packet):
+                        if "newEscortAgCtrl" not in merged_controllers:
+                            merged_controllers.append("newEscortAgCtrl")
+                        controller_status = "merged"
             except Exception as exc:
                 controller_status = "failed"
                 errors.append(f"controller_merge: {type(exc).__name__}: {exc}")
-
-            # 2b. Sync authoritative server clock from packet["time"] (msgCtrl_dec.lua:47-52)
-            pkt_time = packet.get("time")
-            if isinstance(pkt_time, (int, float)) and not isinstance(pkt_time, bool):
-                self._record_server_time(pkt_time)
-            elif "timeCtrl" in merged_controllers:
-                self._record_server_time(self.init_data.get("timeCtrl"))
 
             # 3. Collect updated keys and resulting init_data state slice
             updated_keys: List[str] = []
@@ -926,14 +1138,14 @@ class LiveMemoryEngine:
 
         return self.init_data, report
 
-    def ingest_packet(self, packet: Any) -> Dict[str, Any]:
+    def ingest_packet(self, packet: Any, req_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Ingests an incoming server packet:
           1. Detects push notification payloads (notifyID/notifyData) and routes them.
           2. Extracts controller state updates, filters by whitelist, and applies smart_deep_merge.
         Returns the updated init_data mapping.
         """
-        return self.ingest_packet_with_report(packet)[0]
+        return self.ingest_packet_with_report(packet, req_data=req_data)[0]
 
     # ──────────────────────────────────────────────────────────────────────────
     # Notification Handlers (Lua Model Synchronization)
@@ -1187,11 +1399,76 @@ class LiveMemoryEngine:
                     else:
                         parts.append(f"#{tid}(st={st})")
 
+            elif handler_name == "_handle_notify_lord_skill":
+                ls = self.init_data.get("lordSkillCtrl", {}) or {}
+                for it in items[:3]:
+                    if isinstance(it, dict):
+                        n_type = it.get("notifyType", "?")
+                        payload = it.get("data")
+                        ids = list(payload.keys())[:3] if isinstance(payload, dict) else []
+                        parts.append(f"{n_type}({','.join(str(i) for i in ids)})" if ids else str(n_type))
+                if isinstance(ls, dict) and ls.get("activeSetID") is not None:
+                    parts.append(f"activeSet={ls.get('activeSetID')}")
+
+            elif handler_name == "_handle_notify_lord_skill_upgrade":
+                ids = [str(it.get("setID")) for it in items[:4] if isinstance(it, dict) and it.get("setID") is not None]
+                if ids:
+                    parts.append(f"sets={','.join(ids)}")
+
+            elif handler_name == "_handle_notify_vip":
+                vip = self.init_data.get("vipCtrl", {}) or {}
+                if isinstance(vip, dict):
+                    parts.append(f"vipLv={vip.get('vipLv')}, vipPoint={vip.get('vipPoint')}")
+
             elif handler_name == "_handle_notify_shop":
                 st = self.init_data.get("storesCtrl", {}) or {}
                 types = [str(it.get("notifyType", "")) for it in items[:3] if isinstance(it, dict) and it.get("notifyType")]
                 tag = ",".join(types) if types else "update"
                 parts.append(f"{tag} | open={bool(st.get('isOpen'))}, items={len(st.get('shopItemArray') or [])}")
+
+            elif handler_name == "_handle_notify_hero_voyage":
+                hv = self.init_data.get("heroVoyageAgCtrl", {}) or {}
+                if isinstance(hv, dict):
+                    vc = hv.get("voyageCount")
+                    used_v = vc.get("1", vc.get(1, 0)) if isinstance(vc, dict) else 0
+                    parts.append(f"voyage={used_v}, consign={hv.get('consignCount', 0)}, num={hv.get('consignNum', 0)}")
+
+            elif handler_name == "_handle_notify_boe_dynamic_bag":
+                for it in self._normalize_notify_items(notify_data, "notifyType")[:3]:
+                    nt = str(it.get("notifyType", "update"))
+                    bt = it.get("bagType")
+                    if bt is not None:
+                        cnt = self.get_dynamic_bag_count(bt)
+                        parts.append(f"bag#{bt}={cnt}({nt})")
+                    else:
+                        parts.append(nt)
+
+            elif handler_name == "_handle_notify_alliance":
+                ac = self.init_data.get("allianceCtrl", {}) or {}
+                m_obj = (ac.get("memberinfo") or ac.get("ownermemberinfo") or {}) if isinstance(ac, dict) else {}
+                minfo = m_obj.get("minfo", {}) if isinstance(m_obj, dict) else {}
+                evs = [
+                    str(it.get("eventName", "")).replace("event_alliance_", "")
+                    for it in items[:2]
+                    if isinstance(it, dict) and it.get("eventName")
+                ]
+                if evs:
+                    parts.append(",".join(evs))
+                if isinstance(minfo, dict) and minfo.get("playerHonor") is not None:
+                    parts.append(f"honor={self._fmt_num(minfo.get('playerHonor'))}")
+
+            elif handler_name == "_handle_notify_new_escort":
+                ne = self.init_data.get("newEscortAgCtrl", {}) or {}
+                subs = [str(it.get("subType", "")) for it in items[:3] if isinstance(it, dict) and it.get("subType")]
+                if subs:
+                    parts.append(",".join(subs))
+                if isinstance(ne, dict):
+                    parts.append(f"escortNum={ne.get('escortNum', 0)}, finish={bool(ne.get('isFinishEscort'))}")
+
+            elif handler_name == "_handle_notify_king_group_aty":
+                ids = [f"{it.get('id')}:{it.get('state')}" for it in items[:3] if isinstance(it, dict) and it.get("id") is not None]
+                if ids:
+                    parts.append(",".join(ids))
 
             summary = ", ".join(parts)
             if len(summary) > 120:
@@ -1853,7 +2130,7 @@ class LiveMemoryEngine:
             if ts <= 1_000_000_000.0:
                 return None
             self.init_data["timeCtrl"] = ts
-            self._server_time_anchor: Tuple[float, float] = (ts, time.monotonic())
+            self._server_time_anchor = (ts, time.monotonic())
             return ts
         except (TypeError, ValueError):
             return None
@@ -1881,8 +2158,85 @@ class LiveMemoryEngine:
                     break
         self._record_server_time(candidate)
 
+    def get_alliance_treasure_help_list_age(self) -> Optional[float]:
+        """Returns age in seconds since canHelpList was last freshly received from the server, or None if never synced."""
+        with self._thread_lock:
+            if self._at_can_help_synced_mono is None:
+                return None
+            return max(0.0, time.monotonic() - self._at_can_help_synced_mono)
+
+    def _resolve_live_aid(self) -> int:
+        """Resolves current alliance ID from init_data without network calls."""
+        ac = self.init_data.get("allianceCtrl")
+        if isinstance(ac, dict):
+            for m_key in ("memberinfo", "ownermemberinfo"):
+                m_obj = ac.get(m_key)
+                if isinstance(m_obj, dict) and isinstance(m_obj.get("minfo"), dict):
+                    aid_i = _safe_pos_int(m_obj["minfo"].get("aid"))
+                    if aid_i > 0:
+                        return aid_i
+            ainfo = ac.get("allianceInfo")
+            if isinstance(ainfo, dict) and isinstance(ainfo.get("property"), dict):
+                aid_i = _safe_pos_int(ainfo["property"].get("aid"))
+                if aid_i > 0:
+                    return aid_i
+        lord = self.init_data.get("lord")
+        if isinstance(lord, dict):
+            aid_i = _safe_pos_int(lord.get("alliance"))
+            if aid_i > 0:
+                return aid_i
+        return 0
+
+    @staticmethod
+    def _atc_is_truthy(val: Any) -> bool:
+        return val in (True, 1, "1", "true", "True")
+
+    def _sync_closed_treasure_helps_from_atc(self, atc: Dict[str, Any]) -> None:
+        """Propagates helped/claimable chests from live atc state to the cross-castle closed registry."""
+        aid = self._resolve_live_aid()
+        if aid <= 0 or not isinstance(atc, dict):
+            return
+        now_ts = int(self.get_server_now())
+        owner_uid = self._resolve_owner_uid()
+
+        for d in self._atc_list_from_container(atc.get("digListInfo")):
+            assist_nick = str(d.get("assistNickName") or "").strip()
+            if self._atc_is_truthy(d.get("isHelped")) or self._atc_is_truthy(d.get("canReceive")) or assist_nick:
+                mark_alliance_treasure_help_closed(
+                    aid,
+                    d.get("ownUid") or owner_uid,
+                    d.get("index"),
+                    endtime=d.get("endtime"),
+                    now_ts=now_ts,
+                )
+
+        for h in self._atc_list_from_container(atc.get("helpInfo")):
+            if self._atc_is_truthy(h.get("isHelped")) or self._atc_is_truthy(h.get("canReceive")):
+                mark_alliance_treasure_help_closed(
+                    aid,
+                    h.get("ownUid") or h.get("uid"),
+                    h.get("index") or h.get("helpedIndex"),
+                    endtime=h.get("endtime"),
+                    now_ts=now_ts,
+                )
+
+        for m in self._atc_list_from_container(atc.get("canHelpList")):
+            assist_m = str(m.get("assistNickName") or "").strip()
+            if self._atc_is_truthy(m.get("isHelped")) or self._atc_is_truthy(m.get("canReceive")) or assist_m:
+                mark_alliance_treasure_help_closed(
+                    aid,
+                    m.get("helpedUid") if m.get("helpedUid") is not None else (m.get("ownUid") if m.get("ownUid") is not None else m.get("uid")),
+                    m.get("helpedIndex") if m.get("helpedIndex") is not None else m.get("index"),
+                    endtime=m.get("endtime"),
+                    now_ts=now_ts,
+                )
+
     def _handle_notify_alliance_treasure(self, notify_data: Any) -> None:
-        """Synchronizes NOTIFY_ALLIANCE_TREASURE (96) into root keys of allianceTreasureCtrl (loginDataInitCtrl_dec.lua:80)."""
+        """
+        Synchronizes NOTIFY_ALLIANCE_TREASURE (96) into root keys of allianceTreasureCtrl
+        matching Lua allianceTreasureCtrl:notifyHandler -> initAllData (allianceTreasureCtrl_dec.lua:52-57, 267-287).
+        Preserves existing treasureInfo when partial notifications send an empty treasureInfo container.
+        """
         blocks = notify_data if isinstance(notify_data, list) else [notify_data]
         atc = self.init_data.get("allianceTreasureCtrl")
         if not isinstance(atc, dict):
@@ -1897,10 +2251,855 @@ class LiveMemoryEngine:
             for k, v in src.items():
                 if k == "data" and isinstance(v, dict):
                     continue
+                if k == "treasureInfo" and not v:
+                    continue
                 if k == "otherInfo" and isinstance(v, dict) and isinstance(atc.get("otherInfo"), dict):
                     atc["otherInfo"].update(copy.deepcopy(v))
                 else:
+                    if k == "canHelpList" and v is not None:
+                        self._at_can_help_synced_mono = time.monotonic()
                     atc[k] = copy.deepcopy(v)
+
+        self._sync_closed_treasure_helps_from_atc(atc)
+
+    @staticmethod
+    def _atc_list_from_container(raw: Any) -> List[Dict[str, Any]]:
+        """Normalizes a Lua table (list or empty/keyed dict) into a shallow-copied list of dict items."""
+        if isinstance(raw, list):
+            return [copy.deepcopy(x) for x in raw if isinstance(x, dict)]
+        if isinstance(raw, dict):
+            items: List[Dict[str, Any]] = []
+            for v in raw.values():
+                if isinstance(v, dict):
+                    items.append(copy.deepcopy(v))
+                elif isinstance(v, list):
+                    items.extend(copy.deepcopy(x) for x in v if isinstance(x, dict))
+            return items
+        return []
+
+    @classmethod
+    def _atc_del_by_index(cls, raw: Any, remove_index: Any) -> List[Dict[str, Any]]:
+        """Removes item matching `index` (Lua allianceTreasureCtrl:delTreasureData)."""
+        target_idx = str(remove_index).strip()
+        return [
+            item for item in cls._atc_list_from_container(raw)
+            if str(item.get("index", "")).strip() != target_idx
+        ]
+
+    @classmethod
+    def _atc_upsert_by_index(cls, raw: Any, new_item: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Appends or updates item by `index` (Lua allianceTreasureCtrl:addTreasureData, duplicate-safe)."""
+        items = cls._atc_list_from_container(raw)
+        new_copy = copy.deepcopy(new_item)
+        target_idx = str(new_copy.get("index", "")).strip()
+        if target_idx:
+            for i, it in enumerate(items):
+                if str(it.get("index", "")).strip() == target_idx:
+                    items[i] = new_copy
+                    return items
+        items.append(new_copy)
+        return items
+
+    @staticmethod
+    def _atc_match_help_item(item: Any, own_uid: str, idx: str) -> bool:
+        if not isinstance(item, dict):
+            return False
+        raw_u = item.get("ownUid") if item.get("ownUid") is not None else item.get("uid")
+        raw_i = item.get("index") if item.get("index") is not None else item.get("helpedIndex")
+        return str(raw_u).strip() == own_uid and str(raw_i).strip() == idx
+
+    @classmethod
+    def _atc_del_help_container(cls, raw: Any, own_uid: Any, idx: Any) -> Any:
+        """Removes matching (ownUid, index) from helpInfo or canHelpList (supports list or uid->list dict)."""
+        u_str = str(own_uid).strip()
+        i_str = str(idx).strip()
+        if isinstance(raw, list):
+            return [
+                copy.deepcopy(it) for it in raw
+                if isinstance(it, dict) and not cls._atc_match_help_item(it, u_str, i_str)
+            ]
+        if isinstance(raw, dict):
+            new_dict: Dict[str, Any] = {}
+            for k, v in raw.items():
+                if isinstance(v, list):
+                    kept = [
+                        copy.deepcopy(it) for it in v
+                        if isinstance(it, dict) and not cls._atc_match_help_item(it, u_str, i_str)
+                    ]
+                    if kept:
+                        new_dict[k] = kept
+                elif isinstance(v, dict):
+                    if not cls._atc_match_help_item(v, u_str, i_str):
+                        new_dict[k] = copy.deepcopy(v)
+            return new_dict
+        return []
+
+    @classmethod
+    def _atc_upsert_help_container(
+        cls,
+        raw: Any,
+        new_item: Dict[str, Any],
+        update_only: bool = False,
+    ) -> Any:
+        """Updates or inserts (ownUid, index) into helpInfo or canHelpList using Copy-on-Write."""
+        u_str = str(new_item.get("ownUid") if new_item.get("ownUid") is not None else new_item.get("uid", "")).strip()
+        i_str = str(new_item.get("index") if new_item.get("index") is not None else new_item.get("helpedIndex", "")).strip()
+        new_copy = copy.deepcopy(new_item)
+
+        if isinstance(raw, dict) and raw:
+            new_dict: Dict[str, Any] = {}
+            replaced = False
+            for k, v in raw.items():
+                if isinstance(v, list):
+                    sub_list = []
+                    for it in v:
+                        if isinstance(it, dict) and u_str and i_str and cls._atc_match_help_item(it, u_str, i_str):
+                            sub_list.append(copy.deepcopy(new_copy))
+                            replaced = True
+                        elif isinstance(it, dict):
+                            sub_list.append(copy.deepcopy(it))
+                    new_dict[k] = sub_list
+                elif isinstance(v, dict):
+                    if u_str and i_str and cls._atc_match_help_item(v, u_str, i_str):
+                        new_dict[k] = copy.deepcopy(new_copy)
+                        replaced = True
+                    else:
+                        new_dict[k] = copy.deepcopy(v)
+            if not replaced and not update_only and u_str:
+                new_dict.setdefault(u_str, []).append(new_copy)
+            return new_dict
+
+        items = cls._atc_list_from_container(raw)
+        if u_str and i_str:
+            for i, it in enumerate(items):
+                if cls._atc_match_help_item(it, u_str, i_str):
+                    items[i] = new_copy
+                    return items
+        if not update_only:
+            items.append(new_copy)
+        return items
+
+    def _sync_alliance_treasure_from_response(
+        self,
+        subcmd: str,
+        packet: Dict[str, Any],
+        req_data: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Synchronizes allianceTreasureCtrl directly from CMD 2015 server responses matching Lua
+        allianceTreasureCtrl_dec.lua:90-265:
+          - 2015/1 (initData): full snapshot merge.
+          - 2015/2 (reqReFreshRsp): updates otherInfo and treasureInfo.
+          - 2015/3 (reqDigRsp): removes removeIndex from treasureInfo, adds newDigInfo to digListInfo, updates otherInfo.
+          - 2015/4 (reqCallHelp): sets canCallHelp=False on matching digListInfo item on 0/620012/620011.
+          - 2015/5 (reqHelpOtherRsp): updates canHelpList & helpInfo & otherInfo on err==0; refreshes or prunes canHelpList & closes shared chest on 620015/620011.
+          - 2015/6 (reqReceiveRsp): removes claimed chest from digListInfo (type 1) or helpInfo & canHelpList (type 2) on 0 or 620015 (using req_data fallback) & closes shared chest.
+          - 2015/7 (reqSpeedRsp): updates updateHelpInfo in canHelpList & helpInfo.
+        """
+        if subcmd not in ("1", "2", "3", "4", "5", "6", "7"):
+            return False
+
+        err_str = str(packet.get("err", "-1"))
+        raw_rsp = packet.get("rspdata")
+        if not isinstance(raw_rsp, dict):
+            raw_rsp = packet.get("data")
+        payload: Dict[str, Any] = raw_rsp if isinstance(raw_rsp, dict) else {}
+        if "otherInfo" not in payload and isinstance(payload.get("allianceTreasureCtrl"), dict):
+            payload = payload["allianceTreasureCtrl"]
+
+        req = req_data if isinstance(req_data, dict) else {}
+        if not payload and not req:
+            return False
+
+        atc = self.init_data.get("allianceTreasureCtrl")
+        if not isinstance(atc, dict):
+            atc = {}
+            self.init_data["allianceTreasureCtrl"] = atc
+        atc.pop("data", None)
+
+        changed = False
+
+        if subcmd == "1" and err_str == "0":
+            for k in ("helpInfo", "canHelpList", "digListInfo", "otherInfo"):
+                if k in payload and payload[k] is not None:
+                    atc[k] = copy.deepcopy(payload[k])
+                    if k == "canHelpList":
+                        self._at_can_help_synced_mono = time.monotonic()
+                    changed = True
+            if payload.get("treasureInfo"):
+                atc["treasureInfo"] = copy.deepcopy(payload["treasureInfo"])
+                changed = True
+            if changed:
+                self._sync_closed_treasure_helps_from_atc(atc)
+            return changed
+
+        if subcmd == "2" and err_str == "0":
+            if isinstance(payload.get("otherInfo"), dict):
+                atc["otherInfo"] = copy.deepcopy(payload["otherInfo"])
+                changed = True
+            if "treasureInfo" in payload and payload["treasureInfo"] is not None:
+                atc["treasureInfo"] = copy.deepcopy(payload["treasureInfo"])
+                changed = True
+            return changed
+
+        if subcmd == "3" and err_str == "0":
+            if payload.get("removeIndex") is not None:
+                atc["treasureInfo"] = self._atc_del_by_index(atc.get("treasureInfo"), payload["removeIndex"])
+                changed = True
+            new_dig = payload.get("newDigInfo")
+            if isinstance(new_dig, dict) and new_dig:
+                atc["digListInfo"] = self._atc_upsert_by_index(atc.get("digListInfo"), new_dig)
+                changed = True
+            if isinstance(payload.get("otherInfo"), dict) and payload["otherInfo"]:
+                atc["otherInfo"] = copy.deepcopy(payload["otherInfo"])
+                changed = True
+            if changed:
+                self._sync_closed_treasure_helps_from_atc(atc)
+            return changed
+
+        if subcmd == "4" and err_str in ("0", "620012", "620011"):
+            c_idx = payload.get("index") if payload.get("index") is not None else req.get("index")
+            if c_idx is not None and "digListInfo" in atc:
+                c_idx_s = str(c_idx).strip()
+                dig_items = self._atc_list_from_container(atc.get("digListInfo"))
+                updated = False
+                for d_item in dig_items:
+                    if str(d_item.get("index", "")).strip() == c_idx_s:
+                        d_item["canCallHelp"] = False
+                        updated = True
+                        break
+                if updated:
+                    atc["digListInfo"] = dig_items
+                    return True
+            return False
+
+        if subcmd == "5":
+            if err_str == "0":
+                new_help = payload.get("newHelpInfo")
+                if isinstance(new_help, dict) and new_help:
+                    if "canHelpList" in atc:
+                        atc["canHelpList"] = self._atc_upsert_help_container(
+                            atc.get("canHelpList"), new_help, update_only=True
+                        )
+                    atc["helpInfo"] = self._atc_upsert_help_container(
+                        atc.get("helpInfo"), new_help, update_only=False
+                    )
+                    changed = True
+                if isinstance(payload.get("otherInfo"), dict) and payload["otherInfo"]:
+                    atc["otherInfo"] = copy.deepcopy(payload["otherInfo"])
+                    changed = True
+                if changed:
+                    self._sync_closed_treasure_helps_from_atc(atc)
+                return changed
+            if err_str in ("620015", "620011"):
+                h_uid = payload.get("helpedUid") if payload.get("helpedUid") is not None else (
+                    payload.get("ownUid") if payload.get("ownUid") is not None else req.get("helpedUid")
+                )
+                h_idx = payload.get("helpedIndex") if payload.get("helpedIndex") is not None else (
+                    payload.get("index") if payload.get("index") is not None else req.get("helpedIndex")
+                )
+                aid = self._resolve_live_aid()
+                if aid > 0 and h_uid is not None and h_idx is not None:
+                    mark_alliance_treasure_help_closed(
+                        aid, h_uid, h_idx, now_ts=int(self.get_server_now())
+                    )
+                if "canHelpList" in payload and payload["canHelpList"] is not None:
+                    atc["canHelpList"] = copy.deepcopy(payload["canHelpList"])
+                    self._at_can_help_synced_mono = time.monotonic()
+                    self._sync_closed_treasure_helps_from_atc(atc)
+                    return True
+                if h_uid is not None and h_idx is not None and "canHelpList" in atc:
+                    atc["canHelpList"] = self._atc_del_help_container(atc.get("canHelpList"), h_uid, h_idx)
+                    return True
+            return False
+
+        if subcmd == "6" and err_str in ("0", "620015"):
+            raw_rtype = payload.get("removeReceiveType") if payload.get("removeReceiveType") is not None else req.get("receiveType", "")
+            r_type = str(raw_rtype).strip()
+            r_idx = payload.get("removeIndex") if payload.get("removeIndex") is not None else req.get("index")
+            r_uid = payload.get("removeOwnUid") if payload.get("removeOwnUid") is not None else req.get("ownUid")
+            aid = self._resolve_live_aid()
+            eff_uid = r_uid if r_uid not in (None, "", 0, "0") else self._resolve_owner_uid()
+            if aid > 0 and eff_uid and r_idx is not None:
+                mark_alliance_treasure_help_closed(
+                    aid, eff_uid, r_idx, now_ts=int(self.get_server_now())
+                )
+            if r_type == "1" and r_idx is not None:
+                atc["digListInfo"] = self._atc_del_by_index(atc.get("digListInfo"), r_idx)
+                return True
+            if r_type == "2" and r_uid is not None and r_idx is not None:
+                atc["helpInfo"] = self._atc_del_help_container(atc.get("helpInfo"), r_uid, r_idx)
+                atc["canHelpList"] = self._atc_del_help_container(atc.get("canHelpList"), r_uid, r_idx)
+                return True
+            return False
+
+        if subcmd == "7" and err_str == "0":
+            upd_help = payload.get("updateHelpInfo")
+            if isinstance(upd_help, dict) and upd_help:
+                if "canHelpList" in atc:
+                    atc["canHelpList"] = self._atc_upsert_help_container(
+                        atc.get("canHelpList"), upd_help, update_only=True
+                    )
+                atc["helpInfo"] = self._atc_upsert_help_container(
+                    atc.get("helpInfo"), upd_help, update_only=True
+                )
+                return True
+
+        return False
+
+    def _resolve_alliance_own_uid(self, ac: Dict[str, Any]) -> str:
+        own_uid = self._resolve_owner_uid()
+        if own_uid:
+            return own_uid
+        for m_key in ("memberinfo", "ownermemberinfo"):
+            m_obj = ac.get(m_key)
+            if isinstance(m_obj, dict):
+                minfo = m_obj.get("minfo")
+                if isinstance(minfo, dict) and minfo.get("uid") not in (None, "", 0, "0"):
+                    return str(minfo["uid"]).strip()
+        return ""
+
+    def _reset_own_alliance_state(self, ac: Dict[str, Any]) -> None:
+        """Clears own alliance state when quitting or being expelled (allianceNotifyHandle.lua:547-700)."""
+        for drop_key in (
+            "allianceInfo",
+            "helplist",
+            "sciencelist",
+            "storeinfo",
+            "itemshopinfo",
+            "officerData",
+            "largeRes",
+            "flag",
+            "buildData",
+            "territoryData",
+            "permissionData",
+        ):
+            ac.pop(drop_key, None)
+        for m_key in ("memberinfo", "ownermemberinfo"):
+            m_obj = ac.get(m_key)
+            if isinstance(m_obj, dict) and isinstance(m_obj.get("minfo"), dict):
+                m_obj["minfo"]["aid"] = 0
+        lord_root = self.init_data.get("lord")
+        if isinstance(lord_root, dict) and "alliance" in lord_root:
+            lord_root["alliance"] = 0
+        lord_ctrl = self.init_data.get("lordInfoCtrl")
+        if isinstance(lord_ctrl, dict):
+            for sub_k in ("base", "lordInfo"):
+                sub_d = lord_ctrl.get(sub_k)
+                if isinstance(sub_d, dict) and "abbr" in sub_d:
+                    sub_d["abbr"] = ""
+
+    def _apply_own_alliance_member(self, ac: Dict[str, Any], m_entry: Any, eff_uid: str, require_uid_match: bool) -> bool:
+        """Updates allianceCtrl.memberinfo strictly when m_entry belongs to this castle's UID."""
+        if not isinstance(m_entry, dict):
+            return False
+        minfo = m_entry.get("minfo") if isinstance(m_entry.get("minfo"), dict) else (m_entry if "playerHonor" in m_entry or "aid" in m_entry else None)
+        uinfo = m_entry.get("uinfo") if isinstance(m_entry.get("uinfo"), dict) else None
+        if not isinstance(minfo, dict) and not isinstance(uinfo, dict):
+            return False
+
+        entry_uid = ""
+        if isinstance(minfo, dict) and minfo.get("uid") not in (None, "", 0, "0"):
+            entry_uid = str(minfo["uid"]).strip()
+        elif isinstance(uinfo, dict) and uinfo.get("uid") not in (None, "", 0, "0"):
+            entry_uid = str(uinfo["uid"]).strip()
+
+        if eff_uid:
+            if entry_uid and entry_uid != eff_uid:
+                return False
+            if require_uid_match and not entry_uid:
+                return False
+        elif require_uid_match:
+            return False
+
+        member_slot = ac.get("memberinfo")
+        if not isinstance(member_slot, dict):
+            member_slot = {}
+            ac["memberinfo"] = member_slot
+
+        if isinstance(minfo, dict):
+            cur_minfo = member_slot.get("minfo")
+            if isinstance(cur_minfo, dict):
+                cur_minfo.update(copy.deepcopy(minfo))
+            else:
+                member_slot["minfo"] = copy.deepcopy(minfo)
+            owner_slot = ac.get("ownermemberinfo")
+            if isinstance(owner_slot, dict) and isinstance(owner_slot.get("minfo"), dict):
+                owner_uid = str(owner_slot["minfo"].get("uid") or "").strip()
+                if not owner_uid or not entry_uid or owner_uid == entry_uid:
+                    owner_slot["minfo"].update(copy.deepcopy(minfo))
+
+        if isinstance(uinfo, dict):
+            cur_uinfo = member_slot.get("uinfo")
+            if isinstance(cur_uinfo, dict):
+                cur_uinfo.update(copy.deepcopy(uinfo))
+            else:
+                member_slot["uinfo"] = copy.deepcopy(uinfo)
+
+        return True
+
+    def _handle_notify_alliance(self, notify_data: Any) -> None:
+        """
+        Synchronizes NOTIFY_ALLIANCE_UPDATE (3) matching Lua allianceNotifyHandle:notifyHandle
+        (allianceNotifyHandle.lua:21-700):
+          - Updates own member wallet (`minfo.playerHonor`, `aid`, `donateCD`) from `somemember` / `member`
+            strictly filtered by own castle UID.
+          - Updates `storeinfo` / `itemshopinfo` (`event_alliance_store_success`).
+          - Updates `sciencelist` (`scienceinfo` and `event_alliance_science_change`).
+          - Updates `helplist` (`add` / `help_one` / `help_all` / `del`).
+          - Resets alliance membership on own `quit_alliance` (`cid == own_uid`) or `expel_member` (`uid == own_uid`).
+        """
+        items = (
+            notify_data
+            if isinstance(notify_data, list)
+            else ([notify_data] if isinstance(notify_data, dict) else [])
+        )
+        ac = self.init_data.get("allianceCtrl")
+        if not isinstance(ac, dict):
+            ac = {}
+            self.init_data["allianceCtrl"] = ac
+
+        eff_uid = self._resolve_alliance_own_uid(ac)
+
+        for ev in items:
+            if not isinstance(ev, dict):
+                continue
+            ev_name = str(ev.get("eventName") or "").strip()
+
+            # 1. Own quit or expulsion
+            if ev_name == "event_alliance_quit_alliance_success":
+                cid_s = str(ev.get("cid") or "").strip()
+                if eff_uid and cid_s == eff_uid:
+                    self._reset_own_alliance_state(ac)
+                    continue
+            elif ev_name == "event_alliance_expel_member_success":
+                kicked_s = str(ev.get("uid") or "").strip()
+                if eff_uid and kicked_s == eff_uid:
+                    self._reset_own_alliance_state(ac)
+                    continue
+
+            # 2. Help list incremental events
+            if ev_name == "event_alliance_add_helpinfo_success":
+                h_data = ev.get("helpData")
+                if isinstance(h_data, dict):
+                    h_list = ac.get("helplist")
+                    if not isinstance(h_list, list):
+                        h_list = []
+                        ac["helplist"] = h_list
+                    h_id = str(h_data.get("id") or h_data.get("helpId") or "")
+                    replaced = False
+                    if h_id:
+                        for idx, cur_h in enumerate(h_list):
+                            if isinstance(cur_h, dict) and str(cur_h.get("id") or cur_h.get("helpId") or "") == h_id:
+                                h_list[idx] = copy.deepcopy(h_data)
+                                replaced = True
+                                break
+                    if not replaced:
+                        h_list.append(copy.deepcopy(h_data))
+                continue
+
+            if ev_name in ("event_alliance_help_member_success", "event_alliance_help_all_success"):
+                upd_items = (
+                    [ev.get("helpData")]
+                    if ev_name == "event_alliance_help_member_success" and isinstance(ev.get("helpData"), dict)
+                    else (ev.get("helplist") if isinstance(ev.get("helplist"), list) else [])
+                )
+                h_list = ac.get("helplist")
+                if isinstance(h_list, list) and upd_items:
+                    for h_data in upd_items:
+                        if not isinstance(h_data, dict):
+                            continue
+                        h_id = str(h_data.get("id") or h_data.get("helpId") or "")
+                        if not h_id:
+                            continue
+                        for idx, cur_h in enumerate(h_list):
+                            if isinstance(cur_h, dict) and str(cur_h.get("id") or cur_h.get("helpId") or "") == h_id:
+                                cur_h.update(copy.deepcopy(h_data))
+                                break
+                continue
+
+            if ev_name == "event_alliance_del_help_data_success":
+                del_uid = str(ev.get("uid") or "").strip()
+                del_qtp = ev.get("queueTp")
+                h_list = ac.get("helplist")
+                if del_uid and isinstance(h_list, list):
+                    if del_qtp is not None:
+                        qtp_s = str(del_qtp).strip()
+                        ac["helplist"] = [
+                            h for h in h_list
+                            if not (
+                                isinstance(h, dict)
+                                and str(h.get("uid") or "").strip() == del_uid
+                                and str(h.get("queueTp") or "").strip() == qtp_s
+                            )
+                        ]
+                    else:
+                        ac["helplist"] = [
+                            h for h in h_list
+                            if not (isinstance(h, dict) and str(h.get("uid") or "").strip() == del_uid)
+                        ]
+                continue
+
+            # 3. Member updates (somemember / member) — strictly isolated to own UID
+            for m_field in ("somemember", "member"):
+                raw_members = ev.get(m_field)
+                if isinstance(raw_members, list):
+                    m_iter = raw_members
+                elif isinstance(raw_members, dict):
+                    m_iter = list(raw_members.values())
+                else:
+                    continue
+                for one_m in m_iter:
+                    if self._apply_own_alliance_member(ac, one_m, eff_uid, require_uid_match=True):
+                        if not eff_uid:
+                            eff_uid = self._resolve_alliance_own_uid(ac)
+
+            # 4. Alliance property / metadata
+            alliance_data = ev.get("alliance") if isinstance(ev.get("alliance"), dict) else ev.get("property")
+            if isinstance(alliance_data, dict):
+                ainfo = ac.get("allianceInfo")
+                if not isinstance(ainfo, dict):
+                    ainfo = {}
+                    ac["allianceInfo"] = ainfo
+                if "property" in alliance_data and isinstance(alliance_data["property"], dict):
+                    smart_deep_merge(ainfo, alliance_data, in_place=True)
+                else:
+                    prop = ainfo.get("property")
+                    if isinstance(prop, dict):
+                        prop.update(copy.deepcopy(alliance_data))
+                    else:
+                        ainfo["property"] = copy.deepcopy(alliance_data)
+
+            if ev.get("leadername") is not None:
+                ac["leaderName"] = ev["leadername"]
+            if ev.get("totalpower") is not None:
+                ac["totalBattle"] = ev["totalpower"]
+            if isinstance(ev.get("leaderPos"), dict):
+                ac["leaderPos"] = copy.deepcopy(ev["leaderPos"])
+
+            # 5. Alliance store stock & science list
+            if isinstance(ev.get("storeinfo"), dict):
+                ac["storeinfo"] = copy.deepcopy(ev["storeinfo"])
+            if isinstance(ev.get("itemshopinfo"), dict):
+                ac["itemshopinfo"] = copy.deepcopy(ev["itemshopinfo"])
+            if isinstance(ev.get("scienceinfo"), dict):
+                ac["sciencelist"] = copy.deepcopy(ev["scienceinfo"])
+            if isinstance(ev.get("helplist"), list):
+                ac["helplist"] = copy.deepcopy(ev["helplist"])
+
+            if ev_name == "event_alliance_science_change":
+                ret_sci = ev.get("retdata")
+                sci_entries = (
+                    list(ret_sci.values())
+                    if isinstance(ret_sci, dict)
+                    else (ret_sci if isinstance(ret_sci, list) else [])
+                )
+                scilist_map = (ac.get("sciencelist") or {}).get("scilist") if isinstance(ac.get("sciencelist"), dict) else None
+                if isinstance(scilist_map, dict) and sci_entries:
+                    for s_upd in sci_entries:
+                        if not isinstance(s_upd, dict) or s_upd.get("id") is None:
+                            continue
+                        sid_s = str(s_upd["id"])
+                        for cat_list in scilist_map.values():
+                            if not isinstance(cat_list, list):
+                                continue
+                            for s_item in cat_list:
+                                if isinstance(s_item, dict) and str(s_item.get("id")) == sid_s:
+                                    s_item.update(copy.deepcopy(s_upd))
+                                    break
+
+    def _sync_alliance_from_response(self, subcmd: str, packet: Dict[str, Any]) -> bool:
+        """
+        Synchronizes allianceCtrl passively from CMD 1010 responses:
+          - 1010/1  (initDataRsp -> allianceInfo, memberinfo, helplist, sciencelist)
+          - 1010/39 (AllianceStoreDataRsp -> storeinfo = retdata.itemlist)
+          - 1010/48 & 1010/50 (DonateSciRsp / CleanDonateSciCDRsp -> memberinfo.minfo = retdata.memberinfo)
+          - 1010/75 (getAllianceScienceRsp -> sciencelist = retdata)
+          - 1010/81 (donateInfo -> merges donateCount, donateGlodCount, donateResCountCheckTime into minfo)
+        """
+        if subcmd not in ("1", "39", "48", "50", "75", "81"):
+            return False
+        p_data = packet.get("data")
+        if not isinstance(p_data, dict):
+            return False
+        retdata = p_data.get("retdata") if isinstance(p_data.get("retdata"), dict) else p_data
+        if not isinstance(retdata, dict):
+            return False
+
+        ac = self.init_data.get("allianceCtrl")
+        if not isinstance(ac, dict):
+            ac = {}
+            self.init_data["allianceCtrl"] = ac
+
+        if subcmd == "1":
+            smart_deep_merge(ac, retdata, in_place=True)
+            return True
+
+        if subcmd == "39":
+            if isinstance(retdata.get("itemlist"), dict):
+                ac["storeinfo"] = copy.deepcopy(retdata["itemlist"])
+                if isinstance(retdata.get("inselllist"), dict):
+                    ac["itemshopinfo"] = copy.deepcopy(retdata["inselllist"])
+                return True
+            return False
+
+        if subcmd in ("48", "50"):
+            m_info = retdata.get("memberinfo")
+            if isinstance(m_info, dict) and m_info:
+                eff_uid = self._resolve_alliance_own_uid(ac)
+                wrapped = m_info if "minfo" in m_info else {"minfo": m_info}
+                return self._apply_own_alliance_member(ac, wrapped, eff_uid, require_uid_match=False)
+
+        if subcmd == "75":
+            if isinstance(retdata.get("scilist"), dict):
+                ac["sciencelist"] = copy.deepcopy(retdata)
+                return True
+            return False
+
+        if subcmd == "81":
+            donate_fields = {
+                k: retdata[k]
+                for k in ("donateCount", "donateGlodCount", "donateResCountCheckTime")
+                if k in retdata and retdata[k] is not None
+            }
+            if donate_fields:
+                eff_uid = self._resolve_alliance_own_uid(ac)
+                return self._apply_own_alliance_member(ac, {"minfo": donate_fields}, eff_uid, require_uid_match=False)
+
+        return False
+
+    def _sync_savings_bank_from_response(self, subcmd: str, packet: Dict[str, Any]) -> bool:
+        """
+        Synchronizes savingsBankAgCtrl from CMD 6023 responses when err == '0'.
+        Matches Lua savingBankCtrl.lua:
+          - 6023/1 (saveRsp, L76-79): sets self.data.slip = rsp.data.slip
+          - 6023/2 (drawRsp, L102-106): clears self.data.slip = nil
+        """
+        if subcmd not in ("1", "2"):
+            return False
+
+        sb = self.init_data.get("savingsBankAgCtrl")
+        if not isinstance(sb, dict):
+            sb = {}
+            self.init_data["savingsBankAgCtrl"] = sb
+
+        if subcmd == "2":
+            sb.pop("slip", None)
+            return True
+
+        p_data = packet.get("data")
+        if not isinstance(p_data, dict):
+            return False
+        retdata = p_data.get("retdata") if isinstance(p_data.get("retdata"), dict) else p_data
+        if not isinstance(retdata, dict):
+            return False
+
+        slip = retdata.get("slip")
+        if isinstance(slip, dict):
+            sb["slip"] = copy.deepcopy(slip)
+            return True
+        return False
+
+    def _sync_new_escort_from_response(self, subcmd: str, packet: Dict[str, Any]) -> bool:
+        """
+        Synchronizes newEscortAgCtrl from CMD 3139 responses matching Lua activity_9001304_Ctrl.lua:
+          - 3139/1 (startEscort): updates buildTimes/curCargo/escortNum; also records daily limit if LIMIT_MAX.
+          - 3139/4, 3139/14 (handle events): marks pending option==0 events handled and merges buffs.
+          - 3139/5 (plunder): updates plunderNum.
+          - 3139/6 (lookMyCarriage): updates buildTimes/curCargo from myCarriage.
+          - 3139/7 (claimReward): clears isFinishEscort/escortReward, sets isClaimedReward=True.
+        """
+        if subcmd not in ("1", "4", "5", "6", "7", "14"):
+            return False
+
+        err_str = str(packet.get("err", "-1"))
+        ne = self.init_data.get("newEscortAgCtrl")
+        if not isinstance(ne, dict):
+            ne = {}
+            self.init_data["newEscortAgCtrl"] = ne
+
+        if err_str != "0":
+            if subcmd == "1" and "LIMIT_MAX" in err_str:
+                try:
+                    cur_num = int(ne.get("escortNum", 0) or 0)
+                except (TypeError, ValueError):
+                    cur_num = 0
+                ne["escortNum"] = max(cur_num, 3)
+                return True
+            return False
+
+        p_data = packet.get("data")
+        if not isinstance(p_data, dict):
+            return False
+        retdata = p_data.get("retdata") if isinstance(p_data.get("retdata"), dict) else p_data
+        if not isinstance(retdata, dict):
+            return False
+
+        if subcmd == "1":
+            my_c = retdata.get("myCarriage")
+            if isinstance(my_c, dict):
+                for k in ("buildTimes", "curCargo", "armyid", "heros", "pets"):
+                    if k in my_c and my_c[k] is not None:
+                        ne[k] = copy.deepcopy(my_c[k])
+            if "escortNum" in retdata and retdata["escortNum"] is not None:
+                ne["escortNum"] = retdata["escortNum"]
+            else:
+                try:
+                    ne["escortNum"] = int(ne.get("escortNum", 0) or 0) + 1
+                except (TypeError, ValueError):
+                    ne["escortNum"] = 1
+            ne["isFinishEscort"] = False
+            ne["isClaimedReward"] = False
+            if isinstance(retdata.get("buffs"), dict):
+                buffs = ne.setdefault("buffs", {})
+                if isinstance(buffs, dict):
+                    smart_deep_merge(buffs, retdata["buffs"], in_place=True)
+            return True
+
+        if subcmd == "6":
+            my_c = retdata.get("myCarriage")
+            changed = False
+            if isinstance(my_c, dict):
+                for k in ("buildTimes", "curCargo", "armyid", "heros", "pets"):
+                    if k in my_c and my_c[k] is not None:
+                        ne[k] = copy.deepcopy(my_c[k])
+                        changed = True
+            for k in ("escortNum", "isFinishEscort", "isClaimedReward"):
+                if k in retdata:
+                    ne[k] = copy.deepcopy(retdata[k])
+                    changed = True
+            return changed
+
+        if subcmd == "7":
+            ne["isFinishEscort"] = False
+            ne["escortReward"] = {}
+            ne["isClaimedReward"] = bool(retdata.get("isClaimedReward", True))
+            for k in ("reinforceNum", "reinfoceNum", "plunderNum"):
+                if k in retdata and retdata[k] is not None:
+                    ne[k] = retdata[k]
+            if isinstance(retdata.get("buffs"), dict):
+                buffs = ne.setdefault("buffs", {})
+                if isinstance(buffs, dict):
+                    smart_deep_merge(buffs, retdata["buffs"], in_place=True)
+            return True
+
+        if subcmd in ("4", "14"):
+            existing_events = ne.get("events")
+            if isinstance(existing_events, list):
+                for ev in existing_events:
+                    if isinstance(ev, dict):
+                        try:
+                            opt = int(ev.get("option", 0) or 0)
+                        except (TypeError, ValueError):
+                            opt = 0
+                        if opt == 0:
+                            ev["option"] = 1
+            if isinstance(retdata.get("buffs"), dict):
+                buffs = ne.setdefault("buffs", {})
+                if isinstance(buffs, dict):
+                    smart_deep_merge(buffs, retdata["buffs"], in_place=True)
+            return True
+
+        if subcmd == "5":
+            if "plunderNum" in retdata and retdata["plunderNum"] is not None:
+                ne["plunderNum"] = retdata["plunderNum"]
+                return True
+            return False
+
+        return False
+
+    def _handle_notify_new_escort(self, notify_data: Any) -> None:
+        """
+        Synchronizes NOTIFY_NEW_ESCORT (1111) matching Lua activity_9001304_Ctrl.lua.
+        """
+        ne = self.init_data.setdefault("newEscortAgCtrl", {})
+        if not isinstance(ne, dict):
+            ne = {}
+            self.init_data["newEscortAgCtrl"] = ne
+
+        for item in self._normalize_notify_items(notify_data, "subType"):
+            sub_type = str(item.get("subType", "") or "")
+            if sub_type == "events":
+                ev = item.get("event")
+                if isinstance(ev, dict):
+                    ev_list = ne.setdefault("events", [])
+                    if not isinstance(ev_list, list):
+                        ev_list = []
+                        ne["events"] = ev_list
+                    ev_id = ev.get("id")
+                    replaced = False
+                    if ev_id is not None:
+                        for idx, cur in enumerate(ev_list):
+                            if isinstance(cur, dict) and cur.get("id") == ev_id:
+                                ev_list[idx] = copy.deepcopy(ev)
+                                replaced = True
+                                break
+                    if not replaced:
+                        ev_list.append(copy.deepcopy(ev))
+                elif isinstance(item.get("events"), list):
+                    ne["events"] = copy.deepcopy(item["events"])
+            elif sub_type == "finish":
+                ne["isFinishEscort"] = True
+                ne["isClaimedReward"] = bool(item.get("isClaimedReward", False))
+                if "escortReward" in item:
+                    ne["escortReward"] = copy.deepcopy(item["escortReward"])
+                if "buildTimes" in item:
+                    ne["buildTimes"] = copy.deepcopy(item["buildTimes"])
+            elif sub_type == "newday":
+                ne["escortNum"] = item.get("escortNum", 0)
+                ne["plunderNum"] = item.get("plunderNum", 0)
+                ne["reinforceNum"] = item.get("reinforceNum", 0)
+                ne["reinfoceNum"] = item.get("reinfoceNum", 0)
+                if "freeRefreshNum" in item:
+                    ne["freeRefreshNum"] = item["freeRefreshNum"]
+            elif sub_type == "newActivity":
+                ne.clear()
+                ne.update({
+                    "escortNum": 0,
+                    "isFinishEscort": False,
+                    "isClaimedReward": False,
+                    "events": [],
+                    "buildTimes": [],
+                    "buffs": {},
+                })
+                for k, v in item.items():
+                    if k != "subType":
+                        ne[k] = copy.deepcopy(v)
+            elif sub_type == "buffs":
+                buffs = ne.setdefault("buffs", {})
+                if not isinstance(buffs, dict):
+                    buffs = {}
+                    ne["buffs"] = buffs
+                payload = item.get("buffs") if isinstance(item.get("buffs"), dict) else {
+                    k: v for k, v in item.items() if k != "subType"
+                }
+                if isinstance(payload, dict) and payload:
+                    smart_deep_merge(buffs, payload, in_place=True)
+            else:
+                payload = {k: v for k, v in item.items() if k != "subType"}
+                if payload:
+                    smart_deep_merge(ne, payload, in_place=True)
+
+    def _handle_notify_king_group_aty(self, notify_data: Any) -> None:
+        """
+        Synchronizes NOTIFY_KING_GROUP_ATY (1038) for activity 9001304 (NEW_TREASURE_ESCORT).
+        State 2 (ACTIVE) or 4 (FINISH) resets newEscortAgCtrl cleanly.
+        """
+        for item in self._normalize_notify_items(notify_data, "id"):
+            if str(item.get("id", "")) == "9001304" and str(item.get("state", "")) in ("2", "4"):
+                ne = self.init_data.setdefault("newEscortAgCtrl", {})
+                if not isinstance(ne, dict):
+                    ne = {}
+                    self.init_data["newEscortAgCtrl"] = ne
+                ne.clear()
+                ne.update({
+                    "escortNum": 0,
+                    "isFinishEscort": False,
+                    "isClaimedReward": False,
+                    "events": [],
+                    "buildTimes": [],
+                    "buffs": {},
+                })
 
     def _handle_notify_meritorious(self, notify_data: Any) -> None:
         """Synchronizes NOTIFY_MERITORIOUS_TASK (1070)."""
@@ -1927,26 +3126,115 @@ class LiveMemoryEngine:
                             target_cat.pop(str(tid), None)
 
     def _handle_notify_hero_voyage(self, notify_data: Any) -> None:
-        """Synchronizes NOTIFY_HERO_VOYAGE (1000209) from notifyCtrl_dec.lua:1050-1053."""
+        """
+        Synchronizes NOTIFY_HERO_VOYAGE (1000209) matching Lua heroDelegateTravelCtrl:notifyNotifyAntiqueRoad
+        (heroDelegateTravelCtrl_dec.lua:220-234): full snapshot replacement (`self.data = event.data[1]`)
+        so daily resets carrying `voyageCount: {}` clear stale counts cleanly.
+        """
         items = notify_data if isinstance(notify_data, list) else [notify_data]
-        voyage_ctrl = self.init_data.get("heroVoyageAgCtrl")
-        if isinstance(voyage_ctrl, list):
-            voyage_ctrl = voyage_ctrl[0] if (voyage_ctrl and isinstance(voyage_ctrl[0], dict)) else {}
-            self.init_data["heroVoyageAgCtrl"] = voyage_ctrl
-        elif not isinstance(voyage_ctrl, dict):
-            voyage_ctrl = {}
-            self.init_data["heroVoyageAgCtrl"] = voyage_ctrl
-
         for item in items:
             if not isinstance(item, dict):
                 continue
             payload = item.get("heroVoyageAgCtrl") if isinstance(item.get("heroVoyageAgCtrl"), dict) else item
-            smart_deep_merge(
-                target=voyage_ctrl,
-                update=payload,
-                path=("heroVoyageAgCtrl",),
-                in_place=True,
-            )
+            if isinstance(payload, dict) and payload:
+                self.init_data["heroVoyageAgCtrl"] = copy.deepcopy(payload)
+
+    def _handle_notify_boe_dynamic_bag(self, notify_data: Any) -> None:
+        """
+        Synchronizes NOTIFY_BOE_DYNAMIC_BAG (1029) matching Lua boeBagCtrl:onNotify
+        (boeBagCtrl_dec.lua:88-183):
+          - addItems: inserts/replaces items by nDynamicId in boeBagCtrl[str(bagType)].
+          - delItem: prunes items whose nDynamicId is in arrayDynamicId.
+          - updateItem: updates/replaces items from arrBagCell by nDynamicId.
+          - replaceItemId: replaces stBagCell by nDynamicId.
+        """
+        boe_bag = self.init_data.get("boeBagCtrl")
+        if not isinstance(boe_bag, dict):
+            boe_bag = {}
+            self.init_data["boeBagCtrl"] = boe_bag
+
+        def _extract_dy_id(obj: Any) -> str:
+            if not isinstance(obj, dict):
+                return ""
+            raw = obj.get("nDynamicId")
+            if raw is None:
+                raw = obj.get("dynamicId")
+            return str(raw).strip() if raw not in (None, "") else ""
+
+        def _to_item_list(raw_entries: Any) -> List[Dict[str, Any]]:
+            if isinstance(raw_entries, list):
+                return [copy.deepcopy(x) for x in raw_entries if isinstance(x, dict)]
+            if isinstance(raw_entries, dict):
+                return [copy.deepcopy(v) for v in raw_entries.values() if isinstance(v, dict)]
+            return []
+
+        for content in self._normalize_notify_items(notify_data, "notifyType"):
+            notify_type = str(content.get("notifyType", "")).strip()
+            raw_bag_type = content.get("bagType")
+            if raw_bag_type is None or str(raw_bag_type).strip() == "":
+                continue
+            bag_key = str(raw_bag_type).strip()
+
+            cur_raw = boe_bag.get(bag_key)
+            if cur_raw is None and bag_key.isdigit() and int(bag_key) in boe_bag:
+                cur_raw = boe_bag.pop(int(bag_key))
+            cur_list = _to_item_list(cur_raw)
+
+            if notify_type == "addItems":
+                added = _to_item_list(content.get("arrayItems"))
+                index_by_dy = {_extract_dy_id(it): i for i, it in enumerate(cur_list) if _extract_dy_id(it)}
+                for entry in added:
+                    dy = _extract_dy_id(entry)
+                    if dy and dy in index_by_dy:
+                        cur_list[index_by_dy[dy]] = entry
+                    else:
+                        cur_list.append(entry)
+                        if dy:
+                            index_by_dy[dy] = len(cur_list) - 1
+                boe_bag[bag_key] = cur_list
+
+            elif notify_type == "delItem":
+                raw_del = content.get("arrayDynamicId")
+                if isinstance(raw_del, list):
+                    del_vals = raw_del
+                elif isinstance(raw_del, dict):
+                    del_vals = list(raw_del.values())
+                elif raw_del is not None:
+                    del_vals = [raw_del]
+                else:
+                    del_vals = []
+                del_ids = {str(x).strip() for x in del_vals if x is not None and str(x).strip() != ""}
+                if del_ids:
+                    boe_bag[bag_key] = [it for it in cur_list if _extract_dy_id(it) not in del_ids]
+
+            elif notify_type == "updateItem":
+                updated = _to_item_list(content.get("arrBagCell"))
+                index_by_dy = {_extract_dy_id(it): i for i, it in enumerate(cur_list) if _extract_dy_id(it)}
+                for cell in updated:
+                    dy = _extract_dy_id(cell)
+                    if dy and dy in index_by_dy:
+                        cur_list[index_by_dy[dy]] = cell
+                    else:
+                        cur_list.append(cell)
+                        if dy:
+                            index_by_dy[dy] = len(cur_list) - 1
+                boe_bag[bag_key] = cur_list
+
+            elif notify_type == "replaceItemId":
+                cell = content.get("stBagCell")
+                if isinstance(cell, dict):
+                    cell_copy = copy.deepcopy(cell)
+                    dy = _extract_dy_id(cell_copy)
+                    replaced = False
+                    if dy:
+                        for i, it in enumerate(cur_list):
+                            if _extract_dy_id(it) == dy:
+                                cur_list[i] = cell_copy
+                                replaced = True
+                                break
+                    if not replaced:
+                        cur_list.append(cell_copy)
+                    boe_bag[bag_key] = cur_list
 
     # ──────────────────────────────────────────────────────────────────────────
     # Memory Readiness Gate
@@ -2095,6 +3383,159 @@ class LiveMemoryEngine:
             gb_person["attackNum"] = 0
             gb_person["buyAtkCount"] = 0
 
+    @staticmethod
+    def _normalize_notify_items(notify_data: Any, marker_key: str) -> List[Dict[str, Any]]:
+        """Normalizes notifyData into a list of dict items (list, single dict containing marker_key, or keyed dict)."""
+        if isinstance(notify_data, list):
+            return [x for x in notify_data if isinstance(x, dict)]
+        if isinstance(notify_data, dict):
+            if marker_key in notify_data:
+                return [notify_data]
+            return [x for x in notify_data.values() if isinstance(x, dict)]
+        return []
+
+    def _get_lord_skill_ctrl(self) -> Dict[str, Any]:
+        ls = self.init_data.setdefault("lordSkillCtrl", {})
+        if not isinstance(ls, dict):
+            ls = {}
+            self.init_data["lordSkillCtrl"] = ls
+        return ls
+
+    def _handle_notify_lord_skill(self, notify_data: Any) -> None:
+        """
+        Synchronizes NOTIFY_LORD_SKILL (1032) matching Lua lordSkillCtrl:notifySpecialUpdate:
+          - notifyType 'cd': refreshSkillCD -> CDData[skillID] = {beginTime, CD, isWaitCB}
+          - notifyType 'newAttrSkill': replaces newAttrSkill
+          - notifyType 'skillExtInfo': merges skillinfo
+        """
+        ls = self._get_lord_skill_ctrl()
+        for v in self._normalize_notify_items(notify_data, "notifyType"):
+            n_type = v.get("notifyType")
+            payload = v.get("data")
+            if not isinstance(payload, dict):
+                continue
+            if n_type == "cd":
+                cd_data = ls.setdefault("CDData", {})
+                if not isinstance(cd_data, dict):
+                    cd_data = {}
+                    ls["CDData"] = cd_data
+                for k, _v in payload.items():
+                    if isinstance(_v, dict):
+                        cd_data[str(k)] = {
+                            "beginTime": _v.get("beginTime", 0),
+                            "CD": _v.get("CD", 0),
+                            "isWaitCB": bool(_v.get("isWaitCB", False)),
+                        }
+            elif n_type == "newAttrSkill":
+                ls["newAttrSkill"] = copy.deepcopy(payload)
+            elif n_type == "skillExtInfo":
+                info = ls.setdefault("skillinfo", {})
+                if not isinstance(info, dict):
+                    info = {}
+                    ls["skillinfo"] = info
+                info.update(copy.deepcopy(payload))
+
+    def _handle_notify_lord_skill_upgrade(self, notify_data: Any) -> None:
+        """Synchronizes NOTIFY_LORD_SKILL_UPGRADE (1023) matching Lua lordSkillCtrl:notifyUpdate (set:initialize(data))."""
+        ls = self._get_lord_skill_ctrl()
+        sets = ls.setdefault("setListData", {})
+        if not isinstance(sets, dict):
+            sets = {}
+            ls["setListData"] = sets
+        for data in self._normalize_notify_items(notify_data, "setID"):
+            if data.get("setID") is not None:
+                sets[str(data["setID"])] = copy.deepcopy(data)
+
+    def _handle_notify_vip(self, notify_data: Any) -> None:
+        """Synchronizes NOTIFY_VIP (95) matching Lua vipCtrl:onNotifyVipDataUpdate."""
+        vip = self.init_data.setdefault("vipCtrl", {})
+        if not isinstance(vip, dict):
+            vip = {}
+            self.init_data["vipCtrl"] = vip
+        for entry in self._normalize_notify_items(notify_data, "key"):
+            key = entry.get("key")
+            if key == "vipLvData":
+                if entry.get("level") is not None:
+                    vip["vipLv"] = entry["level"]
+                if entry.get("vipPoint") is not None:
+                    vip["vipPoint"] = entry["vipPoint"]
+            elif key == "vipDailyGift":
+                vip["dailyGiftFlag"] = False
+            elif key == "vipShopCount":
+                vip["shopLimit"] = {}
+            elif key is None:
+                smart_deep_merge(vip, entry, in_place=True)
+
+    def _sync_lord_skill_from_response(self, subcmd: str, data: Dict[str, Any]) -> bool:
+        """
+        Synchronizes lordSkillCtrl directly from CMD 1002 responses matching Lua lordSkillCtrl RSP handlers:
+          - 1002/20 upgradeSkillRsp, 1002/21 resetSkillSetRsp, 1002/22 useSkillRsp,
+            1002/23 switchSkillSetRsp, 1002/24 setSkillSetTitleRsp.
+        """
+        if subcmd not in ("20", "21", "22", "23", "24"):
+            return False
+        ls = self._get_lord_skill_ctrl()
+
+        if subcmd == "22":
+            if data.get("skillID") is None:
+                return False
+            if "beginTime" in data or "CD" in data:
+                cd_data = ls.setdefault("CDData", {})
+                if not isinstance(cd_data, dict):
+                    cd_data = {}
+                    ls["CDData"] = cd_data
+                cd_data[str(data["skillID"])] = {
+                    "beginTime": data.get("beginTime", 0),
+                    "CD": data.get("CD", 0),
+                    "isWaitCB": bool(data.get("isWaitCB", False)),
+                }
+            new_attr = data.get("newAttrSkill")
+            if isinstance(new_attr, dict) and new_attr:
+                target = ls.setdefault("newAttrSkill", {})
+                if not isinstance(target, dict):
+                    target = {}
+                    ls["newAttrSkill"] = target
+                target.update(copy.deepcopy(new_attr))
+            return True
+
+        if data.get("setID") is None:
+            return False
+        set_id = str(data["setID"])
+
+        if subcmd == "23":
+            ls["activeSetID"] = set_id
+            return True
+
+        sets = ls.get("setListData")
+        set_obj = sets.get(set_id) if isinstance(sets, dict) else None
+        if not isinstance(set_obj, dict):
+            return False
+
+        if subcmd == "20":
+            skill_id = data.get("skillID")
+            try:
+                add_lv = int(data.get("upgradeLevel", 1) or 0)
+            except (TypeError, ValueError):
+                add_lv = 0
+            if skill_id is None or add_lv <= 0:
+                return False
+            lst = set_obj.setdefault("list", {})
+            if not isinstance(lst, dict):
+                lst = {}
+                set_obj["list"] = lst
+            lst[str(skill_id)] = int(lst.get(str(skill_id), 0) or 0) + add_lv
+            set_obj["usedPoint"] = int(set_obj.get("usedPoint", 0) or 0) + add_lv
+            return True
+        if subcmd == "21":
+            set_obj["usedPoint"] = 0
+            set_obj["power"] = 0
+            set_obj["list"] = {}
+            return True
+        if subcmd == "24" and "title" in data:
+            set_obj["title"] = str(data["title"])
+            return True
+        return False
+
     def _sync_stores_from_response(self, subcmd: str, data: Dict[str, Any]) -> bool:
         """
         Synchronizes storesCtrl directly from CMD 1024 responses matching Lua storesCtrl:
@@ -2212,25 +3653,6 @@ class LiveMemoryEngine:
                     break
             if not replaced:
                 queue_ctrl.append(entry)
-
-        # Also sync pyramidWarQueue if returned in retdata (matches armyCtrl_dec.lua:641-647)
-        pw_q = retdata.get("pyramidWarQueue")
-        if retdata.get("isPyramidWar") and isinstance(pw_q, dict):
-            try:
-                pw_tot = float(pw_q.get("totaltime", 0) or 0)
-                pw_left = float(pw_q.get("lefttime", pw_tot) or 0)
-            except (TypeError, ValueError):
-                pw_tot, pw_left = 0.0, 0.0
-            if pw_left > 0 and isinstance(self.init_data.get("queueCtrl"), dict):
-                self.init_data["queueCtrl"]["1214"] = {
-                    "qtype": "1214",
-                    "queuetype": "1214",
-                    "starttime": now_server - max(0.0, pw_tot - pw_left),
-                    "totaltime": pw_tot,
-                    "lefttime": pw_left,
-                    "endtime": now_server + pw_left,
-                    "data": {},
-                }
 
         return True
 

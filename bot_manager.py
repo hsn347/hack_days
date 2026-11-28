@@ -41,6 +41,15 @@ import random
 
 from game_client import GameConnection, AccountSession
 from core.session_manager import SessionManager
+from core.castle_level_policy import (
+    ALLOWED_LOW_CASTLE_SKILLS,
+    LOW_CASTLE_MAX_LEVEL,
+    UNLOCK_CASTLE_LEVEL,
+    enforce_low_castle_config,
+    is_low_castle,
+    is_pipeline_task_allowed,
+)
+from tasks.base_task import BaseTask
 from tasks.port import PortTask
 from tasks.train import TrainTask, BUILDING_TROOP_MAP, TYPE_ALIASES
 from tasks.pet_patrol import (
@@ -1234,19 +1243,22 @@ class BotManager:
                 "last_updated":         now_iso,
             }
 
+            real_castle_lv = self.get_castle_level()
             cinfo_data = {
-                "lord_name":    str(base_info.get("nickName", self.email.split("@")[0])),
-                "lord_power":   int(fc_info.get("totalFc", 0)),
-                "castle_level": int(fc_info.get("level", 0)),
-                "server_id":    int(base_info.get("partition", 1)) if str(base_info.get("partition", "")).isdigit() else 1,
-                "coordinates":  coords,
-                "uid":          str(base_info.get("uid", getattr(self.account, "user_id", ""))),
-                "avatar":       str(base_info.get("avatar", "") or ""),
-                "image_id":     int(base_info.get("imageId", 0) or 0),
+                "lord_name":            str(base_info.get("nickName", self.email.split("@")[0])),
+                "lord_power":           int(fc_info.get("totalFc", 0)),
+                "castle_level":         real_castle_lv,
+                "castle_level_synced":  real_castle_lv >= 1,
+                "server_id":            int(base_info.get("partition", 1)) if str(base_info.get("partition", "")).isdigit() else 1,
+                "coordinates":          coords,
+                "uid":                  str(base_info.get("uid", getattr(self.account, "user_id", ""))),
+                "avatar":               str(base_info.get("avatar", "") or ""),
+                "image_id":             int(base_info.get("imageId", 0) or 0),
             }
 
             # إرسال السطر للـ api_server (Thread Pool: log_callback / CLI: print)
-            _sync_line = f"[RESOURCE_SYNC] food={food} wood={wood} iron={iron} diamond={diamond} gold={gold} stamina={stamina} power={cinfo_data['lord_power']}"
+            _lv_part = f" castle_level={real_castle_lv}" if real_castle_lv >= 1 else ""
+            _sync_line = f"[RESOURCE_SYNC] food={food} wood={wood} iron={iron} diamond={diamond} gold={gold} stamina={stamina} power={cinfo_data['lord_power']}{_lv_part}"
             if self._log_callback:
                 self._log_callback(_sync_line)
             else:
@@ -1319,26 +1331,65 @@ class BotManager:
 
     def get_castle_level(self) -> int:
         """
-        استخراج مستوى مبنى القلعة الرئيسي (bid: 101) مباشرة من الذاكرة الحية (cityCtrl.blist).
+        استخراج مستوى مبنى القلعة الرئيسي (bid: 101) مباشرة من الذاكرة الحية (Zero-Request / 0ms)
+        عبر الدالة المشتركة في BaseTask (المادة 3). يعيد 0 إذا لم تصل بيانات cityCtrl بعد.
         """
         if not self.conn or not getattr(self.conn, "init_data", None):
-            return getattr(self, "castle_level", 0)
+            return int(getattr(self, "castle_level", 0) or 0)
 
-        city_ctrl = self.conn.init_data.get("cityCtrl", {})
-        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
-        for b in blist:
-            if not isinstance(b, dict):
-                continue
-            binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
-            if str(binfo.get("bid", "")) == "101":
-                try:
-                    lv = int(binfo.get("lv", 0) or 0)
-                    if lv > 0:
-                        self.castle_level = lv
-                    return lv
-                except (ValueError, TypeError):
-                    pass
-        return getattr(self, "castle_level", 0)
+        lv = BaseTask.extract_castle_level_from_init(self.conn.init_data)
+        if lv >= 1:
+            self.castle_level = lv
+            return lv
+        return int(getattr(self, "castle_level", 0) or 0)
+
+    def _enforce_castle_level_policy_at_cycle_start(self) -> int:
+        """
+        فحص مستوى القلعة الحقيقي في بداية كل دورة من الذاكرة الحية (0ms / Zero-Query):
+          - إذا كان 1 <= castle_lv <= 35:
+            1) تصفية self.config في الذاكرة لإبقاء المهام المسموحة فقط.
+            2) فحص الإعدادات المخزنة في SQLite وإطفاء أي مهمة مقفلة مفعّلة فعلياً
+               (بدون تلويث القاعدة بالقيم الافتراضية، ومع الحفاظ التام على عزل elf.formation_id).
+          - إذا كان castle_lv >= 36 أو 0 (غير محمّل بعد): لا يُجرى أي تعديل على إعدادات القلعة.
+        """
+        castle_lv = self.get_castle_level()
+        self._cycle_castle_level = castle_lv
+
+        if not is_low_castle(castle_lv, synced=True):
+            return castle_lv
+
+        sanitized_mem, _ = enforce_low_castle_config(self.config)
+        self.config = sanitized_mem
+
+        try:
+            from core.database import get_castle_by_id, get_castle, update_castle_config
+
+            cid = getattr(self, "castle_id", None)
+            uid = getattr(self, "user_id", None)
+            rec = get_castle_by_id(cid, uid) if cid else None
+            if not rec and getattr(self, "email", None):
+                rec = get_castle(self.email)
+
+            if rec:
+                target_cid = rec.get("castle_id") or cid
+                raw_cfg = rec.get("config")
+                if isinstance(raw_cfg, str):
+                    try:
+                        raw_cfg = json.loads(raw_cfg) if raw_cfg else {}
+                    except Exception:
+                        raw_cfg = {}
+                if isinstance(raw_cfg, dict) and raw_cfg:
+                    sanitized_db, db_changed = enforce_low_castle_config(raw_cfg)
+                    if db_changed and target_cid:
+                        update_castle_config(target_cid, sanitized_db, user_id=uid)
+                        self._log(
+                            f"🔒 قلعة مستوى {castle_lv} (≤{LOW_CASTLE_MAX_LEVEL}): "
+                            f"تم إطفاء وقفل {len(db_changed)} مهام غير مسموحة حتى مستوى {UNLOCK_CASTLE_LEVEL}+"
+                        )
+        except Exception as ex:
+            log.warning(f"⚠️ تعذر حفظ إطفاء المهام المقفلة في قاعدة البيانات: {ex}")
+
+        return castle_lv
 
     def is_connection_alive(self) -> bool:
         """التحقق هل اتصال الحساب مع السيرفر نشط وما زال يعمل بصحة كاملة."""
@@ -1670,6 +1721,7 @@ class BotManager:
         # 📋👇👇 قائمة تسلسل المهام: (الاسم، الدالة، مفتاح_الجدولة) — رتبها أو عدلها كما تشاء 👇👇📋
         # ⚠️ مفتاح_الجدولة يجب أن يطابق مفتاح المهمة في DEFAULT_FIREBASE_USER_CONFIG
         pipeline: List[Tuple[str, Callable, str]] = [
+            ("📦 صندوق التحالف (Alliance Treasure)",            self.step_11e_alliance_treasure_task, "alliance_treasure"),
             ("🌾 حصد مزارع المدينة (City Harvest)",              self.step_1_city_harvest_task,        "city_harvest"),
             ("🔬 أبحاث الأكاديمية والعلوم (Academy Research)",   self.step_2_research_task,             "research"),
             ("🤝 مهام وتبرعات التحالف (Alliance Task)",          self.step_3_alliance_task,             "alliance"),
@@ -1685,7 +1737,6 @@ class BotManager:
             ("💎 استكشاف جناح الكنز (Treasure Pavilion)",       self.step_11b_treasure_pavilion_task,  "treasure_pavilion"),
             ("🔨 صقل معمل الحدادة (Blacksmith Forge)",          self.step_11c_blacksmith_forge_task,   "blacksmith_forge"),
             ("🏛️ الضريح الإمبراطوري (Imperial Mausoleum)",     self.step_11d_imperial_mausoleum_task, "imperial_mausoleum"),
-            ("📦 صندوق التحالف (Alliance Treasure)",            self.step_11e_alliance_treasure_task, "alliance_treasure"),
             ("🎁 الهدية الفاخرة اليومية (Daily Luxury Gift)",    self.step_11f_daily_luxury_gift_task, "daily_luxury_gift"),
             ("👑 صندوق الـ VIP اليومي (VIP Daily Gift)",        self.step_11g_vip_gift_task,          "vip_gift"),
             ("🏛️ قاعة الاستراتيجيات (Tactics Hall)",             self.step_12_tactics_hall_task,        "tactics_hall"),
@@ -1723,6 +1774,15 @@ class BotManager:
             self.current_task = task_key
             self.current_task_name = step_name
             self.last_heartbeat = time.time()
+
+            # 0.5 بوابة مستوى القلعة الحية (0ms / Zero-Query): تخطي فوري للمهام المقفلة أو التي لم تبلغ مستوى الفتح
+            live_castle_lv = self.get_castle_level()
+            task_allowed, lock_reason = is_pipeline_task_allowed(task_key, live_castle_lv)
+            if not task_allowed:
+                results[step_name] = self._log_skip(step_name, lock_reason)
+                step_idx += 1
+                await asyncio.sleep(0)
+                continue
 
             # 1. التحقق من سلامة الاتصال قبل بدء المهمة
             if not self.is_connection_alive():
@@ -1835,15 +1895,21 @@ class BotManager:
             results[step_name] = res
             step_idx += 1
 
-            # التحقق من الإيقاف قبل فترة الأمان بين المهام
-            if self._stop_event.is_set():
+            # التحقق من الإيقاف أو انتهاء السلسلة قبل أي مهلة انتظار
+            if self._stop_event.is_set() or step_idx >= len(pipeline):
                 break
 
-            # مهلة أمان قصيرة بين المهام مجزأة لفحص الإيقاف
-            for _ in range(5):
-                if self._stop_event.is_set():
-                    break
-                await asyncio.sleep(1.5)
+            # تخطي فوري (0ث) للمهام المتخطاة مع إفساح سريع للـ event loop
+            if isinstance(res, dict) and res.get("skipped"):
+                await asyncio.sleep(0)
+                continue
+
+            # مهلة أمان عشوائية قصيرة (2-4ث) بعد المهام المنفَّذة فعلياً مع استجابة فورية للإيقاف
+            inter_task_delay = random.uniform(2.0, 4.0)
+            try:
+                await asyncio.wait_for(self._wait_for_stop_signal(), timeout=inter_task_delay)
+            except asyncio.TimeoutError:
+                pass
 
         self.current_task = None
         self.current_task_name = None
@@ -2200,12 +2266,23 @@ class BotManager:
             return self._log_skip(label, "غير مفعلة")
 
         target_skills = resolve_target_skills(skills_cfg)
+        castle_lv = self.get_castle_level()
+        if is_low_castle(castle_lv, synced=True):
+            target_skills = [k for k in target_skills if k in ALLOWED_LOW_CASTLE_SKILLS]
         if not target_skills:
             return self._log_skip(label, "لا توجد مهارات محددة")
 
         skills_names_str = "، ".join([SUPPORTED_SKILLS.get(k, {}).get("name", k) for k in target_skills])
-        self._log(f"▶️ بدء: {label} ({skills_names_str})")
-        res = await self._run_bound_task(SkillsTask(self.conn, {"skills": target_skills, "check_only": False}))
+
+        # فحص الجاهزية من الذاكرة الحية فقط (صفر طلبات سيرفر) — لا نبدأ المهمة إن لم توجد مهارة جاهزة
+        skills_task = SkillsTask(self.conn, {"skills": target_skills, "check_only": False})
+        ready_now = [s for s in skills_task.get_skills_status() if s.get("is_ready")]
+        if not ready_now:
+            return self._log_skip(label, "لا توجد مهارات جاهزة")
+
+        ready_names_str = "، ".join([str(s.get("name", s.get("key", ""))) for s in ready_now])
+        self._log(f"▶️ بدء: {label} ({ready_names_str})")
+        res = await self._run_bound_task(skills_task)
         self._log_task_result(label, res)
         return {"success": res.success, "message": res.message, "data": res.data}
 
@@ -2290,6 +2367,10 @@ class BotManager:
     async def step_11g_vip_gift_task(self) -> Dict[str, Any]:
         """فحص واستلام صندوق الـ VIP اليومي المجاني تلقائياً بأمان في كل دورة."""
         label = "صندوق VIP"
+        init_data = getattr(self.conn, "init_data", None) if self.conn else None
+        vip_ctrl = init_data.get("vipCtrl") if isinstance(init_data, dict) else None
+        if not isinstance(vip_ctrl, dict) or not vip_ctrl:
+            return self._log_skip(label, "بيانات VIP غير متوفرة بالذاكرة الحية")
         vg_cfg = self.config.get("vip_gift", {}) if isinstance(self.config.get("vip_gift"), dict) else {}
         self._log(f"▶️ بدء: {label}")
         res = await self._run_bound_task(VipGiftTask(self.conn, vg_cfg))
@@ -2699,6 +2780,13 @@ class BotManager:
             self._log_skip("نخبة العفريت", "غير مفعلة")
             return False
 
+        # قفل مهمة العفريت للقلاع مستوى 35 وما أقل مع الحفاظ على عزل elf عن march_manager (القاعدة 7)
+        castle_lv = self.get_castle_level()
+        if is_low_castle(castle_lv, synced=True):
+            self.disable_elf_task()
+            self._log_skip("نخبة العفريت", f"مقفلة للقلعة {castle_lv}/{UNLOCK_CASTLE_LEVEL}+")
+            return False
+
         # 🛑 فحص بوابة جاهزية الذاكرة الصارمة لبوت العفريت ذي الأولوية
         if self.conn and hasattr(self.conn, "wait_for_memory_ready"):
             is_ready = await self.conn.wait_for_memory_ready(timeout=5.0)
@@ -2896,6 +2984,11 @@ class BotManager:
                 self.sync_castle_resources()
             except Exception:
                 pass
+
+            try:
+                self._enforce_castle_level_policy_at_cycle_start()
+            except Exception as ex:
+                log.warning(f"⚠️ تنبيه أثناء فحص وتطبيق سياسة مستوى القلعة: {ex}")
 
             is_elf_handled = False
             if not self._stop_event.is_set():

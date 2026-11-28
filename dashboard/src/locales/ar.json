@@ -425,6 +425,8 @@
     "secondaryWind": "الطاقة الوافرة",
     "fastDig": "الاستخراج السريع",
     "comingSoon": "قريباً",
+    "castle36Required": "قلعة 36+",
+    "castle36Tooltip": "تعمل عند وصول القلعة لمستوى 36+",
     "troyEvent": "كنز طروادة",
     "troyDesc": "استلام جوائز إنجاز مهام طروادة ومراحل الكنز",
     "basicDungeon": "الزنزانة الأساسية",

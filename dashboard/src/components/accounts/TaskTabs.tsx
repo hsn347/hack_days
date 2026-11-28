@@ -1,4 +1,5 @@
 import React from 'react'
+import { Lock } from 'lucide-react'
 import { clsx } from 'clsx'
 import { useTranslation } from 'react-i18next'
 import type { TaskTab } from '../../types'
@@ -21,9 +22,10 @@ interface TaskTabsProps {
   active: TaskTab
   onChange: (t: TaskTab) => void
   errorTab?: TaskTab | null
+  lockedTabs?: ReadonlySet<TaskTab>
 }
 
-export function TaskTabs({ active, onChange, errorTab }: TaskTabsProps) {
+export function TaskTabs({ active, onChange, errorTab, lockedTabs }: TaskTabsProps) {
   const { t } = useTranslation()
   const scrollRef = React.useRef<HTMLDivElement>(null)
 
@@ -76,12 +78,14 @@ export function TaskTabs({ active, onChange, errorTab }: TaskTabsProps) {
         {TABS.map(tab => {
           const isActive = active === tab.id
           const isError = errorTab === tab.id
+          const isLocked = Boolean(lockedTabs?.has(tab.id))
           return (
             <button
               key={tab.id}
               type="button"
               onClick={() => onChange(tab.id)}
-              className={clsx('task-tab-item', isActive && 'active', isError && 'has-error')}
+              title={isLocked ? t('tasks.castle36Tooltip', 'تعمل عند وصول القلعة لمستوى 36+') : undefined}
+              className={clsx('task-tab-item', isActive && 'active', isError && 'has-error', isLocked && 'level-locked')}
               style={{
                 flexShrink: 0,
                 display: 'flex', alignItems: 'center', gap: '4px',
@@ -97,7 +101,8 @@ export function TaskTabs({ active, onChange, errorTab }: TaskTabsProps) {
                   : isActive
                   ? 'linear-gradient(135deg, rgba(var(--theme-primary-rgb, 5,150,105), 0.3) 0%, rgba(var(--theme-primary-rgb, 16,185,129), 0.15) 100%)'
                   : 'none',
-                color: isError ? '#fca5a5' : isActive ? 'var(--theme-primary-light, #6ee7b7)' : '#9ca3af',
+                color: isError ? '#fca5a5' : isActive ? 'var(--theme-primary-light, #6ee7b7)' : isLocked ? '#9ca3af' : '#9ca3af',
+                opacity: isLocked && !isActive ? 0.72 : 1,
                 fontSize: '11px',
                 fontWeight: isActive ? 600 : 400,
                 cursor: 'pointer',
@@ -108,6 +113,9 @@ export function TaskTabs({ active, onChange, errorTab }: TaskTabsProps) {
             >
               <span style={{ fontSize: '12px', lineHeight: 1 }}>{tab.emoji}</span>
               <span>{t(`tabs.${tab.id}`, tab.label)}</span>
+              {isLocked && (
+                <Lock size={10} strokeWidth={2.3} style={{ color: '#fbbf24', flexShrink: 0 }} />
+              )}
               {isError && (
                 <span
                   style={{

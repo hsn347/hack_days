@@ -373,13 +373,13 @@ class FortressTask(BaseTask):
         """
         إرسال طلب تدريب الفخاخ بالعدد المحسوب بدقة، مع نظام تصحيح تكيفي سريع:
           1. بما أن الحساب دقيق ومطابق لمعادلة اللعبة والسور، ينجح الطلب عادة فوراً (err: 0).
-          2. في حال حدوث تجاوز سعة (4004 / 4003)، ينزل تدريجياً بالوحدات أولاً (1، 2، 3، 5) ثم بنسبة 10%.
-          3. إعادة محاولة تلقائية في حال حدوث بطء في الشبكة (timeout).
+          2. في حال حدوث تجاوز سعة (4004 / 4003)، ينزل بنسبة 15% بحد أقصى محاولتين فعليتين فقط.
+          3. إعادة محاولة تلقائية في حال حدوث بطء في الشبكة (timeout) ضمن نفس سقف المحاولتين.
           4. تشخيص الأخطاء وترجمتها بوضوح.
         """
         curr_count = initial_count
         attempts = 0
-        max_attempts = 20
+        max_attempts = 2
         last_err = ""
 
         while curr_count >= 1 and attempts < max_attempts:
@@ -392,12 +392,7 @@ class FortressTask(BaseTask):
                 "isget": False
             }
 
-            resp = None
-            for _retry in range(2):
-                resp = await self.conn.query("1005", "2", payload, timeout=6)
-                if resp:
-                    break
-                await asyncio.sleep(0.3)
+            resp = await self.conn.query("1005", "2", payload, timeout=6)
 
             err = str(resp.get("err", "0")) if resp else "timeout"
             last_err = err
@@ -412,18 +407,10 @@ class FortressTask(BaseTask):
                 return False, 0, "رتبة الفخ غير مفتوحة أو مستوى حصن الحرب غير كافٍ"
 
             elif err in ("4004", "4003"):
-                # نزول تكيفي ذكي
-                if attempts == 1:
-                    curr_count = max(1, curr_count - 1)
-                elif attempts == 2:
-                    curr_count = max(1, curr_count - 2)
-                elif attempts == 3:
-                    curr_count = max(1, curr_count - 3)
-                elif attempts == 4:
-                    curr_count = max(1, curr_count - 5)
-                else:
-                    step = max(1, int(curr_count * 0.1))
-                    curr_count = max(1, curr_count - step)
+                if curr_count <= 1:
+                    break
+                step = max(5, int(curr_count * 0.15))
+                curr_count = max(1, curr_count - step)
 
             elif err == "timeout":
                 self.log.warning(f"⚠️ بطء مؤقت في استجابة السيرفر (timeout)، محاولة تخفيض العدد...")
@@ -431,7 +418,8 @@ class FortressTask(BaseTask):
             else:
                 return False, 0, f"كود سيرفر: {err}"
 
-            await asyncio.sleep(0.4)
+            if attempts < max_attempts:
+                await asyncio.sleep(0.4)
 
         return False, 0, f"تجاوز السعة القصوى المتاحة على السور (كود: {last_err})"
 

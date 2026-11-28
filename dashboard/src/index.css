@@ -1344,20 +1344,58 @@ html.light .task-prestige-title {
 }
 
 /* Task Row Cards */
-.task-row-card.coming-soon {
-  opacity: 0.45 !important;
+.task-row-card.coming-soon,
+.task-row-card.level-locked,
+.task-header-card.level-locked,
+.task-sub-card.level-locked {
+  opacity: 0.52 !important;
   cursor: not-allowed !important;
   border-style: dashed !important;
 }
-.task-row-card.coming-soon .task-row-header {
+.task-row-card.coming-soon .task-row-header,
+.task-row-card.level-locked .task-row-header {
   cursor: not-allowed !important;
 }
-.task-row-card.coming-soon .task-row-header:hover {
+.task-row-card.coming-soon .task-row-header:hover,
+.task-row-card.level-locked .task-row-header:hover {
   background-color: transparent !important;
 }
 .task-row-card.coming-soon img,
-.task-row-card.coming-soon span:first-child {
+.task-row-card.coming-soon span:first-child,
+.task-row-card.level-locked img,
+.task-header-card.level-locked img,
+.task-sub-card.level-locked img {
   filter: grayscale(60%) opacity(0.85);
+}
+
+html.light .task-row-card.level-locked,
+html.light .task-header-card.level-locked,
+html.light .task-sub-card.level-locked {
+  background-color: #f8fafc !important;
+  border: 1px dashed #cbd5e1 !important;
+  opacity: 0.68 !important;
+}
+html.light .task-row-card.level-locked .task-row-label,
+html.light .task-header-card.level-locked .task-header-title {
+  color: #64748b !important;
+}
+html.light .task-level-lock-badge {
+  background: rgba(217, 119, 6, 0.12) !important;
+  border-color: rgba(217, 119, 6, 0.35) !important;
+  color: #b45309 !important;
+}
+html.light .task-tab-item.level-locked svg {
+  color: #d97706 !important;
+}
+html.light .castle-stat-level {
+  background-color: #ecfdf5 !important;
+  border-color: #a7f3d0 !important;
+  color: #047857 !important;
+}
+html.light .castle-stat-level.is-low-level {
+  background-color: #fffbeb !important;
+  border-color: #fcd34d !important;
+  color: #b45309 !important;
 }
 
 html.light .task-row-card.disabled {

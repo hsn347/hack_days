@@ -35,6 +35,7 @@ export interface CastleInfo {
   castle_name: string
   server_id: number
   castle_level: number
+  castle_level_synced?: boolean
   lord_power: number
   vip_level: number
   alliance_name: string

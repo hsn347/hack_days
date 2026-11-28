@@ -44,6 +44,18 @@ class DailyLuxuryGiftTask(BaseTask):
     def __init__(self, conn: GameConnection, config: Optional[Dict[str, Any]] = None):
         super().__init__(conn, config or {})
 
+    def _get_cumulate_reward_data(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """قراءة قواميس mFinishTimes و mRewardRecords من الذاكرة الحية بصفر طلبات."""
+        cumu_data = self.get_ctrl("cumulateRewardData")
+        if not isinstance(cumu_data, dict):
+            return {}, {}
+        finish_times = cumu_data.get("mFinishTimes")
+        reward_records = cumu_data.get("mRewardRecords")
+        return (
+            finish_times if isinstance(finish_times, dict) else {},
+            reward_records if isinstance(reward_records, dict) else {},
+        )
+
     def get_available_gifts(self) -> List[Dict[str, int]]:
         """
         فحص بيانات cumulateRewardData وحصر كافة الهدايا المتاحة غير المستلمة بعد.
@@ -51,15 +63,8 @@ class DailyLuxuryGiftTask(BaseTask):
         Returns:
             قائمة بالقواميس، كل عنصر يحتوي على {"cumulateType": type_id, "times": day}
         """
-        init_data = getattr(self.conn, "init_data", {})
-        cumu_data = init_data.get("cumulateRewardData", {})
-        if not isinstance(cumu_data, dict):
-            return []
-
-        finish_times = cumu_data.get("mFinishTimes", {})
-        reward_records = cumu_data.get("mRewardRecords", {})
-
-        if not isinstance(finish_times, dict):
+        finish_times, reward_records = self._get_cumulate_reward_data()
+        if not finish_times:
             return []
 
         available_gifts: List[Dict[str, int]] = []
@@ -89,12 +94,9 @@ class DailyLuxuryGiftTask(BaseTask):
 
     def get_status_summary(self) -> Dict[str, Any]:
         """استخراج ملخص حالة الهدية الفاخرة للوحة التحكم والتقارير."""
-        init_data = getattr(self.conn, "init_data", {})
-        cumu_data = init_data.get("cumulateRewardData", {}) if isinstance(init_data.get("cumulateRewardData"), dict) else {}
-        finish_times = cumu_data.get("mFinishTimes", {}) if isinstance(cumu_data.get("mFinishTimes"), dict) else {}
-        
+        finish_times, _ = self._get_cumulate_reward_data()
         available = self.get_available_gifts()
-        daily_max = int(finish_times.get("1", 0))
+        daily_max = self._safe_int(finish_times.get("1", 0), 0)
 
         return {
             "available_count": len(available),
@@ -136,18 +138,9 @@ class DailyLuxuryGiftTask(BaseTask):
                     timeout=8
                 )
 
-                if resp and str(resp.get("err", "-1")) == "0":
+                if self._is_resp_ok(resp):
                     collected += 1
                     self.log.info(f"✅ تم استلام {type_name} - اليوم #{day} بنجاح!")
-                    # تحديث البيانات المخزنة في init_data
-                    retdata = resp.get("retdata")
-                    if isinstance(retdata, dict):
-                        init_data = getattr(self.conn, "init_data", {})
-                        cumu_data = init_data.setdefault("cumulateRewardData", {})
-                        if "mRewardRecords" in retdata:
-                            cumu_data["mRewardRecords"] = retdata["mRewardRecords"]
-                        if "mFinishTimes" in retdata:
-                            cumu_data["mFinishTimes"] = retdata["mFinishTimes"]
                 else:
                     errors += 1
                     err = resp.get("err") if resp else "timeout"

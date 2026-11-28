@@ -1,10 +1,15 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
-import { Plus, Minus, Trash2, Check, RotateCcw, Loader2, SlidersHorizontal, Edit3 } from 'lucide-react'
+import { Plus, Minus, Trash2, Check, RotateCcw, Loader2, SlidersHorizontal, Edit3, Lock } from 'lucide-react'
 import { clsx } from 'clsx'
 import { Toggle } from '../ui/Toggle'
 import { TaskTabs, TABS } from './TaskTabs'
 import { useUpdateCastleConfig } from '../../hooks/useCastles'
 import { updateCastle } from '../../lib/botApi'
+import {
+  isCastleLevelLocked,
+  LOW_CASTLE_LOCKED_TABS,
+  ALLOWED_LOW_CASTLE_SKILLS,
+} from '../../lib/castleLevelPolicy'
 import type { Castle, TaskTab, CastleConfig, GoldLocation } from '../../types'
 import { useTranslation } from 'react-i18next'
 import toast from 'react-hot-toast'
@@ -253,19 +258,48 @@ const TaskAccordionContext = React.createContext<TaskAccordionContextValue>({
   toggleTask: () => {},
 })
 
+/** شارة قفل مدمجة للمهام المقفلة حتى وصول القلعة لمستوى 36+ */
+function LevelLockBadge({ label, title }: { label: string; title?: string }) {
+  return (
+    <span
+      title={title}
+      className="inline-flex items-center gap-1 task-level-lock-badge"
+      style={{
+        fontSize: '10px',
+        padding: '1px 6px',
+        borderRadius: '9999px',
+        background: 'rgba(245, 158, 11, 0.14)',
+        border: '1px solid rgba(245, 158, 11, 0.35)',
+        color: '#fbbf24',
+        fontWeight: 600,
+        whiteSpace: 'nowrap',
+        userSelect: 'none',
+        lineHeight: 1.4,
+      }}
+    >
+      <Lock size={9} strokeWidth={2.4} />
+      <span>{label}</span>
+    </span>
+  )
+}
+
 /** صف مهمة مع toggle وقائمة منسدلة للخيارات الفرعية بسهم مميز */
 function TaskRow({
-  id, img, emoji, label, enabled, onToggle, children, comingSoon, badge,
+  id, img, emoji, label, enabled, onToggle, children, comingSoon, badge, lockedReason, lockedTitle,
 }: {
   id?: string; img?: string; emoji?: string; label: string;
   enabled: boolean; onToggle: (v: boolean) => void;
   children?: React.ReactNode; comingSoon?: boolean; badge?: React.ReactNode;
+  lockedReason?: string; lockedTitle?: string;
 }) {
   const { t } = useTranslation()
   const { expandedTaskId, toggleTask } = React.useContext(TaskAccordionContext)
   const taskId = id || label
+  const isLocked = Boolean(lockedReason)
+  const isUnavailable = Boolean(comingSoon) || isLocked
+  const effectiveEnabled = isUnavailable ? false : enabled
   const hasOptions = Boolean(children)
-  const isOpen = hasOptions && expandedTaskId === taskId
+  const isOpen = hasOptions && !isUnavailable && expandedTaskId === taskId
   const rowRef = useRef<HTMLDivElement>(null)
 
   // انتقال سلس وسريع: توسيط المكون في الشاشة، أو إظهار أعلاه إذا كان أطول من الشاشة
@@ -302,17 +336,19 @@ function TaskRow({
   return (
     <div
       ref={rowRef}
+      title={isLocked ? lockedTitle : undefined}
       className={clsx(
         'transition-all duration-200 task-row-card',
-        enabled && !comingSoon ? 'enabled' : 'disabled',
+        effectiveEnabled ? 'enabled' : 'disabled',
         comingSoon && 'coming-soon',
+        isLocked && 'level-locked',
         isOpen && 'task-row-expanded shadow-md'
       )}
       style={{
-        background: enabled && !comingSoon
+        background: effectiveEnabled
           ? (isOpen ? 'rgba(16,185,129,0.08)' : 'rgba(16,185,129,0.05)')
           : (isOpen ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.03)'),
-        border: enabled && !comingSoon
+        border: effectiveEnabled
           ? (isOpen ? '1.5px solid rgba(34,197,94,0.35)' : '1px solid rgba(34,197,94,0.18)')
           : (isOpen ? '1.5px solid rgba(255,255,255,0.14)' : '1px solid rgba(255,255,255,0.08)'),
         borderRadius: '12px',
@@ -321,7 +357,7 @@ function TaskRow({
     >
       <div
         onClick={() => {
-          if (comingSoon) return
+          if (isUnavailable) return
           if (hasOptions) {
             toggleTask(taskId)
           } else {
@@ -331,7 +367,7 @@ function TaskRow({
         style={{
           display: 'flex', alignItems: 'center', justifyContent: 'space-between',
           padding: '6px 10px', gap: '8px',
-          cursor: comingSoon ? 'default' : 'pointer',
+          cursor: isUnavailable ? 'not-allowed' : 'pointer',
           userSelect: 'none',
         }}
         className="hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors task-row-header"
@@ -346,10 +382,12 @@ function TaskRow({
             <span style={{ fontSize: '15px', flexShrink: 0 }}>{emoji}</span>
           ) : null}
           <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-            <div className="task-row-label" style={{ color: comingSoon ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12px' }}>
+            <div className="task-row-label" style={{ color: isUnavailable ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12px' }}>
               {label}
             </div>
-            {badge || (comingSoon && (
+            {isLocked ? (
+              <LevelLockBadge label={lockedReason!} title={lockedTitle} />
+            ) : (badge || (comingSoon && (
               <span
                 className="task-coming-soon-badge"
                 style={{
@@ -365,13 +403,13 @@ function TaskRow({
               >
                 {t('tasks.comingSoon', 'قريباً')}
               </span>
-            ))}
+            )))}
           </div>
         </div>
 
         {/* الطرف الأيسر: السهم المميز (فقط للمهام ذات الخيارات) + زر التفعيل Toggle */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-          {hasOptions && (
+          {hasOptions && !isUnavailable && (
             <button
               type="button"
               aria-label="Toggle options"
@@ -411,13 +449,13 @@ function TaskRow({
           )}
 
           <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center' }}>
-            <Toggle value={enabled} onChange={onToggle} disabled={comingSoon} size="sm" />
+            <Toggle value={effectiveEnabled} onChange={onToggle} disabled={isUnavailable} size="sm" />
           </div>
         </div>
       </div>
 
       {/* محتوى الخيارات: يظهر فقط عند فتح القائمة */}
-      {hasOptions && !comingSoon && isOpen && (
+      {hasOptions && !isUnavailable && isOpen && (
         <div
           className="animate-in duration-200 task-row-children fade-in-50"
           style={{
@@ -618,6 +656,9 @@ export function TaskTabContent({
   onBatchSave,
 }: Props) {
   const { t, i18n } = useTranslation()
+  const isLevelLocked = isCastleLevelLocked(castle, isBatchMode)
+  const lockReason = isLevelLocked ? t('tasks.castle36Required', 'قلعة 36+') : undefined
+  const lockTooltip = t('tasks.castle36Tooltip', 'تعمل عند وصول القلعة لمستوى 36+')
   const [internalTab, setInternalTab] = useState<TaskTab>(externalTab || initialTab)
   const [coordsError, setCoordsError] = useState(false)
   const [goldError, setGoldError] = useState(false)
@@ -838,9 +879,9 @@ export function TaskTabContent({
     // Flush any pending debounced change immediately before switching tab
     flushSave()
 
-    // التحقق من إحداثيات مساعدة الموارد إذا كانت مفعّلة
+    // التحقق من إحداثيات مساعدة الموارد إذا كانت مفعّلة (فقط عند عدم قفلها لمستوى القلعة)
     const tr = draftConfig.march_manager?.transport
-    if (tr?.enabled) {
+    if (!isLevelLocked && tr?.enabled) {
       const hasX = tr.target_x != null && tr.target_x > 0
       const hasY = tr.target_y != null && tr.target_y > 0
       if (!hasX || !hasY) {
@@ -882,9 +923,9 @@ export function TaskTabContent({
   const handleSave = async () => {
     if (changesCount === 0 || isPending) return
 
-    // التحقق من إحداثيات مساعدة الموارد عند الحفظ
+    // التحقق من إحداثيات مساعدة الموارد عند الحفظ (فقط عند عدم قفلها لمستوى القلعة)
     const tr = draftConfig.march_manager?.transport
-    if (tr?.enabled) {
+    if (!isLevelLocked && tr?.enabled) {
       const hasX = tr.target_x != null && tr.target_x > 0
       const hasY = tr.target_y != null && tr.target_y > 0
       if (!hasX || !hasY) {
@@ -1311,35 +1352,40 @@ export function TaskTabContent({
             { key: 'invaders', img: '/images/combat/yagmaci.png',     labelKey: 'tasks.invaders',    descKey: 'tasks.usesSelectedMarch' },
             { key: 'rebels',   img: '/images/combat/yagmaci.png',     labelKey: 'tasks.eliteRebels', descKey: 'tasks.usesSelectedMarch' },
           ] as const).map(opt => {
-            const isActive = combatChoice === opt.key
+            const isOptLocked = isLevelLocked && opt.key !== 'invaders'
+            const isActive = isOptLocked ? false : combatChoice === opt.key
             const configData = opt.key === 'elf' ? elf : opt.key === 'invaders' ? mm.invaders : mm.rebels
             return (
               <div
                 key={opt.key}
-                onClick={() => setCombatChoice(isActive ? null : opt.key)}
-                className={clsx('task-sub-card', isActive ? 'enabled' : 'disabled')}
+                title={isOptLocked ? lockTooltip : undefined}
+                onClick={() => { if (!isOptLocked) setCombatChoice(isActive ? null : opt.key) }}
+                className={clsx('task-sub-card', isActive ? 'enabled' : 'disabled', isOptLocked && 'level-locked')}
                 style={{
                   background: isActive ? 'rgba(16,185,129,0.08)' : 'rgba(255,255,255,0.03)',
                   border: isActive ? '1px solid rgba(34,197,94,0.25)' : '1px solid rgba(255,255,255,0.08)',
                   borderRadius: '10px', padding: '8px 10px',
-                  cursor: 'pointer',
+                  cursor: isOptLocked ? 'not-allowed' : 'pointer',
                   userSelect: 'none',
                   transition: 'all 0.15s ease',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', pointerEvents: 'none' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
                     <img src={opt.img} alt="" style={{ width: '22px', height: '22px', objectFit: 'contain' }}
                       onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
                     <div>
-                      <div style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t(opt.labelKey)}</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <span style={{ color: isOptLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t(opt.labelKey)}</span>
+                        {isOptLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
+                      </div>
                       <div style={{ color: '#6b7280', fontSize: '10.5px' }}>{t(opt.descKey)}</div>
                     </div>
                   </div>
-                  <Toggle value={isActive} onChange={v => setCombatChoice(v ? opt.key : null)} size="sm" />
+                  <Toggle value={isActive} onChange={v => { if (!isOptLocked) setCombatChoice(v ? opt.key : null) }} disabled={isOptLocked} size="sm" />
                 </div>
                 {/* Level for invaders/rebels */}
-                {isActive && opt.key !== 'elf' && (
+                {!isOptLocked && isActive && opt.key !== 'elf' && (
                   <div
                     onClick={e => e.stopPropagation()}
                     style={{ marginTop: '8px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
@@ -1363,31 +1409,34 @@ export function TaskTabContent({
 
         {/* Abra Boss (وحش ابرا) */}
         <div
-          onClick={() => update('march_manager', { enabled: true, abra: { ...abra, enabled: !abra.enabled } })}
+          title={isLevelLocked ? lockTooltip : undefined}
+          onClick={() => { if (!isLevelLocked) update('march_manager', { enabled: true, abra: { ...abra, enabled: !abra.enabled } }) }}
+          className={clsx('task-sub-card', !isLevelLocked && abra.enabled ? 'enabled' : 'disabled', isLevelLocked && 'level-locked')}
           style={{
-            background: abra.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
-            border: abra.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
+            background: !isLevelLocked && abra.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
+            border: !isLevelLocked && abra.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
             borderRadius: '10px', padding: '8px 10px',
-            cursor: 'pointer',
+            cursor: isLevelLocked ? 'not-allowed' : 'pointer',
             userSelect: 'none',
             transition: 'all 0.15s ease',
           }}
         >
           <div style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            marginBottom: abra.enabled ? '8px' : 0,
+            marginBottom: !isLevelLocked && abra.enabled ? '8px' : 0,
             pointerEvents: 'none',
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
               <span style={{ fontSize: '20px', lineHeight: 1 }}>🐉</span>
-              <div>
-                <div style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.abraBoss')}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <span style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.abraBoss')}</span>
+                {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
               </div>
             </div>
-            <Toggle value={abra.enabled} onChange={v => update('march_manager', { enabled: true, abra: { ...abra, enabled: v } })} size="sm" />
+            <Toggle value={isLevelLocked ? false : abra.enabled} onChange={v => { if (!isLevelLocked) update('march_manager', { enabled: true, abra: { ...abra, enabled: v } }) }} disabled={isLevelLocked} size="sm" />
           </div>
 
-          {abra.enabled && (
+          {!isLevelLocked && abra.enabled && (
             <div onClick={e => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '6px' }}>
               {/* Coordinates X & Y */}
               <div>
@@ -1458,31 +1507,36 @@ export function TaskTabContent({
 
         {/* Ruins */}
         <div
-          onClick={() => update('march_manager', { enabled: true, ruins: { ...mm.ruins, enabled: !mm.ruins.enabled } })}
+          title={isLevelLocked ? lockTooltip : undefined}
+          onClick={() => { if (!isLevelLocked) update('march_manager', { enabled: true, ruins: { ...mm.ruins, enabled: !mm.ruins.enabled } }) }}
+          className={clsx('task-sub-card', !isLevelLocked && mm.ruins.enabled ? 'enabled' : 'disabled', isLevelLocked && 'level-locked')}
           style={{
-            background: mm.ruins.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
-            border: mm.ruins.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
+            background: !isLevelLocked && mm.ruins.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
+            border: !isLevelLocked && mm.ruins.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
             borderRadius: '10px', padding: '8px 10px',
-            cursor: 'pointer',
+            cursor: isLevelLocked ? 'not-allowed' : 'pointer',
             userSelect: 'none',
             transition: 'all 0.15s ease',
           }}
         >
           <div style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            marginBottom: mm.ruins.enabled ? '8px' : 0,
+            marginBottom: !isLevelLocked && mm.ruins.enabled ? '8px' : 0,
             pointerEvents: 'none',
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
               <img src="/images/combat/kesif.png" alt="" style={{ width: '22px' }} onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
               <div>
-                <div style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.ruins')}</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <span style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.ruins')}</span>
+                  {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
+                </div>
                 <div style={{ color: '#6b7280', fontSize: '10.5px' }}>{t('tasks.singleMarchOnly')}</div>
               </div>
             </div>
-            <Toggle value={mm.ruins.enabled} onChange={v => update('march_manager', { enabled: true, ruins: { ...mm.ruins, enabled: v } })} size="sm" />
+            <Toggle value={isLevelLocked ? false : mm.ruins.enabled} onChange={v => { if (!isLevelLocked) update('march_manager', { enabled: true, ruins: { ...mm.ruins, enabled: v } }) }} disabled={isLevelLocked} size="sm" />
           </div>
-          {mm.ruins.enabled && (
+          {!isLevelLocked && mm.ruins.enabled && (
             <div onClick={e => e.stopPropagation()} style={{ marginTop: '2px' }}>
               <SectionLabel text={t('tasks.marchDuration')} />
               <div style={{ display: 'flex', gap: '5px' }}>
@@ -1522,30 +1576,33 @@ export function TaskTabContent({
 
         {/* Stronghold */}
         <div
-          onClick={() => update('march_manager', { enabled: true, stronghold: { ...mm.stronghold, enabled: !mm.stronghold.enabled } })}
+          title={isLevelLocked ? lockTooltip : undefined}
+          onClick={() => { if (!isLevelLocked) update('march_manager', { enabled: true, stronghold: { ...mm.stronghold, enabled: !mm.stronghold.enabled } }) }}
+          className={clsx('task-sub-card', !isLevelLocked && mm.stronghold.enabled ? 'enabled' : 'disabled', isLevelLocked && 'level-locked')}
           style={{
-            background: mm.stronghold.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
-            border: mm.stronghold.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
+            background: !isLevelLocked && mm.stronghold.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
+            border: !isLevelLocked && mm.stronghold.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
             borderRadius: '10px', padding: '8px 10px',
-            cursor: 'pointer',
+            cursor: isLevelLocked ? 'not-allowed' : 'pointer',
             userSelect: 'none',
             transition: 'all 0.15s ease',
           }}
         >
           <div style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            marginBottom: mm.stronghold.enabled ? '8px' : 0,
+            marginBottom: !isLevelLocked && mm.stronghold.enabled ? '8px' : 0,
             pointerEvents: 'none',
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
               <img src="/images/prestige/siginak (1).png" alt="" style={{ width: '22px' }} onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
-              <div>
-                <div style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.stronghold')}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <span style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.stronghold')}</span>
+                {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
               </div>
             </div>
-            <Toggle value={mm.stronghold.enabled} onChange={v => update('march_manager', { enabled: true, stronghold: { ...mm.stronghold, enabled: v } })} size="sm" />
+            <Toggle value={isLevelLocked ? false : mm.stronghold.enabled} onChange={v => { if (!isLevelLocked) update('march_manager', { enabled: true, stronghold: { ...mm.stronghold, enabled: v } }) }} disabled={isLevelLocked} size="sm" />
           </div>
-          {mm.stronghold.enabled && (
+          {!isLevelLocked && mm.stronghold.enabled && (
             <div onClick={e => e.stopPropagation()}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
                 <span style={{ color: '#9ca3af', fontSize: '11px' }}>{t('tasks.maxLevel')}</span>
@@ -1585,30 +1642,33 @@ export function TaskTabContent({
       update('watermill', { types: next.join(',') })
     }
 
+    const wmEnabled = isLevelLocked ? false : wm.enabled
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
         {/* Header */}
         <div
-          onClick={() => toggle('watermill')(!wm.enabled)}
+          title={isLevelLocked ? lockTooltip : undefined}
+          onClick={() => { if (!isLevelLocked) toggle('watermill')(!wm.enabled) }}
           style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            background: wm.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
-            border: wm.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
+            background: wmEnabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
+            border: wmEnabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
             borderRadius: '10px', padding: '8px 10px',
-            cursor: 'pointer', userSelect: 'none',
+            cursor: isLevelLocked ? 'not-allowed' : 'pointer', userSelect: 'none',
           }}
-          className={clsx('transition-colors task-header-card', wm.enabled ? 'enabled' : 'disabled')}
+          className={clsx('transition-colors task-header-card', wmEnabled ? 'enabled' : 'disabled', isLevelLocked && 'level-locked')}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
             <img src="/images/watermill/uretimbonusust.png" style={{ width: '24px' }} alt="" onError={e => { (e.target as HTMLImageElement).style.display = 'none' }} />
-            <div>
-              <div className="task-header-title" style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '13px' }}>{t('tasks.watermillBonus')}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <div className="task-header-title" style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '13px' }}>{t('tasks.watermillBonus')}</div>
+              {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
             </div>
           </div>
-          <Toggle value={wm.enabled} onChange={toggle('watermill')} size="sm" />
+          <Toggle value={wmEnabled} onChange={v => { if (!isLevelLocked) toggle('watermill')(v) }} disabled={isLevelLocked} size="sm" />
         </div>
 
-        {wm.enabled && (
+        {wmEnabled && (
           <>
             <div>
               <SectionLabel text={t('tasks.bonusTypes')} />
@@ -1657,33 +1717,39 @@ export function TaskTabContent({
       update('march_manager', { transport: { ...tr, resource_ids: ids } })
     }
 
+    const trEnabled = isLevelLocked ? false : tr.enabled
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
         {/* Header */}
         <div
+          title={isLevelLocked ? lockTooltip : undefined}
           onClick={() => {
+            if (isLevelLocked) return
             const next = !tr.enabled
             update('march_manager', { transport: { ...tr, enabled: next } })
             if (!next) setCoordsError(false)
           }}
           style={{
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            background: tr.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
-            border: tr.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
+            background: trEnabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
+            border: trEnabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
             borderRadius: '10px', padding: '8px 10px',
-            cursor: 'pointer', userSelect: 'none',
+            cursor: isLevelLocked ? 'not-allowed' : 'pointer', userSelect: 'none',
           }}
-          className={clsx('transition-colors task-header-card', tr.enabled ? 'enabled' : 'disabled')}
+          className={clsx('transition-colors task-header-card', trEnabled ? 'enabled' : 'disabled', isLevelLocked && 'level-locked')}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
             <span style={{ fontSize: '20px' }}>🔗</span>
-            <div>
-              <div className="task-header-title" style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '13px' }}>{t('tasks.transportResources')}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <div className="task-header-title" style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '13px' }}>{t('tasks.transportResources')}</div>
+              {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
             </div>
           </div>
           <Toggle
-            value={tr.enabled}
+            value={trEnabled}
+            disabled={isLevelLocked}
             onChange={v => {
+              if (isLevelLocked) return
               update('march_manager', { transport: { ...tr, enabled: v } })
               if (!v) setCoordsError(false)
             }}
@@ -1691,7 +1757,7 @@ export function TaskTabContent({
           />
         </div>
 
-        {tr.enabled && (
+        {trEnabled && (
           <>
             <div>
               <SectionLabel text={t('tasks.resourceTypes')} />
@@ -1849,21 +1915,23 @@ export function TaskTabContent({
       }
     }
 
+    const prEnabled = isLevelLocked ? false : pr.enabled
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
         {/* ─── Master Controller Banner (نظام مهام الهيبة الرئيسي) ─── */}
         <div
-          onClick={() => toggle('prestige')(!pr.enabled)}
+          title={isLevelLocked ? lockTooltip : undefined}
+          onClick={() => { if (!isLevelLocked) toggle('prestige')(!pr.enabled) }}
           style={{
-            background: pr.enabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
-            border: pr.enabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
+            background: prEnabled ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.03)',
+            border: prEnabled ? '1px solid rgba(34,197,94,0.18)' : '1px solid rgba(255,255,255,0.08)',
             borderRadius: '10px',
             padding: '8px 10px',
             transition: 'all 0.15s ease',
-            cursor: 'pointer',
+            cursor: isLevelLocked ? 'not-allowed' : 'pointer',
             userSelect: 'none',
           }}
-          className={clsx('transition-colors task-row-card', pr.enabled ? 'enabled' : 'disabled')}
+          className={clsx('transition-colors task-row-card', prEnabled ? 'enabled' : 'disabled', isLevelLocked && 'level-locked')}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'nowrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
@@ -1881,21 +1949,22 @@ export function TaskTabContent({
                   onError={e => { (e.target as HTMLImageElement).style.display = 'none' }}
                 />
               </div>
-              <div style={{ minWidth: 0 }}>
-                <div className="task-row-label" style={{ color: '#f0fdf4', fontWeight: 600, fontSize: '13px', whiteSpace: 'nowrap' }}>
+              <div style={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <div className="task-row-label" style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '13px', whiteSpace: 'nowrap' }}>
                   {t('tasks.prestigeTasks')}
                 </div>
+                {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}
               </div>
             </div>
 
             <div style={{ flexShrink: 0 }}>
-              <Toggle value={pr.enabled} onChange={toggle('prestige')} size="sm" />
+              <Toggle value={prEnabled} onChange={v => { if (!isLevelLocked) toggle('prestige')(v) }} disabled={isLevelLocked} size="sm" />
             </div>
           </div>
         </div>
 
         {/* ─── Subtasks Section (المهام الفرعية) ─── */}
-        {pr.enabled && (
+        {prEnabled && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {/* Sub-header with quick actions */}
             <div style={{
@@ -1995,12 +2064,14 @@ export function TaskTabContent({
         <TaskRow
           img="/images/daily/ganimetkaravani.png" label={t('tasks.lootCaravan')}
           enabled={cfg.caravan.enabled} onToggle={toggle('caravan')}
+          lockedReason={lockReason} lockedTitle={lockTooltip}
         />
 
         {/* الشارات الملكية (Hero Draw) */}
         <TaskRow
           img="/images/daily/kahramanlarsalonu.png" label={t('tasks.heroDraw')}
           enabled={cfg.hero_draw.enabled} onToggle={toggle('hero_draw')}
+          lockedReason={lockReason} lockedTitle={lockTooltip}
         />
 
         {/* مهام التحالف */}
@@ -2144,6 +2215,8 @@ export function TaskTabContent({
               label={t('tasks.staminaManagement')}
               enabled={cfg.stamina.enabled}
               onToggle={toggle('stamina')}
+              lockedReason={lockReason}
+              lockedTitle={lockTooltip}
             >
               <div style={{
                 display: 'flex',
@@ -2203,6 +2276,7 @@ export function TaskTabContent({
           id="savings_bank"
           img="/images/daily/goldenchest.png" label={t('tasks.savingsBank')}
           enabled={cfg.savings_bank.enabled} onToggle={toggle('savings_bank')}
+          lockedReason={lockReason} lockedTitle={lockTooltip}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '2px' }}>
             <div style={{ display: 'flex', gap: '6px' }}>
@@ -2289,6 +2363,8 @@ export function TaskTabContent({
           label={t('tasks.warriorExchange')}
           enabled={cfg.warrior_exchange?.enabled ?? false}
           onToggle={toggle('warrior_exchange')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 2px' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
@@ -2312,6 +2388,8 @@ export function TaskTabContent({
           label={t('tasks.hospitalCure', 'علاج الجرحى (الخيمة الطبية)')}
           enabled={cfg.hospital?.enabled ?? false}
           onToggle={toggle('hospital')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         >
           <div className="flex flex-col gap-2 pt-1">
             <div className="flex justify-between items-center p-1 pt-1.5 task-field-row">
@@ -2354,6 +2432,8 @@ export function TaskTabContent({
               label={t('tasks.studyStrategies')}
               enabled={cfg.tactics_hall.enabled}
               onToggle={toggle('tactics_hall')}
+              lockedReason={lockReason}
+              lockedTitle={lockTooltip}
             >
               <div style={{ paddingTop: '2px' }}>
                 {/* ── تصنيفات الاستراتيجيات: Battle | Development | Help ── */}
@@ -2458,6 +2538,8 @@ export function TaskTabContent({
               label={t('tasks.fountainOfWishes')}
               enabled={ft.enabled}
               onToggle={toggle('fountain')}
+              lockedReason={lockReason}
+              lockedTitle={lockTooltip}
               badge={
                 isGoldAllowed ? (
                   <span style={{
@@ -2751,6 +2833,8 @@ export function TaskTabContent({
           label={t('tasks.materialWorkshop')}
           enabled={cfg.material_workshop.enabled}
           onToggle={toggle('material_workshop')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         >
           <div style={{ display: 'flex', gap: '6px' }}>
             {WORKSHOP_MATERIALS.map(m => {
@@ -2849,6 +2933,8 @@ export function TaskTabContent({
           label={t('tasks.peaceShield')}
           enabled={sh.enabled}
           onToggle={toggle('shield')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '2px' }}>
             {/* مدة الدرع - القائمة المنسدلة */}
@@ -3239,18 +3325,24 @@ export function TaskTabContent({
         <TaskRow
           img="/images/development/arastir.png" label={t('tasks.conductResearch')}
           enabled={cfg.research.enabled} onToggle={toggle('research')}
+          lockedReason={lockReason} lockedTitle={lockTooltip}
         />
 
         {/* Skills (مكافآت) */}
-        {skillDefs.map(s => (
-          <TaskRow
-            key={s.key}
-            img={s.img}
-            label={t(s.labelKey)}
-            enabled={sk.enabled && (sk.target_skills || []).includes(s.key)}
-            onToggle={() => toggleSkill(s.key)}
-          />
-        ))}
+        {skillDefs.map(s => {
+          const isSkillLocked = isLevelLocked && !ALLOWED_LOW_CASTLE_SKILLS.has(s.key)
+          return (
+            <TaskRow
+              key={s.key}
+              img={s.img}
+              label={t(s.labelKey)}
+              enabled={sk.enabled && (sk.target_skills || []).includes(s.key)}
+              onToggle={() => toggleSkill(s.key)}
+              lockedReason={isSkillLocked ? lockReason : undefined}
+              lockedTitle={lockTooltip}
+            />
+          )
+        })}
       </div>
     )
   }
@@ -3326,6 +3418,8 @@ export function TaskTabContent({
               label={t('tasks.basicDungeon')}
               enabled={cfg.port_delegate.enabled}
               onToggle={toggle('port_delegate')}
+              lockedReason={lockReason}
+              lockedTitle={lockTooltip}
             >
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 {/* شريط علوي بسيط ونظيف مع أزرار التحكم السريعة */}
@@ -3480,6 +3574,7 @@ export function TaskTabContent({
         <TaskRow
           img="/images/events/bolgesel_genisleme.png" label={t('tasks.territoryExpansion')}
           enabled={cfg.territory_expansion.enabled} onToggle={toggle('territory_expansion')}
+          lockedReason={lockReason} lockedTitle={lockTooltip}
         />
 
         {/* صندوق مشعل رويال (شراء) */}
@@ -3488,6 +3583,8 @@ export function TaskTabContent({
           label={t('tasks.torchChest')}
           enabled={cfg.torch_chest?.enabled ?? false}
           onToggle={toggle('torch_chest')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         />
 
         {/* فتح صندوق مشعل رويال */}
@@ -3496,6 +3593,8 @@ export function TaskTabContent({
           label={t('tasks.openTorchChest')}
           enabled={cfg.open_torch_chest?.enabled ?? false}
           onToggle={toggle('open_torch_chest')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         />
 
         {/* المزايدة على الحمام الزاجل */}
@@ -3505,6 +3604,8 @@ export function TaskTabContent({
           label={t('tasks.auctionBid')}
           enabled={cfg.auction?.enabled ?? false}
           onToggle={toggle('auction')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 2px' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
@@ -3529,6 +3630,8 @@ export function TaskTabContent({
           label={t('tasks.heroConsign')}
           enabled={cfg.hero_consign?.enabled ?? false}
           onToggle={toggle('hero_consign')}
+          lockedReason={lockReason}
+          lockedTitle={lockTooltip}
         />
       </div>
     )
@@ -3779,6 +3882,7 @@ export function TaskTabContent({
   }
 
   const transportHasMissingCoords = Boolean(
+    !isLevelLocked &&
     coordsError &&
     cfg.march_manager?.transport?.enabled &&
     (!cfg.march_manager.transport.target_x || cfg.march_manager.transport.target_x <= 0 ||
@@ -3794,6 +3898,7 @@ export function TaskTabContent({
           active={currentTab}
           onChange={handleTabChange}
           errorTab={goldHasErrorTab ? 'gold' : transportHasMissingCoords ? 'transport' : null}
+          lockedTabs={isLevelLocked ? LOW_CASTLE_LOCKED_TABS : undefined}
         />
 
         {/* AutoSave Status Row for Single Mode */}

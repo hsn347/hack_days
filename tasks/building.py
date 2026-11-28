@@ -39,6 +39,7 @@ if _ROOT_DIR not in sys.path:
 import asyncio
 import json
 import logging
+import math
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -124,6 +125,18 @@ VIP_BUILD_FREE_TIME: Dict[int, int] = {
     10: 2880, 11: 3000, 12: 3300, 13: 3600, 14: 3900, 15: 4200, 16: 4500, 17: 5100, 18: 6000,
 }
 VIP_SECOND_QUEUE_MIN_LV = 2  # vip.lua: امتياز 71 (FREE_SECOND_BUILD_QUEUE) من VIP 2
+
+# جداول سرعة البناء الرسمية من سورس اللعبة (buildLogic.lua:1129-1147)
+MIRACLE_BUILD_SPEED_110005: Dict[int, float] = {
+    1: 0.005, 2: 0.010, 3: 0.020, 4: 0.035, 5: 0.050,
+}
+MIRACLE_BUILD_SPEED_110035: Dict[int, float] = {
+    1: 0.005, 2: 0.010, 3: 0.020, 4: 0.035, 5: 0.050,
+    6: 0.070, 7: 0.090, 8: 0.120, 9: 0.150, 10: 0.200,
+}
+CITY_BUILD_SPEED_BUFF_PERMILLE: Dict[int, int] = {
+    4008: 50, 4009: 100, 5202: 80, 5211: 50, 5317: 100,
+}
 
 # أدوات التسريع (item.lua): البناء (5011xx) أولاً ثم العامة (5006xx)
 SPEEDUP_ITEMS: List[Tuple[int, int]] = [
@@ -455,11 +468,197 @@ class BuildingTask(BaseTask):
         tt = self._safe_float(q.get("totaltime"), 0.0)
         return (st + tt) > self._now() if st > 0 else tt > 0
 
+    def _query_boe_attr(self, cond: int, target: int, attr: int, value_type: int = 1) -> float:
+        """قراءة سمة محددة من boeAttributeCtrl في الذاكرة الحية (Zero-Request)."""
+        init_data = getattr(self.conn, "init_data", None) if self.conn else None
+        if not isinstance(init_data, dict):
+            return 0.0
+        boe = init_data.get("boeAttributeCtrl")
+        if not isinstance(boe, dict):
+            return 0.0
+        c_node = boe.get(str(cond))
+        t_node = c_node.get(str(target)) if isinstance(c_node, dict) else None
+        a_node = t_node.get(str(attr)) if isinstance(t_node, dict) else None
+        if isinstance(a_node, dict):
+            return self._safe_float(a_node.get(str(value_type)), 0.0)
+        return 0.0
+
     def _free_time(self) -> int:
-        """buildLogic.getFreeSpeedUpTime: max(NEW_FREE_TIME, امتياز VIP 221)."""
+        """
+        buildLogic.getFreeSpeedUpTime (buildLogic.lua:1077-1084):
+          max(NEW_FREE_TIME=420, VIP_221) + boeAttributeCtrl:query(18, 44, 54)[2]
+        """
         vip = self.vip_level
         vip_val = VIP_BUILD_FREE_TIME.get(min(vip, 18), 0) if vip > 0 else 0
-        return max(DEFAULT_FREE_TIME, vip_val)
+        dec_time_1 = max(DEFAULT_FREE_TIME, vip_val)
+        dec_time_2 = max(0, int(self._query_boe_attr(18, 44, 54, value_type=2)))
+        return dec_time_1 + dec_time_2
+
+    def _equip_6430000_build_speed_permille(self) -> float:
+        """حساب إضافة سرعة البناء لقطعة العتاد 6430000 إن كانت ملبوسة (equipmentCell.lua:53-114)."""
+        init_data = getattr(self.conn, "init_data", None) if self.conn else None
+        if not isinstance(init_data, dict):
+            return 0.0
+        eq_ctrl = init_data.get("equipmentCtrl")
+        eq_arr = eq_ctrl.get("equipment_array") if isinstance(eq_ctrl, dict) else None
+        if not isinstance(eq_arr, list):
+            return 0.0
+        for item in eq_arr:
+            if not isinstance(item, dict) or self._safe_int(item.get("eid"), 0) != 6430000:
+                continue
+            if not item.get("isWear"):
+                continue
+            slv = max(0, min(100, self._safe_int(item.get("slv"), 0)))
+            rlv = max(0, min(25, self._safe_int(item.get("rlv"), 0)))
+            if slv <= 10:
+                add_base = 10 * slv
+            elif slv <= 30:
+                add_base = 100 + 20 * (slv - 10)
+            elif slv <= 50:
+                add_base = 500 + 40 * (slv - 30)
+            elif slv <= 70:
+                add_base = 1300 + 60 * (slv - 50)
+            elif slv <= 90:
+                add_base = 2500 + 80 * (slv - 70)
+            else:
+                add_base = 4100 + 90 * (slv - 90)
+            ref_base = 0 if rlv == 0 else (200 * rlv - 100)
+            if rlv == 0:
+                skill_val = 120
+            elif rlv <= 20:
+                skill_val = 120 + 6 * rlv
+            else:
+                skill_val = 240 + 12 * (rlv - 20)
+            all_prop = 100 + add_base + ref_base
+            return math.floor((all_prop / 100.0) * skill_val) / 100.0
+        return 0.0
+
+    def _build_speed_bonus(self) -> float:
+        """
+        buildLogic.getUpgradeTimeAddPercent (buildLogic.lua:1129-1147) من الذاكرة الحية:
+          skill_add + technologyAdd + allianceAdd + buffValue/1000 + boeAttribute_add/1000
+        """
+        init_data = getattr(self.conn, "init_data", None) if self.conn else None
+        if not isinstance(init_data, dict):
+            return 0.0
+
+        # 1. مهارات اللورد النشطة (ACCELERATE_CONSTRUCTION = 30 -> 12001 & 12015)
+        skill_add = 0.0
+        ls_ctrl = init_data.get("lordSkillCtrl")
+        s_list: Dict[str, Any] = {}
+        if isinstance(ls_ctrl, dict):
+            active_id = str(ls_ctrl.get("activeSetID", "1") or "1")
+            set_map = ls_ctrl.get("setListData")
+            if isinstance(set_map, dict):
+                cur_set = set_map.get(active_id) or (set_map.get(int(active_id)) if active_id.isdigit() else None)
+                if isinstance(cur_set, dict) and isinstance(cur_set.get("list"), dict):
+                    s_list = cur_set["list"]
+        if not s_list:
+            sb = ((init_data.get("lordInfoCtrl") or {}).get("skill") or {}).get("skillBasic")
+            if isinstance(sb, dict):
+                s_list = {str(k): (v[1] if isinstance(v, list) and len(v) > 1 else v) for k, v in sb.items()}
+        if isinstance(s_list, dict):
+            lv_12001 = max(0, min(5, self._safe_int(s_list.get("12001", s_list.get(12001, 0)), 0)))
+            lv_12015 = max(0, min(20, self._safe_int(s_list.get("12015", s_list.get(12015, 0)), 0)))
+            skill_add = 0.005 * (lv_12001 + lv_12015)
+
+        # 2. أبحاث المعهد والمعجزة (CONSTRUCTION_SPEED = 14 -> 22004, 22011, 110005, 110035)
+        tech_add = 0.0
+        researching_lv1_tid = 0
+        q_tech = self._queue_ctrl().get("1212")
+        if isinstance(q_tech, dict):
+            st = self._safe_float(q_tech.get("starttime"), 0.0)
+            tt = self._safe_float(q_tech.get("totaltime"), 0.0)
+            if (st + tt) > self._now() if st > 0 else tt > 0:
+                qd = q_tech.get("data") if isinstance(q_tech.get("data"), dict) else {}
+                for qv in qd.values():
+                    if isinstance(qv, list) and len(qv) >= 2 and self._safe_int(qv[1], 0) == 1:
+                        researching_lv1_tid = self._safe_int(qv[0], 0)
+                        break
+
+        raw_tech = init_data.get("technologyCtrl")
+        tech_pairs: List[Tuple[int, int]] = []
+        if isinstance(raw_tech, dict):
+            for tk, tv in raw_tech.items():
+                tid = self._safe_int(tk, 0)
+                if isinstance(tv, (list, tuple)) and len(tv) >= 2:
+                    tid = self._safe_int(tv[0], tid)
+                    tlv = self._safe_int(tv[1], 0)
+                elif isinstance(tv, dict):
+                    tlv = self._safe_int(tv.get("lv", tv.get("level", 0)), 0)
+                else:
+                    tlv = self._safe_int(tv, 0)
+                if tid > 0 and tlv > 0:
+                    tech_pairs.append((tid, tlv))
+        elif isinstance(raw_tech, list):
+            for tv in raw_tech:
+                if isinstance(tv, (list, tuple)) and len(tv) >= 2:
+                    tech_pairs.append((self._safe_int(tv[0], 0), self._safe_int(tv[1], 0)))
+
+        for tid, tlv in tech_pairs:
+            if researching_lv1_tid and tid == researching_lv1_tid and tlv == 1:
+                continue
+            if tid == 22004:
+                tech_add += 0.01 * min(10, tlv)
+            elif tid == 22011:
+                tech_add += 0.01 * min(15, tlv)
+            elif tid == 110005:
+                tech_add += MIRACLE_BUILD_SPEED_110005.get(min(5, tlv), 0.0)
+            elif tid == 110035:
+                tech_add += MIRACLE_BUILD_SPEED_110035.get(min(10, tlv), 0.0)
+
+        # 3. علوم التحالف (BUILDING_UPGRADE_SPEED = 15 -> 31002 & 33001)
+        alliance_add = 0.0
+        if self.get_alliance_info().get("aid", 0) > 0:
+            ac = init_data.get("allianceCtrl")
+            scilist = ((ac.get("sciencelist") or {}).get("scilist") if isinstance(ac, dict) else None)
+            if isinstance(scilist, dict):
+                for grp in scilist.values():
+                    if not isinstance(grp, list):
+                        continue
+                    for s_item in grp:
+                        if not isinstance(s_item, dict):
+                            continue
+                        sid = self._safe_int(s_item.get("id"), 0)
+                        if sid in (31002, 33001):
+                            slv = max(0, min(10, self._safe_int(s_item.get("lv"), 0)))
+                            alliance_add += 0.005 * slv
+
+        # 4. سمات القلعة الشاملة (boeAttributeCtrl: cond=0, target=44, attr=23)
+        boe_add = max(0.0, self._query_boe_attr(0, 44, 23, value_type=1) / 1000.0)
+
+        # 5. البفات النشطة والعتاد الملبوس (BUILD_SPEED_BOOST = 18)
+        buff_permille = self._equip_6430000_build_speed_permille()
+        raw_buffs = init_data.get("buffCtrl")
+        buff_items = raw_buffs if isinstance(raw_buffs, list) else (list(raw_buffs.values()) if isinstance(raw_buffs, dict) else [])
+        now_ts = self._now()
+        for bf in buff_items:
+            if not isinstance(bf, dict):
+                continue
+            b_id = self._safe_int(bf.get("id", bf.get("buffId")), 0)
+            if b_id not in CITY_BUILD_SPEED_BUFF_PERMILLE:
+                continue
+            end_t = self._safe_float(bf.get("endTime"), 0.0)
+            if end_t > 0 and now_ts >= end_t:
+                continue
+            buff_permille += CITY_BUILD_SPEED_BUFF_PERMILLE[b_id]
+
+        return max(0.0, skill_add + tech_add + alliance_add + boe_add + (buff_permille / 1000.0))
+
+    def _calc_upgrade_time(self, raw_time: float) -> Tuple[bool, int]:
+        """
+        buildLogic.getUpgradeTime (buildLogic.lua:1117-1127):
+          يعيد (instant, actual_seconds) بعد طرح الوقت المجاني والقسمة على (1 + سرعة البناء).
+        """
+        free_time = self._free_time()
+        after_free = max(0.0, float(raw_time) - float(free_time))
+        if after_free <= 0:
+            return True, 0
+        add_pct = self._build_speed_bonus()
+        actual_sec = int(math.floor(after_free / (1.0 + add_pct)))
+        if actual_sec <= 0:
+            return True, 0
+        return False, actual_sec
 
     def _second_queue(self, active: Dict[str, Dict[str, Any]]) -> Tuple[bool, Optional[float]]:
         """(متاح، مدة الاستئجار المتبقية أو None بلا حد) — buildLogic.getIdleBuildQueue."""
@@ -700,7 +899,7 @@ class BuildingTask(BaseTask):
             if str(ex_data.get("bid")) == bid and self._safe_float(existing.get("starttime"), 0) >= sent_at - 15:
                 return  # وصل إشعار السيرفر الحقيقي أثناء الانتظار
 
-        # إن أعاد السيرفر مدة الطابور في الرد نعتمدها بدل التقدير
+        # إن أعاد السيرفر مدة الطابور في الرد نعتمدها، وإلا نعتمد معادلة buildLogic.getUpgradeTime الدقيقة
         real_total = 0.0
         if isinstance(resp_data, dict):
             src = resp_data.get("queue") if isinstance(resp_data.get("queue"), dict) else resp_data
@@ -710,7 +909,7 @@ class BuildingTask(BaseTask):
             "starttime": int(self._now()),
             "totaltime": int(max(1, real_total or est_time)),
             "ottime": int(max(1, real_total or est_time)),
-            "_bot_estimated": not real_total,
+            "_bot_estimated": False,
             "data": {"bid": bid, "iid": iid, "lv": str(cur_lv), "optype": optype, "index": index},
         }
 
@@ -790,9 +989,8 @@ class BuildingTask(BaseTask):
             return False, f"{name} Lv.{target} يحتاج: {', '.join(missing)}", None
 
         raw_time = self._safe_float(cfg.get("costTime"), 0.0)
-        free_time = self._free_time()
-        instant = raw_time <= free_time
-        est_time = max(0.0, raw_time - free_time)
+        instant, int_est = self._calc_upgrade_time(raw_time)
+        est_time = float(int_est)
 
         qtype = None
         if not instant:
@@ -922,7 +1120,15 @@ class BuildingTask(BaseTask):
             for item_id, sec in sorted(SPEEDUP_ITEMS, key=lambda x: (x[1], 0 if str(x[0]).startswith("5011") else 1)):
                 if sec >= left and self._avail_tool_count(item_id) - used.get(item_id, 0) > 0:
                     if sec <= max(left * 2, 300):
-                        plan.append((item_id, sec, 1))
+                        # دمج الأداة الإضافية مع نفس الصنف في دفعة واحدة لتفادي إرسال طلب ثانٍ منفصل
+                        merged = False
+                        for idx, (p_id, p_sec, p_n) in enumerate(plan):
+                            if p_id == item_id:
+                                plan[idx] = (p_id, p_sec, p_n + 1)
+                                merged = True
+                                break
+                        if not merged:
+                            plan.append((item_id, sec, 1))
                     break
         return plan
 
@@ -1019,7 +1225,6 @@ class BuildingTask(BaseTask):
                 progressed_pass = True
                 data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
                 dec = self._safe_float(data.get("decreaseTime"), float(sec * n))
-                remain -= dec
                 await asyncio.sleep(0.25)
                 if qtype not in qctrl:
                     finished_on_server = True
@@ -1030,6 +1235,10 @@ class BuildingTask(BaseTask):
                 if isinstance(q, dict):
                     q["totaltime"] = max(0, self._safe_float(q.get("totaltime"), 0) - dec)
                     q["ottime"] = q["totaltime"]
+                    st_q = self._safe_float(q.get("starttime"), 0.0)
+                    remain = max(0.0, (st_q + q["totaltime"]) - self._now()) if st_q > 0 else float(q["totaltime"])
+                else:
+                    remain = max(0.0, remain - dec)
                 self.log.info(
                     f"⚡ تسريع {name}: {n}x أداة #{item_id} (−{format_duration(dec)}) متبقي {format_duration(max(0, remain))}"
                 )

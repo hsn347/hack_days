@@ -598,28 +598,268 @@ class BaseTask(ABC):
         except Exception:
             return 100
 
+    @staticmethod
+    def extract_castle_level_from_init(init_data: Any) -> int:
+        """
+        استخراج المستوى الحقيقي للقلعة (Castle Level - bid 101) من قاموس الذاكرة الحية (Zero-Request / 0ms):
+        cityCtrl -> blist -> (binfo أو الجذر) -> bid == 101 -> lv.
+        يعيد 0 إذا لم تصل بيانات cityCtrl.blist إلى الذاكرة الحية بعد (لتمييزها عن القلعة الحقيقية مستوى 1).
+        """
+        if not isinstance(init_data, dict):
+            return 0
+        city_ctrl = init_data.get("cityCtrl")
+        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
+        if not isinstance(blist, list):
+            return 0
+        castle_lv = 0
+        for b in blist:
+            if not isinstance(b, dict):
+                continue
+            binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+            if isinstance(binfo, dict) and str(binfo.get("bid", "")).strip() == "101":
+                try:
+                    lv = int(binfo.get("lv", 0) or 0)
+                    if lv > castle_lv:
+                        castle_lv = lv
+                except (TypeError, ValueError):
+                    pass
+        return castle_lv
+
+    def has_castle_level_data(self) -> bool:
+        """التحقق من وصول مستوى القلعة الحقيقي (bid 101) إلى الذاكرة الحية فعلياً (0ms)."""
+        init_data = getattr(self.conn, "init_data", None) if hasattr(self, "conn") and self.conn else None
+        return self.extract_castle_level_from_init(init_data) >= 1
+
     def get_castle_level(self) -> int:
         """
         استخراج المستوى الحقيقي للقلعة (Castle Level - bid 101) من بيانات الذاكرة الحية (Zero-Request / 0ms):
-        cityCtrl -> blist -> bid == 101 -> lv
+        cityCtrl -> blist -> bid == 101 -> lv (يعيد 1 كقيمة توافقية افتراضية عند عدم التحميل).
         """
-        init_data = getattr(self.conn, 'init_data', {}) if hasattr(self, 'conn') and self.conn else {}
-        city_ctrl = init_data.get("cityCtrl", {}) if isinstance(init_data, dict) else {}
-        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
-        castle_lv = 1
-        for b in blist:
-            if isinstance(b, dict):
-                binfo = b.get("binfo", b)
-                if isinstance(binfo, dict) and str(binfo.get("bid", "")) == "101":
-                    try:
-                        castle_lv = max(castle_lv, int(binfo.get("lv", 1)))
-                    except Exception:
-                        pass
-        return castle_lv
+        init_data = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+        lv = self.extract_castle_level_from_init(init_data)
+        return lv if lv > 0 else 1
 
     def _get_castle_level(self) -> int:
         """اسم بديل للتوافق مع المهام القائمة."""
         return self.get_castle_level()
+
+    def get_building_level(self, bid: int | str) -> int:
+        """
+        استخراج أعلى مستوى لمبنى محدد داخل المدينة من الذاكرة الحية (Zero-Request / 0ms):
+        cityCtrl -> blist -> bid == <bid> -> lv (يعيد 0 إذا لم يكن المبنى مشيّداً).
+        أمثلة: 101=القلعة، 105=المستودع (DEPOT)، 111=السفارة.
+        """
+        target_bid = str(bid).strip()
+        if not target_bid:
+            return 0
+        init_data = getattr(self.conn, "init_data", None) if hasattr(self, "conn") and self.conn else None
+        if not isinstance(init_data, dict):
+            return 0
+        city_ctrl = init_data.get("cityCtrl")
+        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
+        if not isinstance(blist, list):
+            return 0
+        max_lv = 0
+        for b in blist:
+            if not isinstance(b, dict):
+                continue
+            binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+            if str(binfo.get("bid", "")).strip() == target_bid:
+                lv = self._safe_int(binfo.get("lv"), 0)
+                if lv > max_lv:
+                    max_lv = lv
+        return max_lv
+
+    def get_alliance_info(self) -> Dict[str, int]:
+        """
+        استخراج بيانات عضوية التحالف من الذاكرة الحية (Zero-Request / 0ms):
+        يعيد قاموساً: {"aid": int, "join_time": int, "first_join_time": int}.
+        يدعم الأعضاء العاديين (memberinfo) والقادة (ownermemberinfo) مع السقوط إلى allianceInfo و lord.
+        """
+        aid = 0
+        join_time = 0
+        first_join_time = 0
+
+        init_data = getattr(self.conn, "init_data", None) if hasattr(self, "conn") and self.conn else None
+        if not isinstance(init_data, dict):
+            return {"aid": 0, "join_time": 0, "first_join_time": 0}
+
+        alliance_ctrl = init_data.get("allianceCtrl")
+        if isinstance(alliance_ctrl, dict) and alliance_ctrl:
+            member_obj = alliance_ctrl.get("memberinfo") or alliance_ctrl.get("ownermemberinfo") or {}
+            minfo = member_obj.get("minfo", {}) if isinstance(member_obj, dict) else {}
+            if isinstance(minfo, dict):
+                aid = self._safe_int(minfo.get("aid"), 0)
+                join_time = self._safe_int(minfo.get("joinTime"), 0)
+                first_join_time = self._safe_int(minfo.get("firstJoinTime"), 0)
+
+            if aid <= 0:
+                ainfo = alliance_ctrl.get("allianceInfo")
+                if isinstance(ainfo, dict):
+                    prop = ainfo.get("property") if isinstance(ainfo.get("property"), dict) else {}
+                    aid = self._safe_int(ainfo.get("aid") or prop.get("aid"), 0)
+
+        if aid <= 0:
+            lord_data = init_data.get("lord")
+            if isinstance(lord_data, dict):
+                aid = self._safe_int(lord_data.get("alliance"), 0)
+
+        return {
+            "aid": max(0, aid),
+            "join_time": max(0, join_time),
+            "first_join_time": max(0, first_join_time),
+        }
+
+    def is_in_cross_kingdom_war(self) -> bool:
+        """
+        التحقق من تواجد القلعة في حرب ممالك أو هجرة حرب (Zero-Request / 0ms):
+        يطابق سورس Lua:
+          - conquestWarCtrl:isPlayerConquestWarMigration() -> lordInfoCtrl.base.sourceKid > 0
+          - worldMapDefine.isInWar() -> kingdomMapCtrl.mapId > 9999 (GAME_KINGDOM_ID_ASSIGN.GAME.END)
+        """
+        init_data = getattr(self.conn, "init_data", None) if hasattr(self, "conn") and self.conn else None
+        if not isinstance(init_data, dict):
+            return False
+
+        lord_ctrl = init_data.get("lordInfoCtrl")
+        base = lord_ctrl.get("base") if isinstance(lord_ctrl, dict) else None
+        if isinstance(base, dict):
+            source_kid = self._safe_int(base.get("sourceKid"), 0)
+            if source_kid > 0:
+                return True
+
+        km_ctrl = init_data.get("kingdomMapCtrl")
+        raw_map_id = None
+        if isinstance(km_ctrl, dict):
+            raw_map_id = km_ctrl.get("mapId")
+            if raw_map_id in (None, "", 0, "0"):
+                raw_map_id = km_ctrl.get("kingdomId")
+        if raw_map_id in (None, "", 0, "0") and isinstance(base, dict):
+            raw_map_id = base.get("partition")
+
+        map_id = self._safe_int(raw_map_id, 0)
+        return map_id > 9999
+
+    def has_lord_gold_data(self) -> bool:
+        """
+        التحقق من وصول بيانات رصيد الذهب فعلياً إلى الذاكرة الحية (Zero-Request / 0ms):
+        lordInfoCtrl -> base -> gold أو loginDataInitCtrl -> base -> gold
+        """
+        try:
+            init = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+            if not isinstance(init, dict):
+                return False
+            for ctrl_key in ('lordInfoCtrl', 'loginDataInitCtrl'):
+                ctrl = init.get(ctrl_key)
+                if isinstance(ctrl, dict):
+                    base = ctrl.get('base')
+                    if isinstance(base, dict) and base.get('gold') is not None:
+                        return True
+            return False
+        except Exception:
+            return False
+
+    def get_lord_gold(self) -> int:
+        """
+        جلب رصيد الذهب الحالي للقلعة من الذاكرة الحية دون أي طلب استعلام شبكي (Zero-Request / 0ms):
+        lordInfoCtrl -> base -> gold أو loginDataInitCtrl -> base -> gold
+        """
+        try:
+            init = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+            if not isinstance(init, dict):
+                return 0
+            for ctrl_key in ('lordInfoCtrl', 'loginDataInitCtrl'):
+                ctrl = init.get(ctrl_key)
+                if isinstance(ctrl, dict):
+                    base = ctrl.get('base')
+                    if isinstance(base, dict) and base.get('gold') is not None:
+                        return max(0, int(float(base.get('gold'))))
+            return 0
+        except Exception:
+            return 0
+
+    def _get_lord_gold(self) -> int:
+        """اسم بديل للتوافق مع المهام القائمة."""
+        return self.get_lord_gold()
+
+    def get_vip_level(self) -> int:
+        """
+        جلب مستوى الـ VIP الحالي من الذاكرة الحية (Zero-Request / 0ms):
+        vipCtrl -> vipLv
+        """
+        try:
+            init = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+            if isinstance(init, dict):
+                vip_ctrl = init.get('vipCtrl')
+                if isinstance(vip_ctrl, dict) and vip_ctrl.get('vipLv') is not None:
+                    return max(0, int(float(vip_ctrl.get('vipLv'))))
+            return 0
+        except Exception:
+            return 0
+
+    def get_vip_points(self) -> int:
+        """
+        جلب إجمالي نقاط الـ VIP الحالية من الذاكرة الحية (Zero-Request / 0ms):
+        vipCtrl -> vipPoint
+        """
+        try:
+            init = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+            if isinstance(init, dict):
+                vip_ctrl = init.get('vipCtrl')
+                if isinstance(vip_ctrl, dict) and vip_ctrl.get('vipPoint') is not None:
+                    return max(0, int(float(vip_ctrl.get('vipPoint'))))
+            return 0
+        except Exception:
+            return 0
+
+    def get_live_kingdom_id(self) -> int:
+        """
+        جلب معرف المملكة (kingdom_id / partition) من الذاكرة الحية حصراً دون أي طلب شبكي (Zero-Request / 0ms).
+        """
+        try:
+            kid = getattr(self.conn, 'kingdom_id', None) if hasattr(self, 'conn') and self.conn else None
+            if kid is not None and str(kid).strip().isdigit() and int(str(kid).strip()) > 0:
+                return int(str(kid).strip())
+            init = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+            if isinstance(init, dict):
+                lord_ctrl = init.get('lordInfoCtrl')
+                if isinstance(lord_ctrl, dict):
+                    base = lord_ctrl.get('base')
+                    part = (
+                        (base.get('partition') if isinstance(base, dict) else None)
+                        or lord_ctrl.get('partition')
+                        or lord_ctrl.get('kingdomId')
+                    )
+                    if part is not None and str(part).strip().isdigit() and int(str(part).strip()) > 0:
+                        return int(str(part).strip())
+            return 0
+        except Exception:
+            return 0
+
+    def get_server_now(self) -> int:
+        """
+        جلب التوقيت الحالي المتزامن مع خادم اللعبة من الذاكرة الحية (Zero-Request / 0ms):
+        memory_engine.get_server_now() -> timeCtrl -> time.time()
+        """
+        try:
+            mem_engine = getattr(self.conn, 'memory_engine', None) if hasattr(self, 'conn') and self.conn else None
+            if mem_engine is not None and hasattr(mem_engine, 'get_server_now'):
+                srv_ts = mem_engine.get_server_now()
+                if isinstance(srv_ts, (int, float)) and srv_ts > 1_000_000_000:
+                    return int(srv_ts)
+            init = getattr(self.conn, 'init_data', None) if hasattr(self, 'conn') and self.conn else None
+            if isinstance(init, dict):
+                t_ctrl = init.get('timeCtrl')
+                if isinstance(t_ctrl, (int, float)) and t_ctrl > 1_000_000_000:
+                    return int(t_ctrl)
+                if isinstance(t_ctrl, dict):
+                    for t_key in ('serverTime', 'time', 'now'):
+                        t_val = t_ctrl.get(t_key)
+                        if isinstance(t_val, (int, float)) and t_val > 1_000_000_000:
+                            return int(t_val)
+        except Exception:
+            pass
+        return int(time.time())
 
     def get_prestige_quest_info(self, quest_key_or_id: str | int) -> Dict[str, Any]:
         """
@@ -1873,23 +2113,86 @@ class BaseTask(ABC):
 
             sync_reason = "force_sync=True (طلب مزامنة إجباري)" if force_sync else "local_queues غير مزامنة بعد (تهيئة أولى)"
             self.log.info(f"🔄 [QUEUE_SYNC] استعلام مزامنة طوابير الفيالق 1007/1000 من السيرفر | السبب: {sync_reason}")
+
+            # تسجيل مستمع مؤقت لالتقاط إشعار NOTIFY_LOCAL_QUEUE_SYNC (202) الخاص بهذا الاستعلام حصراً
+            # (GateClient._dispatch يحدّث LiveMemoryEngine و local_queues قبل استدعاء المستمعين)
+            sync_202_event = asyncio.Event()
+            has_listener_api = (
+                hasattr(conn, "add_packet_listener")
+                and hasattr(conn, "remove_packet_listener")
+                and callable(conn.add_packet_listener)
+                and callable(conn.remove_packet_listener)
+            )
+            mutating_msg_types = {"1", "2", "3", "4", "5", "ADD", "REMOVE", "UPDATE", "ADD_ALL", "REMOVE_ALL"}
+
+            def _on_queue_sync_pkt(cmd: Any, sub: Any, content: Any) -> None:
+                if not isinstance(content, dict):
+                    return
+                nid = content.get("notifyID")
+                ndata = content.get("notifyData")
+                if nid is None and isinstance(content.get("data"), dict):
+                    nid = content["data"].get("notifyID")
+                    ndata = content["data"].get("notifyData")
+                if str(nid or "").strip().upper() not in ("202", "LOCAL_QUEUE_SYNC", "NOTIFY_LOCAL_QUEUE_SYNC"):
+                    return
+
+                # تمييز إشعارات مزامنة الطوابير الفعلية عن إشعارات ACK (msgType=11/21)
+                if isinstance(ndata, list):
+                    entries = [m for m in ndata if isinstance(m, dict)]
+                elif isinstance(ndata, dict):
+                    if "msgType" in ndata:
+                        entries = [ndata]
+                    else:
+                        entries = [v for v in ndata.values() if isinstance(v, dict) and "msgType" in v]
+                else:
+                    entries = []
+
+                if not entries or any(str(e.get("msgType", "")).strip().upper() in mutating_msg_types for e in entries):
+                    sync_202_event.set()
+
+            before_len = len(cur_queues)
+            if has_listener_api:
+                try:
+                    conn.add_packet_listener(_on_queue_sync_pkt)
+                except Exception:
+                    has_listener_api = False
+
             resp = None
             try:
-                resp = await conn.query("1007", "1000", {}, timeout=timeout)
-            except Exception:
-                resp = None
+                try:
+                    resp = await conn.query("1007", "1000", {}, timeout=timeout)
+                except Exception:
+                    resp = None
 
-            # انتظار حتى 0.4 ثانية (8 × 0.05ث) لوصول إشعار NOTIFY_LOCAL_QUEUE_SYNC (202) غير المتزامن
-            for _ in range(8):
-                cur_queues = self._read_live_local_queues(conn)
-                if cur_queues or bool(getattr(mem_engine, "local_queues_synced", False)):
-                    break
-                await asyncio.sleep(0.05)
+                if has_listener_api:
+                    # انتظار لحظي لوصول إشعار 202 الجديد (يستيقظ فوراً خلال مللي ثانية عند وصوله، وبحد أقصى 1.5ث)
+                    if resp is not None and not sync_202_event.is_set():
+                        try:
+                            await asyncio.wait_for(sync_202_event.wait(), timeout=1.5)
+                        except asyncio.TimeoutError:
+                            pass
+                    cur_queues = self._read_live_local_queues(conn)
+                else:
+                    # بديل احتياطي لبيئات الاختبار التي لا تدعم add_packet_listener
+                    for _ in range(8):
+                        cur_queues = self._read_live_local_queues(conn)
+                        if force_sync:
+                            if cur_queues and (len(cur_queues) != before_len or before_len == 0):
+                                break
+                        elif cur_queues or bool(getattr(mem_engine, "local_queues_synced", False)):
+                            break
+                        await asyncio.sleep(0.05)
+            finally:
+                if has_listener_api:
+                    try:
+                        conn.remove_packet_listener(_on_queue_sync_pkt)
+                    except Exception:
+                        pass
 
             if not cur_queues and isinstance(resp, dict) and isinstance(resp.get("data"), list):
                 cur_queues = list(resp["data"])
 
-            # إذا نجح الاستعلام (err == '0') وانتهت مهلة الـ 0.4 ثانية دون إشعار 202، فالقلعة مؤكدة بـ 0 مسيرات
+            # إذا نجح الاستعلام (err == '0') وانتهت نافذة الانتظار دون إشعار 202، فالقلعة مؤكدة بـ 0 مسيرات
             if isinstance(resp, dict) and str(resp.get("err", "")) == "0" and mem_engine is not None:
                 if not getattr(mem_engine, "local_queues_synced", False):
                     mem_engine.local_queues_synced = True

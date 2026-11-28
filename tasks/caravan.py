@@ -11,7 +11,7 @@ python tasks/caravan.py --email "burcudemr@gmail.com"
      - إذا لم تكن هناك قافلة نشطة ← اختيار بطل متاح وإرسال القافلة بالبهارات القصوى (3139/1).
 
 الاستخدام كملف مستقل:
-    python tasks/caravan.py --email "meik.gaertner2306.MGr@gmail.com"
+    python tasks/caravan.py --email "burcudemr@gmail.com"
     python tasks/caravan.py --email "sumo-1234@hotmil.com" --cargo 5000
 """
 
@@ -33,7 +33,7 @@ import json
 import logging
 import random
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from tasks.base_task import BaseTask, TaskResult
 from game_client import GameConnection
@@ -43,9 +43,12 @@ from game_client import GameConnection
 #  ثوابت القافلة (Caravan Constants)
 # ════════════════════════════════════════════════════════════════════
 
-DEFAULT_CARGO_TYPE   = "10001"   # نوع البهارات / البضائع القياسية
-DEFAULT_CARGO_AMOUNT = 5000      # الكمية القصوى الافتراضية للبضائع
-DEFAULT_ARMY_ID      = 1051      # فيلق الحراسة الافتراضي
+DEFAULT_CARGO_TYPE         = "10001"   # نوع البهارات / البضائع القياسية
+DEFAULT_CARGO_AMOUNT       = 5000      # الكمية القصوى الافتراضية للبضائع
+DEFAULT_ARMY_ID            = 1051      # فيلق الحراسة الافتراضي
+NEW_ESCORT_ACTIVITY_ID     = "9001304" # المعرف الرسمي لفعالية القافلة الجديدة (NEW_TREASURE_ESCORT)
+MIN_ESCORT_CASTLE_LEVEL    = 12        # مستوى القلعة الأدنى لفتح القافلة (gOpenLv.eventEscort)
+DEFAULT_DAILY_ESCORT_LIMIT = 3         # الحد اليومي الرسمي للقوافل (escort_ts_limite.lua)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -61,116 +64,258 @@ class CaravanTask(BaseTask):
     def __init__(self, conn: GameConnection, config: dict = None):
         super().__init__(conn, config)
 
+    # ════════════════════════════════════════════════════════════════
+    #  دوال الاستعلام من الذاكرة الحية (Zero-Request Live Memory Helpers)
+    # ════════════════════════════════════════════════════════════════
+
+    def get_escort_ctrl(self) -> Dict[str, Any]:
+        """جلب كائن وحدة تحكم القافلة (newEscortAgCtrl) من الذاكرة الحية."""
+        init_data = getattr(self.conn, "init_data", None)
+        if not isinstance(init_data, dict):
+            return {}
+        ctrl = init_data.get("newEscortAgCtrl")
+        return ctrl if isinstance(ctrl, dict) else {}
+
+    def has_escort_data(self) -> bool:
+        """التحقق من توفر بيانات القافلة داخل الذاكرة الحية."""
+        return len(self.get_escort_ctrl()) > 0
+
+    def get_escort_activity_info(self) -> Dict[str, Any]:
+        """جلب بيانات فعالية القافلة (9001304) من activityShowCtrl وتحديثات الإشعارات الحية."""
+        init_data = getattr(self.conn, "init_data", None)
+        act_show = init_data.get("activityShowCtrl") if isinstance(init_data, dict) else None
+        raw = act_show.get(NEW_ESCORT_ACTIVITY_ID) if isinstance(act_show, dict) else None
+        act_info = dict(raw) if isinstance(raw, dict) else {}
+
+        cached_packets = getattr(self.conn, "cached_packets", None) or {}
+        if isinstance(cached_packets, dict):
+            for pkt in cached_packets.values():
+                if not isinstance(pkt, dict):
+                    continue
+                d = pkt.get("data")
+                if not isinstance(d, dict) or d.get("notifyID") != "NOTIFY_ACTIVITY_SHOW_CHANGE_TIME":
+                    continue
+                nd = d.get("notifyData") or d.get("data") or []
+                items = nd if isinstance(nd, list) else [nd]
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get(NEW_ESCORT_ACTIVITY_ID), dict):
+                        act_info.update(item[NEW_ESCORT_ACTIVITY_ID])
+        return act_info
+
+    def is_escort_activity_open(self, now_ts: Optional[int] = None) -> Tuple[bool, str]:
+        """التحقق من جاهزية القلعة وفتح فعالية القافلة (9001304) في الذاكرة الحية."""
+        if self.get_castle_level() < MIN_ESCORT_CASTLE_LEVEL:
+            return False, "مستوى القلعة أقل من 12 (الفعالية مقفلة)"
+        if self.is_in_cross_kingdom_war():
+            return False, "القلعة داخل حرب الممالك حالياً"
+
+        now_val = int(now_ts) if now_ts is not None else self.get_server_now()
+        init_data = getattr(self.conn, "init_data", None)
+        act_show = init_data.get("activityShowCtrl") if isinstance(init_data, dict) else None
+        act_info = self.get_escort_activity_info()
+
+        if isinstance(act_show, dict) and act_show:
+            if not act_info:
+                return False, "فعالية القافلة غير مدرجة في جدول الفعاليات الحالية"
+            state = self._safe_int(act_info.get("state"), 1)
+            endtime = self._safe_int(act_info.get("endtime"), 0)
+            if state != 3:
+                return False, f"فعالية القافلة غير مفتوحة حالياً (state={state})"
+            if endtime > 0 and now_val >= endtime:
+                return False, "انتهى وقت فعالية القافلة"
+            return True, "الفعالية مفتوحة"
+
+        if self.has_escort_data():
+            return True, "بيانات القافلة متوفرة"
+        return False, "بيانات فعالية القافلة غير متوفرة في الذاكرة الحية"
+
+    def get_escort_events(self) -> List[Dict[str, Any]]:
+        """جلب قائمة أحداث الطريق الحالية من الذاكرة الحية."""
+        events = self.get_escort_ctrl().get("events")
+        if not isinstance(events, list):
+            return []
+        return [ev for ev in events if isinstance(ev, dict)]
+
+    def get_unhandled_escort_events(self) -> List[Dict[str, Any]]:
+        """استخراج أحداث الطريق غير المحسومة فقط (option == 0) من الذاكرة الحية."""
+        return [ev for ev in self.get_escort_events() if self._safe_int(ev.get("option"), 0) == 0]
+
+    def is_escort_waiting_reward(self) -> bool:
+        """التحقق من وجود قافلة مكتملة بانتظار استلام الجائزة (isFinishEscort and not isClaimedReward)."""
+        ctrl = self.get_escort_ctrl()
+        return bool(ctrl.get("isFinishEscort")) and not bool(ctrl.get("isClaimedReward"))
+
+    def get_escort_build_times(self) -> List[Dict[str, Any]]:
+        """جلب نقاط مسير القافلة (buildTimes) من الذاكرة الحية."""
+        build_times = self.get_escort_ctrl().get("buildTimes")
+        if not isinstance(build_times, list):
+            return []
+        return [bp for bp in build_times if isinstance(bp, dict)]
+
+    def get_escort_arrival_time(self) -> int:
+        """جلب وقت الوصول المتوقع لآخر محطة من buildTimes في الذاكرة الحية."""
+        build_times = self.get_escort_build_times()
+        if not build_times:
+            return 0
+        last_bp = build_times[-1]
+        return self._safe_int(last_bp.get("endtime") or last_bp.get("begintime"), 0)
+
+    def get_escort_cargo(self) -> Dict[str, Any]:
+        """جلب حمولة القافلة الحالية (curCargo) من الذاكرة الحية."""
+        cargo = self.get_escort_ctrl().get("curCargo")
+        return cargo if isinstance(cargo, dict) else {}
+
+    def is_escort_marching(self, now_ts: Optional[int] = None) -> Tuple[bool, int]:
+        """التحقق من وجود قافلة تسير في الطريق حالياً عبر الذاكرة الحية (دون طلب 3139/6)."""
+        now_val = int(now_ts) if now_ts is not None else self.get_server_now()
+        arrival = self.get_escort_arrival_time()
+        return (arrival > now_val), arrival
+
+    def get_escort_daily_count(self) -> int:
+        """جلب عدد القوافل المرسلة اليوم (escortNum) من الذاكرة الحية."""
+        return max(0, self._safe_int(self.get_escort_ctrl().get("escortNum"), 0))
+
+    def get_escort_daily_remaining(self) -> int:
+        """حساب المحاولات المتبقية من الحد اليومي الرسمي للقوافل."""
+        return max(0, DEFAULT_DAILY_ESCORT_LIMIT - self.get_escort_daily_count())
+
+    def get_escort_max_cargo_weight(self) -> int:
+        """حساب الحد الأقصى المسموح لحمولة القافلة من الذاكرة الحية."""
+        buffs = self.get_escort_ctrl().get("buffs")
+        bonus = max(0, self._safe_int(buffs.get("carriageWeight"), 0)) if isinstance(buffs, dict) else 0
+        return DEFAULT_CARGO_AMOUNT + bonus
+
+    def get_escort_heroes_pool(self) -> List[Dict[str, Any]]:
+        """جلب قائمة الأبطال المتوفرة من البوابة أو heroCtrl في الذاكرة الحية."""
+        heroes_pool: List[Dict[str, Any]] = []
+        if getattr(self.conn, "_gate", None) and getattr(self.conn._gate, "heroes", None):
+            heroes_pool = list(self.conn._gate.heroes)
+        if not heroes_pool:
+            init_data = getattr(self.conn, "init_data", None)
+            hctrl = init_data.get("heroCtrl", {}) if isinstance(init_data, dict) else {}
+            if isinstance(hctrl, list):
+                heroes_pool = hctrl
+            elif isinstance(hctrl, dict):
+                hlist = hctrl.get("heroList", hctrl)
+                heroes_pool = list(hlist.values()) if isinstance(hlist, dict) else list(hlist)
+        return heroes_pool
+
+    def get_best_escort_hero(self, custom_hero: Any = None) -> int:
+        """اختيار أفضل بطل حراسة متفرغ وفق أولويات المهمة من الذاكرة الحية."""
+        if custom_hero:
+            return int(custom_hero)
+
+        combat_heroes = []
+        other_heroes = []
+        for h in self.get_escort_heroes_pool():
+            if not isinstance(h, dict):
+                continue
+            st = h.get("status", {})
+            if isinstance(st, dict) and st.get("state", 0) != 0:
+                continue
+            hid = int(h.get("id", 0))
+            if hid <= 0:
+                continue
+            lv = int(h.get("lv", 1))
+            star = int(h.get("star", 1))
+            score = star * 50 + lv * 10
+            if str(hid).startswith("5501"):
+                combat_heroes.append((hid, score))
+            else:
+                other_heroes.append((hid, score))
+
+        if combat_heroes:
+            combat_heroes.sort(key=lambda x: x[1], reverse=True)
+            return combat_heroes[0][0]
+        if other_heroes:
+            other_heroes.sort(key=lambda x: x[1], reverse=True)
+            return other_heroes[0][0]
+        return 5501002
+
+    def get_best_escort_pet(self) -> List[int]:
+        """اختيار أفضل حيوان أليف متاح من petCtrl في الذاكرة الحية."""
+        init_data = getattr(self.conn, "init_data", None)
+        pet_ctrl = init_data.get("petCtrl", {}) if isinstance(init_data, dict) else {}
+        if isinstance(pet_ctrl, dict):
+            pets_dict = pet_ctrl.get("pets", {})
+            if isinstance(pets_dict, dict) and pets_dict:
+                sorted_pets = sorted(
+                    pets_dict.values(),
+                    key=lambda p: (int(p.get("step", 1)), int(p.get("lv", 1))),
+                    reverse=True,
+                )
+                best_pet_id = int(sorted_pets[0].get("id", 0))
+                if best_pet_id > 0:
+                    self.log.info(f"🐾 تم تعيين أفضل حيوان أليف: ID={best_pet_id} (لفل={sorted_pets[0].get('lv')})")
+                    return [best_pet_id]
+        return []
+
     async def run(self) -> TaskResult:
         cfg = self.config
         cargo_amount = int(cfg.get('cargo', DEFAULT_CARGO_AMOUNT))
         custom_hero  = cfg.get('hero_id')
+        now_ts       = self.get_server_now()
 
         self.log.debug(f"🐪 بدء مهمة القافلة وحراسة الكنز (البضائع: {cargo_amount:,})")
 
-        # 1. المعالجة السريعة لجميع أحداث الطريق إن وجدت (3139/14)
-        r_events = await self.conn.query('3139', '14', {}, timeout=8)
-        if r_events and str(r_events.get('err', '0')) == '0':
-            ev_data = r_events.get('data', {})
-            ev_list = ev_data.get('events', [])
-            rewards = ev_data.get('rewards', [])
-            if ev_list or rewards:
-                self.log.info(f"⚡ تمت المعالجة السريعة لـ {len(ev_list)} حدث في طريق القافلة! (مكافآت: {rewards})")
+        # 0. التحقق من حالة الفعالية عبر الذاكرة الحية قبل إرسال أي طلب
+        is_open, close_reason = self.is_escort_activity_open(now_ts)
+        if not is_open:
+            self.log.debug(f"ℹ️ فعالية القافلة وحراسة الكنز غير متاحة حالياً ({close_reason}).")
+            return TaskResult.ok("فعالية القافلة غير مفتوحة حالياً", status="activity_closed", retry_after=7200)
 
-        await asyncio.sleep(random.uniform(1.2, 2.2))
+        # 1. المعالجة السريعة لجميع أحداث الطريق فقط عند وجود أحداث غير محسومة بالذاكرة الحية (3139/14)
+        unhandled_events = self.get_unhandled_escort_events()
+        if unhandled_events:
+            r_events = await self.conn.query('3139', '14', {}, timeout=8)
+            if r_events and str(r_events.get('err', '0')) == '0':
+                ev_data = r_events.get('data', {})
+                ev_list = ev_data.get('events', [])
+                rewards = ev_data.get('rewards', [])
+                if ev_list or rewards:
+                    self.log.info(f"⚡ تمت المعالجة السريعة لـ {len(ev_list)} حدث في طريق القافلة! (مكافآت: {rewards})")
+            await asyncio.sleep(random.uniform(1.2, 2.2))
 
-        # 2. فحص واستلام جوائز القافلة المكتملة (3139/7)
-        r_claim = await self.conn.query('3139', '7', {}, timeout=8)
-        if r_claim and str(r_claim.get('err', '0')) == '0':
-            claim_data = r_claim.get('data', {})
-            if claim_data.get('isClaimedReward'):
-                self.log.info("🏆 تم استلام جوائز وصول القافلة السابقة بنجاح! ✅")
+        # 2. استلام جوائز القافلة المكتملة فقط عندما تكون جاهزة بالذاكرة الحية (3139/7)
+        if self.is_escort_waiting_reward():
+            r_claim = await self.conn.query('3139', '7', {}, timeout=8)
+            if r_claim and str(r_claim.get('err', '0')) == '0':
+                claim_data = r_claim.get('data', {})
+                if claim_data.get('isClaimedReward'):
+                    self.log.info("🏆 تم استلام جوائز وصول القافلة السابقة بنجاح! ✅")
+            await asyncio.sleep(random.uniform(1.1, 2.0))
 
-        await asyncio.sleep(random.uniform(1.1, 2.0))
+        # 3. فحص حالة القافلة الحالية من الذاكرة الحية (بدون إرسال 3139/6)
+        marching, final_end_time = self.is_escort_marching(now_ts)
+        if marching:
+            remaining_sec = final_end_time - now_ts
+            rem_min = remaining_sec // 60
+            rem_sec = remaining_sec % 60
+            cargo_info = self.get_escort_cargo()
+            self.log.info(f"🐪 القافلة تسير حالياً في الطريق | متبقي للوصول: {rem_min} دقيقة و {rem_sec} ثانية | حمولة: {cargo_info}")
+            return TaskResult.ok(
+                f"القافلة تسير في الطريق (متبقي {rem_min} دقيقة)",
+                status="marching",
+                remaining_seconds=remaining_sec,
+                arrival_time=final_end_time,
+                retry_after=remaining_sec + 30
+            )
 
-        # 3. فحص حالة القافلة الحالية (3139/6)
-        r_look = await self.conn.query('3139', '6', {}, timeout=8)
-        now_ts = int(time.time())
-
-        if r_look and isinstance(r_look.get('data'), dict):
-            my_carriage = r_look['data'].get('myCarriage')
-            if my_carriage and isinstance(my_carriage, dict):
-                build_times = my_carriage.get('buildTimes', [])
-                if build_times and isinstance(build_times, list):
-                    final_end_time = int(build_times[-1].get('endtime', 0))
-                    # إذا كانت القافلة لا تزال تسير
-                    if now_ts < final_end_time:
-                        remaining_sec = final_end_time - now_ts
-                        rem_min = remaining_sec // 60
-                        rem_sec = remaining_sec % 60
-                        cargo_info = my_carriage.get('curCargo', {})
-                        self.log.info(f"🐪 القافلة تسير حالياً في الطريق | متبقي للوصول: {rem_min} دقيقة و {rem_sec} ثانية | حمولة: {cargo_info}")
-                        return TaskResult.ok(
-                            f"القافلة تسير في الطريق (متبقي {rem_min} دقيقة)",
-                            status="marching",
-                            remaining_seconds=remaining_sec,
-                            arrival_time=final_end_time,
-                            retry_after=remaining_sec + 30
-                        )
+        # 3.5 التحقق من الحد اليومي المتبقي من الذاكرة الحية قبل إرسال 3139/1
+        if self.has_escort_data() and self.get_escort_daily_remaining() <= 0:
+            self.log.debug("ℹ️ تم استهلاك جميع محاولات إرسال القوافل المتاحة لهذا اليوم (الحد اليومي مكتمل) ✅")
+            return TaskResult.ok(
+                "تم استهلاك الحد اليومي لإرسال القوافل لهذا اليوم",
+                status="daily_limit_reached",
+                retry_after=14400
+            )
 
         # 4. إذا لم تكن هناك قافلة تسير ← اختيار أفضل بطل وحيوان أليف متاحين
-        hero_id = None
-        if custom_hero:
-            hero_id = int(custom_hero)
-        else:
-            # جمع الأبطال من Gate أو init_data
-            heroes_pool = []
-            if self.conn._gate and getattr(self.conn._gate, 'heroes', None):
-                heroes_pool = list(self.conn._gate.heroes)
-            if not heroes_pool:
-                hctrl = self.conn.init_data.get('heroCtrl', {})
-                if isinstance(hctrl, list): heroes_pool = hctrl
-                elif isinstance(hctrl, dict):
-                    hlist = hctrl.get('heroList', hctrl)
-                    heroes_pool = list(hlist.values()) if isinstance(hlist, dict) else list(hlist)
-
-            # ترشيح أفضل أبطال قتال (5501xxx) حسب النجوم والمستوى والمهارات
-            combat_heroes = []
-            other_heroes = []
-            for h in heroes_pool:
-                if not isinstance(h, dict): continue
-                st = h.get('status', {})
-                if isinstance(st, dict) and st.get('state', 0) != 0: continue
-                hid = int(h.get('id', 0))
-                if hid <= 0: continue
-                lv = int(h.get('lv', 1))
-                star = int(h.get('star', 1))
-                score = star * 50 + lv * 10
-                if str(hid).startswith('5501'):
-                    combat_heroes.append((hid, score))
-                else:
-                    other_heroes.append((hid, score))
-
-            if combat_heroes:
-                combat_heroes.sort(key=lambda x: x[1], reverse=True)
-                hero_id = combat_heroes[0][0]
-            elif other_heroes:
-                other_heroes.sort(key=lambda x: x[1], reverse=True)
-                hero_id = other_heroes[0][0]
-
-        if not hero_id or hero_id <= 0:
-            hero_id = 5501002
-
-        # اختيار أفضل حيوان أليف متاح (أعلى رتبة ومستوى)
-        pets_payload = []
-        pet_ctrl = self.conn.init_data.get('petCtrl', {})
-        if isinstance(pet_ctrl, dict):
-            pets_dict = pet_ctrl.get('pets', {})
-            if isinstance(pets_dict, dict) and pets_dict:
-                sorted_pets = sorted(
-                    pets_dict.values(),
-                    key=lambda p: (int(p.get('step', 1)), int(p.get('lv', 1))),
-                    reverse=True
-                )
-                best_pet_id = int(sorted_pets[0].get('id', 0))
-                if best_pet_id > 0:
-                    pets_payload = [best_pet_id]
-                    self.log.info(f"🐾 تم تعيين أفضل حيوان أليف: ID={best_pet_id} (لفل={sorted_pets[0].get('lv')})")
+        hero_id = self.get_best_escort_hero(custom_hero)
+        pets_payload = self.get_best_escort_pet()
+        max_weight = self.get_escort_max_cargo_weight()
+        if cargo_amount > max_weight > 0:
+            cargo_amount = max_weight
 
         guard_army = int(cfg.get('army_id', DEFAULT_ARMY_ID))
         self.log.info(f"🎯 تعيين بطل الحراسة: {hero_id} | الفيلق: {guard_army} | الحيوان: {pets_payload} | البضائع: {cargo_amount:,}")
@@ -220,8 +365,8 @@ class CaravanTask(BaseTask):
         build_times = my_c.get('buildTimes', []) if isinstance(my_c, dict) else []
 
         duration_min = 0
-        if build_times:
-            final_end = int(build_times[-1].get('endtime', 0))
+        if build_times and isinstance(build_times[-1], dict):
+            final_end = int(build_times[-1].get('endtime') or build_times[-1].get('begintime') or 0)
             duration_sec = max(0, final_end - now_ts)
             duration_min = duration_sec // 60
             self.log.info(f"🎉 تم إرسال القافلة بنجاح! 🚀 | مدة الرحلة المتوقعة: {duration_min} دقيقة (15 محطة)")

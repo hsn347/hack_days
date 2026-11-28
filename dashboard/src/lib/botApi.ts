@@ -617,6 +617,7 @@ export function formatCastleFromApi(raw: any): Castle {
       castle_name:  raw.castle_name || (raw.email ? raw.email.split('@')[0] : 'قلعة'),
       server_id:    raw.server_id ?? 1,
       castle_level: raw.castle_level ?? 1,
+      castle_level_synced: Boolean(raw.castle_level_synced),
       walls_level:  raw.walls_level ?? 0,
       lord_power:   raw.lord_power ?? 0,
       vip_level:    raw.vip_level ?? 0,

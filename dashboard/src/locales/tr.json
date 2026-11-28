@@ -384,6 +384,8 @@
     "secondaryWind": "İkincil Rüzgar",
     "fastDig": "Hızlı Kazı",
     "comingSoon": "Yakında",
+    "castle36Required": "Kale 36+",
+    "castle36Tooltip": "Kale Sv. 36+ ile açılır",
     "troyEvent": "Truva Etkinliği",
     "troyDesc": "Truva etkinliği ödüllerini toplar",
     "basicDungeon": "Temel Zindan",

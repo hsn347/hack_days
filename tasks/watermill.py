@@ -72,6 +72,15 @@ BUILDING_CONFIG = {
 
 BOOST_DURATION_SEC = 86400    # مدة التعزيز 24 ساعة
 
+# الأسعار الرسمية الثابتة لأدوات تعزيز الموارد في متجر التحالف (config_server/alliance_item_list.lua:168-203)
+ALLIANCE_SHOP_UNIT_HONOR_COST: Dict[int, int] = {
+    501401: 6000,   # تعزيز إنتاج الخشب (24 ساعة)
+    501501: 6000,   # تعزيز إنتاج القمح (24 ساعة)
+    501601: 10000,  # تعزيز إنتاج الحديد (24 ساعة)
+    501701: 14000,  # تعزيز إنتاج الألماس (24 ساعة)
+}
+MIN_ALLIANCE_SHOP_BOOST_COST = min(ALLIANCE_SHOP_UNIT_HONOR_COST.values())
+
 
 # ════════════════════════════════════════════════════════════════════
 #  كلاس المهمة (WatermillTask)
@@ -84,8 +93,8 @@ class WatermillTask(BaseTask):
     """
     name = "watermill"
 
-    # ذاكرة تعلم ديناميكية لتكلفة أدوات التعزيز بنقاط الشرف الشخصي (playerHonor) وقواطع الدارة
-    _LEARNED_UNIT_HONOR_COST: Dict[int, int] = {}
+    # تكلفة أدوات التعزيز بنقاط الشرف الشخصي (playerHonor) مهيأة بالأسعار الرسمية من كود اللعبة مع دعم التحديث الديناميكي
+    _LEARNED_UNIT_HONOR_COST: Dict[int, int] = dict(ALLIANCE_SHOP_UNIT_HONOR_COST)
     _MIN_UNAFFORDABLE_SINGLE_HONOR: Dict[int, int] = {}
     _HONOR_BLOCKED_STATE: Dict[str, Tuple[int, float]] = {}       # castle_key -> (insufficient_honor, expire_ts)
     _SESSION_BOOSTED_UNTIL: Dict[Tuple[str, int, int], int] = {}  # (castle_key, bid, iid) -> expire_server_ts
@@ -178,19 +187,24 @@ class WatermillTask(BaseTask):
 
         return aid, player_honor, minfo_ref
 
-    def _can_attempt_alliance_shop(self) -> Tuple[bool, str]:
+    def _can_attempt_alliance_shop(self, min_required_honor: Optional[int] = None) -> Tuple[bool, str]:
         """
         بوابة أمان صارمة قبل إرسال أي طلب لمتجر التحالف (1010/39 أو 1010/40):
           1. التحقق من عضوية التحالف (aid > 0).
-          2. التحقق من محفظة الشرف الشخصي (playerHonor > 0).
-          3. احترام قاطع الدارة إذا ثبُت سابقاً أن رصيد playerHonor الحالي لا يكفي للشراء.
+          2. التحقق من كفاية رصيد الشرف الشخصي (playerHonor >= تكلفة أرخص أداة مطلوبة).
+          3. احترام قاطع الدارة إذا رفض السيرفر سابقاً الشراء بنقص الشرف (err=4).
         """
         aid, player_honor, _ = self._get_alliance_wallet()
         if aid <= 0:
             return False, "القلعة ليست عضواً في أي تحالف"
 
-        if player_honor is not None and player_honor <= 0:
-            return False, "رصيد شرف التحالف الشخصي (playerHonor) يساوي صفر"
+        req_honor = (
+            int(min_required_honor)
+            if (min_required_honor is not None and int(min_required_honor) > 0)
+            else MIN_ALLIANCE_SHOP_BOOST_COST
+        )
+        if player_honor is not None and player_honor < req_honor:
+            return False, f"رصيد شرف التحالف الشخصي ({player_honor:,}) أقل من تكلفة الشراء المطلوبة ({req_honor:,})"
 
         ckey = self._get_castle_key()
         blocked = self._HONOR_BLOCKED_STATE.get(ckey)
@@ -204,11 +218,6 @@ class WatermillTask(BaseTask):
                 self._HONOR_BLOCKED_STATE.pop(ckey, None)
             else:
                 self._HONOR_BLOCKED_STATE.pop(ckey, None)
-
-        if player_honor is not None and self._MIN_UNAFFORDABLE_SINGLE_HONOR:
-            min_unaff = max(self._MIN_UNAFFORDABLE_SINGLE_HONOR.values())
-            if player_honor < min_unaff:
-                return False, f"رصيد الشرف الشخصي ({player_honor:,}) أقل من الحد الأدنى لسعر الأداة ({min_unaff:,})"
 
         return True, ""
 
@@ -486,30 +495,44 @@ class WatermillTask(BaseTask):
                 continue
         return shop_stock
 
-    async def get_alliance_shop_stock(self) -> Dict[int, int]:
+    async def get_alliance_shop_stock(self, min_required_honor: Optional[int] = None) -> Dict[int, int]:
         """
-        جلب مخزون أدوات الموارد في متجر التحالف فقط بعد اجتياز بوابة عضوية التحالف والشرف الشخصي.
+        جلب مخزون أدوات الموارد في متجر التحالف فقط بعد اجتياز بوابة عضوية التحالف وكفاية الشرف الشخصي.
         """
-        can_shop, skip_reason = self._can_attempt_alliance_shop()
+        can_shop, skip_reason = self._can_attempt_alliance_shop(min_required_honor=min_required_honor)
         if not can_shop:
             self.log.debug(f"⏭️ تخطي استعلام متجر التحالف (1010/39): {skip_reason}")
             return {}
 
-        # 1. فحص الحزمة المخزنة مسبقاً في cached_packets إن وجدت (Zero-Request)
+        init_data = getattr(self.conn, "init_data", None) or {}
+        alliance_ctrl = init_data.get("allianceCtrl") if isinstance(init_data.get("allianceCtrl"), dict) else None
+
+        # 1. فحص المخزون الحي في allianceCtrl.storeinfo المحدّث عبر NOTIFY_ALLIANCE_UPDATE (3) أو 1010/39
+        if isinstance(alliance_ctrl, dict) and isinstance(alliance_ctrl.get("storeinfo"), dict):
+            shop_stock = self._parse_store_item_list(alliance_ctrl["storeinfo"])
+            self.log.debug(f"🏪 تم استخراج مخزون متجر التحالف من الذاكرة الحية ({len(shop_stock)} صنف)")
+            return shop_stock
+
+        # 2. فحص الحزمة المخزنة مسبقاً في cached_packets إن وجدت (Zero-Request)
         cached = self.conn.cached_packets.get(('1010', '39'))
         if cached and isinstance(cached, dict):
             c_data = cached.get('data', {})
             ret = c_data.get('retdata', {}) if isinstance(c_data, dict) else {}
-            shop_stock = self._parse_store_item_list(ret.get('itemlist', {}))
-            if shop_stock:
+            if isinstance(ret, dict) and isinstance(ret.get('itemlist'), dict):
+                if isinstance(alliance_ctrl, dict):
+                    alliance_ctrl["storeinfo"] = dict(ret['itemlist'])
+                shop_stock = self._parse_store_item_list(ret['itemlist'])
                 self.log.debug(f"🏪 تم استخراج مخزون متجر التحالف من الذاكرة المؤقتة ({len(shop_stock)} صنف)")
                 return shop_stock
 
-        # 2. استعلام السيرفر 1010/39 عند عدم التوفر بالذاكرة المؤقتة
+        # 3. استعلام السيرفر 1010/39 عند عدم التوفر بالذاكرة الحية أو المؤقتة
         r_store = await self.conn.query('1010', '39', {}, timeout=12)
         if r_store and str(r_store.get('err', '0')) == '0' and isinstance(r_store.get('data'), dict):
             ret = r_store['data'].get('retdata', {})
-            shop_stock = self._parse_store_item_list(ret.get('itemlist', {}))
+            raw_items = ret.get('itemlist', {}) if isinstance(ret, dict) else {}
+            if isinstance(alliance_ctrl, dict) and isinstance(raw_items, dict):
+                alliance_ctrl["storeinfo"] = dict(raw_items)
+            shop_stock = self._parse_store_item_list(raw_items)
             if shop_stock:
                 self.log.info(f"🏪 تم جلب متجر التحالف بنجاح ({len(shop_stock)} نوع أداة متاحة للشراء)")
             else:
@@ -519,18 +542,34 @@ class WatermillTask(BaseTask):
         return {}
 
     def _sync_cached_store_stock(self, item_id: int, new_stock: int) -> None:
+        key_str = str(item_id)
+        clamped = max(0, int(new_stock))
+        init_data = getattr(self.conn, "init_data", None) or {}
+        alliance_ctrl = init_data.get("allianceCtrl")
+        if isinstance(alliance_ctrl, dict) and isinstance(alliance_ctrl.get("storeinfo"), dict):
+            if key_str in alliance_ctrl["storeinfo"] and isinstance(alliance_ctrl["storeinfo"][key_str], dict):
+                alliance_ctrl["storeinfo"][key_str]["count"] = clamped
+            else:
+                alliance_ctrl["storeinfo"][key_str] = clamped
+
         cached = self.conn.cached_packets.get(('1010', '39'))
         if isinstance(cached, dict):
             c_data = cached.get('data')
             if isinstance(c_data, dict):
                 ret = c_data.get('retdata')
                 if isinstance(ret, dict) and isinstance(ret.get('itemlist'), dict):
-                    key_str = str(item_id)
                     if key_str in ret['itemlist']:
                         if isinstance(ret['itemlist'][key_str], dict):
-                            ret['itemlist'][key_str]['count'] = max(0, new_stock)
+                            ret['itemlist'][key_str]['count'] = clamped
                         else:
-                            ret['itemlist'][key_str] = max(0, new_stock)
+                            ret['itemlist'][key_str] = clamped
+
+    def _invalidate_cached_store_stock(self) -> None:
+        init_data = getattr(self.conn, "init_data", None) or {}
+        alliance_ctrl = init_data.get("allianceCtrl")
+        if isinstance(alliance_ctrl, dict):
+            alliance_ctrl.pop("storeinfo", None)
+        self.conn.cached_packets.pop(('1010', '39'), None)
 
     async def buy_missing_tools(
         self,
@@ -542,7 +581,7 @@ class WatermillTask(BaseTask):
     ) -> Tuple[int, bool]:
         """
         شراء أدوات التعزيز الناقصة من متجر التحالف بنقاط شرف التحالف الشخصي (1010/40).
-        ترجع (عدد الأدوات المشتراة، هل_نفد_رصيد_الشرف_أو_حُظر_المتجر).
+        ترجع (عدد الأدوات المشتراة، هل_نفد_رصيد_الشرف_كلياً_أو_حُظر_المتجر).
         """
         in_store = shop_stock.get(item_id, 0)
         if in_store <= 0 or missing_count <= 0:
@@ -553,25 +592,25 @@ class WatermillTask(BaseTask):
             self.log.info(f"⏭️ إيقاف الشراء من متجر التحالف: {skip_reason}")
             return 0, True
 
-        _, player_honor, minfo_ref = self._get_alliance_wallet()
+        _, pre_honor, minfo_ref = self._get_alliance_wallet()
         buy_qty = min(missing_count, in_store)
 
-        # تقييد الكمية مسبقاً بما يغطيه رصيد الشرف الشخصي الفعلي إذا كانت تكلفة الوحدة معروفة
-        unit_cost = self._LEARNED_UNIT_HONOR_COST.get(item_id, 0)
-        if unit_cost > 0 and player_honor is not None:
-            max_affordable = player_honor // unit_cost
+        # تقييد الكمية مسبقاً بما يغطيه رصيد الشرف الشخصي الفعلي وفق السعر الثابت للأداة
+        unit_cost = self._LEARNED_UNIT_HONOR_COST.get(
+            item_id, ALLIANCE_SHOP_UNIT_HONOR_COST.get(item_id, 0)
+        )
+        if unit_cost > 0 and pre_honor is not None:
+            max_affordable = pre_honor // unit_cost
             if max_affordable <= 0:
-                ckey = self._get_castle_key()
-                self._HONOR_BLOCKED_STATE[ckey] = (player_honor, time.time() + self._HONOR_BLOCK_TTL_SEC)
                 self.log.info(
-                    f"⏭️ رصيد شرف التحالف الشخصي ({player_honor:,}) لا يكفي لشراء أداة ({item_id}) "
-                    f"(سعر الوحدة: {unit_cost:,}) — تم تفعيل قاطع الدارة."
+                    f"⏭️ رصيد شرف التحالف الشخصي ({pre_honor:,}) لا يكفي لشراء أداة ({item_id}) "
+                    f"لـ {bname} (سعر الوحدة: {unit_cost:,})."
                 )
-                return 0, True
+                return 0, (pre_honor < MIN_ALLIANCE_SHOP_BOOST_COST)
             if max_affordable < buy_qty:
                 self.log.info(
                     f"⚖️ تقليص كمية الشراء لـ {bname} من {buy_qty} إلى {max_affordable} "
-                    f"وفق رصيد الشرف الشخصي المتاح ({player_honor:,})."
+                    f"وفق رصيد الشرف الشخصي المتاح ({pre_honor:,} / سعر الوحدة {unit_cost:,})."
                 )
                 buy_qty = max_affordable
 
@@ -584,7 +623,10 @@ class WatermillTask(BaseTask):
             shop_stock[item_id] = max(0, in_store - buy_qty)
             self._sync_cached_store_stock(item_id, shop_stock[item_id])
 
-            # مزامنة محفظة playerHonor وتعلّم سعر الوحدة الحقيقي من رد السيرفر أو فرق الرصيد
+            # مزامنة محفظة playerHonor مع حماية كاملة من الخصم المزدوج إذا وصل NOTIFY_ALLIANCE_UPDATE (3) أثناء انتظار الرد
+            _, post_honor, post_minfo_ref = self._get_alliance_wallet()
+            target_minfo = post_minfo_ref if isinstance(post_minfo_ref, dict) else minfo_ref
+
             ret_buy = (r_buy.get('data') or {}).get('retdata', {}) if isinstance(r_buy.get('data'), dict) else {}
             new_honor: Optional[int] = None
             if isinstance(ret_buy, dict):
@@ -602,35 +644,45 @@ class WatermillTask(BaseTask):
                         pass
 
             if new_honor is not None:
-                if player_honor is not None and player_honor > new_honor and buy_qty > 0:
-                    learned = (player_honor - new_honor) // buy_qty
+                if pre_honor is not None and pre_honor > new_honor and buy_qty > 0:
+                    learned = (pre_honor - new_honor) // buy_qty
                     if learned > 0:
                         self._LEARNED_UNIT_HONOR_COST[item_id] = learned
-                if isinstance(minfo_ref, dict):
-                    minfo_ref['playerHonor'] = new_honor
-            elif unit_cost > 0 and player_honor is not None and isinstance(minfo_ref, dict):
-                minfo_ref['playerHonor'] = max(0, player_honor - (unit_cost * buy_qty))
+                if isinstance(target_minfo, dict):
+                    was_str = isinstance(target_minfo.get('playerHonor'), str)
+                    target_minfo['playerHonor'] = str(new_honor) if was_str else new_honor
+            elif pre_honor is not None and post_honor is not None and post_honor != pre_honor:
+                # وصل إشعار NOTIFY_ALLIANCE_UPDATE (3) وحدّث playerHonor بالفعل من السيرفر -> لا نخصم مرة ثانية!
+                if pre_honor > post_honor and buy_qty > 0:
+                    learned = (pre_honor - post_honor) // buy_qty
+                    if learned > 0:
+                        self._LEARNED_UNIT_HONOR_COST[item_id] = learned
+            elif unit_cost > 0 and pre_honor is not None and isinstance(target_minfo, dict):
+                deducted_honor = max(0, pre_honor - (unit_cost * buy_qty))
+                was_str = isinstance(target_minfo.get('playerHonor'), str)
+                target_minfo['playerHonor'] = str(deducted_honor) if was_str else deducted_honor
 
             return buy_qty, False
 
         err_b = str(r_buy.get('err', 'unknown')) if r_buy else 'timeout'
         self.log.warning(f"⚠️ تعذر شراء الأداة {item_id} (كود {err_b})")
 
-        # كود 4 = Err_ALLIANCE_SCORE_NOT_ENOUGH (نقص شرف التحالف الشخصي playerHonor)
+        # كود 4 = Err_BUY_GOOD_FAILED / نقص شرف التحالف الشخصي الفعلي على السيرفر
         if err_b == '4':
+            _, cur_honor, _ = self._get_alliance_wallet()
             ckey = self._get_castle_key()
-            cur_h = player_honor if player_honor is not None else 0
+            cur_h = cur_honor if cur_honor is not None else (pre_honor if pre_honor is not None else 0)
             self._HONOR_BLOCKED_STATE[ckey] = (cur_h, time.time() + self._HONOR_BLOCK_TTL_SEC)
-            if buy_qty == 1 and player_honor is not None and player_honor >= 0:
+            if buy_qty == 1 and cur_h >= 0:
                 prev_min = self._MIN_UNAFFORDABLE_SINGLE_HONOR.get(item_id, 0)
-                if (player_honor + 1) > prev_min:
-                    self._MIN_UNAFFORDABLE_SINGLE_HONOR[item_id] = player_honor + 1
+                if (cur_h + 1) > prev_min:
+                    self._MIN_UNAFFORDABLE_SINGLE_HONOR[item_id] = cur_h + 1
             return 0, True
 
         # في حال تغير مخزون المتجر من عضو آخر بالتحالف، نصفر مخزون الأداة محلياً ونبطل الكاش
         if err_b not in ('timeout',):
             shop_stock[item_id] = 0
-            self.conn.cached_packets.pop(('1010', '39'), None)
+            self._invalidate_cached_store_stock()
 
         return 0, (err_b in ('timeout', '1'))
 
@@ -745,8 +797,9 @@ class WatermillTask(BaseTask):
         shop_stock: Dict[int, int] = {}
         shop_halted = not auto_buy
         if auto_buy:
-            # لا نستعلم عن المتجر أصلاً إذا كانت أدوات الحقيبة تغطي كامل المطلوب!
+            # لا نستعلم عن المتجر أصلاً إذا كانت أدوات الحقيبة تغطي كامل المطلوب أو كان رصيد الشرف أقل من أرخص أداة ناقصة!
             needs_any_purchase = False
+            missing_costs: List[int] = []
             remaining_cap = max_activations if max_activations > 0 else total_needed
             for bcfg in target_bids:
                 bname = bcfg['name']
@@ -757,11 +810,17 @@ class WatermillTask(BaseTask):
                 avail_n = sum(bag_counts.get(it, 0) for it in bcfg['items'])
                 if avail_n < req_n:
                     needs_any_purchase = True
-                    break
+                    for it in bcfg['items']:
+                        c_val = self._LEARNED_UNIT_HONOR_COST.get(
+                            it, ALLIANCE_SHOP_UNIT_HONOR_COST.get(it, MIN_ALLIANCE_SHOP_BOOST_COST)
+                        )
+                        if c_val > 0:
+                            missing_costs.append(c_val)
                 remaining_cap -= req_n
 
             if needs_any_purchase:
-                shop_stock = await self.get_alliance_shop_stock()
+                min_needed_cost = min(missing_costs) if missing_costs else MIN_ALLIANCE_SHOP_BOOST_COST
+                shop_stock = await self.get_alliance_shop_stock(min_required_honor=min_needed_cost)
                 if not shop_stock:
                     shop_halted = True
 

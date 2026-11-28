@@ -401,6 +401,26 @@ export function CastleCard({
 
             {/* Row 3: Meta Stat Badges */}
             <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+              {/* Castle Level (shown once verified from live memory) */}
+              {info.castle_level_synced && info.castle_level > 0 && (
+                <span
+                  title={
+                    info.castle_level <= 35
+                      ? t('tasks.castle36Tooltip', 'تعمل عند وصول القلعة لمستوى 36+')
+                      : undefined
+                  }
+                  className={clsx(
+                    'flex items-center gap-1 px-1.5 sm:px-2 py-0.5 border rounded-md font-semibold text-[10px] sm:text-[11px] castle-stat-level',
+                    info.castle_level <= 35
+                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-300 is-low-level'
+                      : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                  )}
+                >
+                  <span className="leading-none">🏰</span>
+                  <span>{info.castle_level}</span>
+                </span>
+              )}
+
               {/* Power */}
               <span className="flex items-center gap-1 bg-purple-500/10 px-1.5 sm:px-2 py-0.5 border border-purple-500/25 rounded-md font-semibold text-[10px] text-purple-300 sm:text-[11px] castle-stat-power">
                 <Zap size={10} className="text-purple-400" />

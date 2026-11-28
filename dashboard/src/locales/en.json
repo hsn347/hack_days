@@ -425,6 +425,8 @@
     "secondaryWind": "Secondary Wind",
     "fastDig": "Fast Extraction",
     "comingSoon": "Coming Soon",
+    "castle36Required": "Castle 36+",
+    "castle36Tooltip": "Unlocks at Castle Lv. 36+",
     "troyEvent": "Troy Event",
     "troyDesc": "Collects Troy event rewards",
     "basicDungeon": "Basic Dungeon",

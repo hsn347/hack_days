@@ -355,14 +355,34 @@ def find_skill_location(
 
     needs_switch = (is_found and not is_in_active and target_id not in (58120, 58121))
 
-    # 5. حساب وقت التبريد (CD calculation)
-    now = time.time()
+    # 5. حساب وقت التبريد (CD calculation) — بتوقيت السيرفر الموثق مع مراعاة isWaitCB وهامش الأمان
+    now = resolved_now
     cd_info = cd_data.get(sid_str)
-    if cd_info:
-        total_cd = cd_info.get("CD", base_cd)
-        begin_time = cd_info.get("beginTime", 0)
-        passed = now - begin_time
-        remain_sec = max(0, int(total_cd - passed))
+    in_cooldown = False
+    is_wait_cb = False
+    if isinstance(cd_info, dict):
+        is_wait_cb = bool(cd_info.get("isWaitCB", False))
+        try:
+            total_cd = float(cd_info.get("CD", base_cd) or base_cd)
+        except (TypeError, ValueError):
+            total_cd = float(base_cd)
+        try:
+            begin_time = float(cd_info.get("beginTime", 0) or 0)
+        except (TypeError, ValueError):
+            begin_time = 0.0
+        if begin_time > 0:
+            remaining_f = total_cd - (now - begin_time)
+            if remaining_f > -SKILL_CD_SAFETY_BUFFER_SEC:
+                in_cooldown = True
+                remain_sec = max(1, int(math.ceil(max(0.0, remaining_f))))
+            else:
+                remain_sec = 0
+        else:
+            remain_sec = 0
+        if is_wait_cb:
+            in_cooldown = True
+            remain_sec = max(1, remain_sec)
+        total_cd = int(total_cd)
     else:
         total_cd = base_cd
         remain_sec = 0
@@ -385,7 +405,8 @@ def find_skill_location(
         "sets": matching_sets,
         "all_available_sets": all_sets_summary,
         "cooldown": {
-            "in_cooldown": (remain_sec > 0),
+            "in_cooldown": in_cooldown,
+            "is_wait_cb": is_wait_cb,
             "remain_seconds": remain_sec,
             "remain_formatted": remain_formatted,
             "total_cd": total_cd
@@ -402,23 +423,135 @@ class SkillsTask(BaseTask):
     def __init__(self, conn: GameConnection, config: Optional[Dict[str, Any]] = None):
         super().__init__(conn, config)
         self.check_only: bool = self.config.get("check_only", False)
-        # المهارات المطلوب فحصها وتفعيلها (الافتراضي: الكل)
-        requested = self.config.get("skills") or self.config.get("target_skills")
-        if requested:
+
+        # المهارات المطلوب فحصها وتفعيلها:
+        #   - غياب المفتاحين تماماً (أو None) => الافتراضي: كل المهارات (للتشغيل اليدوي CLI)
+        #   - قائمة/نص فارغ => لا مهارات (لا يُرسل أي طلب)
+        all_keys = list(SUPPORTED_SKILLS.keys())
+        if "skills" in self.config and self.config.get("skills") is not None:
+            requested: Any = self.config.get("skills")
+        elif "target_skills" in self.config and self.config.get("target_skills") is not None:
+            requested = self.config.get("target_skills")
+        else:
+            requested = None
+
+        if requested is None:
+            self.target_keys = all_keys
+        else:
             if isinstance(requested, str):
-                raw = [k.strip().lower() for k in requested.split(",")]
+                raw = [k.strip().lower() for k in requested.replace("،", ",").split(",") if k.strip()]
             elif isinstance(requested, (list, set, tuple)):
-                raw = [str(k).strip().lower() for k in requested]
+                raw = [str(k).strip().lower() for k in requested if str(k).strip()]
             else:
-                raw = list(SUPPORTED_SKILLS.keys())
+                raw = []
 
             self.target_keys = []
             for r in raw:
+                if r in ("all", "الكل", "all_skills"):
+                    self.target_keys = all_keys
+                    break
                 resolved = SKILL_ALIASES.get(r, r)
                 if resolved in SUPPORTED_SKILLS and resolved not in self.target_keys:
                     self.target_keys.append(resolved)
-        else:
-            self.target_keys = list(SUPPORTED_SKILLS.keys())
+
+    # ──────────────────────────────────────────────────────────────────
+    #  فحوصات الجاهزية من الذاكرة الحية (Zero-Request Pre-Checks)
+    # ──────────────────────────────────────────────────────────────────
+
+    def _get_server_now(self) -> float:
+        """توقيت السيرفر الموثق من محرك الذاكرة الحية (مطابق لـ timeCtrl:getServerTime في اللعبة)."""
+        engine = getattr(self.conn, "memory_engine", None)
+        getter = getattr(engine, "get_server_now", None) or getattr(engine, "get_server_time", None)
+        if callable(getter):
+            try:
+                return float(getter())
+            except Exception:
+                pass
+        return time.time()
+
+    def _get_castle_info(self) -> Tuple[Optional[int], Optional[int]]:
+        """يعيد (مستوى القلعة، عدد حقول الإنتاج المبنية) من cityCtrl.blist، أو None عند غياب البيانات."""
+        city = self.conn.init_data.get("cityCtrl")
+        if not isinstance(city, dict):
+            return None, None
+        blist = city.get("blist")
+        if not isinstance(blist, list) or not blist:
+            return None, None
+
+        castle_lv = 0
+        farms = 0
+        for b in blist:
+            if not isinstance(b, dict):
+                continue
+            binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+            try:
+                bid = int(binfo.get("bid"))
+                lv = int(binfo.get("lv", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if bid == 101:
+                castle_lv = max(castle_lv, lv)
+            elif bid in RESOURCE_FARM_BIDS and lv >= 1:
+                farms += 1
+        return (castle_lv if castle_lv > 0 else None), farms
+
+    @staticmethod
+    def _is_set_unlocked(set_id: str, castle_lv: Optional[int], vip_lv: int) -> Tuple[bool, Optional[str]]:
+        """شروط فتح الأطقم مطابقة لـ lordskill_set_config.lua وشرط الجارية (قلعة >= 15)."""
+        if set_id == "999":
+            if castle_lv is not None and castle_lv < BEAUTY_UNLOCK_CASTLE_LV:
+                return False, f"مهارات الجارية تتطلب قلعة {BEAUTY_UNLOCK_CASTLE_LV}+ (الحالية {castle_lv})"
+            return True, None
+        req = SKILL_SET_UNLOCK_REQUIREMENTS.get(set_id)
+        if req is None:
+            return False, f"طقم المواهب [{set_id}] غير معروف"
+        min_castle, min_vip = req
+        if castle_lv is not None and castle_lv < min_castle:
+            return False, f"الطقم [{set_id}] يتطلب قلعة {min_castle}+ (الحالية {castle_lv})"
+        if vip_lv < min_vip:
+            return False, f"الطقم [{set_id}] يتطلب VIP {min_vip}+ (الحالي {vip_lv})"
+        return True, None
+
+    def _check_active_skill_buff(self, skill_key: str, server_now: float) -> Tuple[bool, int]:
+        """هل باف المهارة نشط الآن في buffCtrl؟ (اللعبة تقفل زر الاستخدام أثناء نشاطه). يعيد (نشط، ثوانٍ متبقية)."""
+        buff_ids = SKILL_BUFF_MAP.get(skill_key)
+        if not buff_ids:
+            return False, 0
+        raw = self.conn.init_data.get("buffCtrl")
+        if isinstance(raw, dict):
+            raw = raw.get("buffList")
+        if not isinstance(raw, list):
+            return False, 0
+
+        best_remain = 0
+        for b in raw:
+            if not isinstance(b, dict):
+                continue
+            try:
+                bid = int(b.get("id", b.get("buffId")))
+            except (TypeError, ValueError):
+                continue
+            if bid not in buff_ids:
+                continue
+            end_time = 0.0
+            try:
+                et = float(b.get("endTime") or 0)
+                if et > 0:
+                    end_time = et
+                else:
+                    bt = float(b.get("beginTime") or 0)
+                    dur = float(b.get("time") or BUFF_DEFAULT_DURATIONS.get(bid, 0))
+                    if bt > 0 and dur > 0:
+                        end_time = bt + dur
+            except (TypeError, ValueError):
+                end_time = 0.0
+            if end_time > 0:
+                if end_time > server_now:
+                    best_remain = max(best_remain, int(math.ceil(end_time - server_now)))
+            else:
+                # باف موجود بلا توقيت: السيرفر يزيله عند الانتهاء، فنعتبره نشطاً احتياطاً
+                best_remain = max(best_remain, 1)
+        return best_remain > 0, best_remain
 
     # ──────────────────────────────────────────────────────────────────
     #  الاستعلام الذكي عن المهارات (Smart Inquiry)
@@ -429,180 +562,220 @@ class SkillsTask(BaseTask):
         استعلام ذكي عن حالة المهارات، وأماكن أطقمها، وأوقات التبريد المتبقية، وجاهزيتها.
         يستخدم دالة find_skill_location لفحص أطقم المواهب وتحديد الطقم الأنسب بذكاء.
         """
-        lord_skill = self.conn.init_data.get("lordSkillCtrl", {})
-        active_set = str(lord_skill.get("activeSetID") or "1")
-        vip_ctrl = self.conn.init_data.get("vipCtrl", {})
-        vip_lv = int(vip_ctrl.get("vipLv", 0)) if isinstance(vip_ctrl, dict) else 0
-        has_free_switch = (vip_lv >= 7)
-
+        ctx = self._build_context()
         results = []
-
         for key in self.target_keys:
-            meta = SUPPORTED_SKILLS.get(key)
-            if not meta:
+            if key not in SUPPORTED_SKILLS:
                 continue
-
-            skill_id = meta["id"]
-
-            # فحص موقع وأطقم المهارة بدقة عبر دالة find_skill_location
-            loc = find_skill_location(lord_skill, key)
-
-            is_unlocked = loc.get("found", False)
-            target_set = str(loc.get("recommended_set") or active_set)
-            is_active_set_match = loc.get("is_in_active_set", False)
-            needs_set_switch = loc.get("needs_set_switch", False)
-            cooldown_data = loc.get("cooldown", {})
-
-            has_cooldown = cooldown_data.get("in_cooldown", False)
-            remain_sec = cooldown_data.get("remain_seconds", 0)
-            time_str = cooldown_data.get("remain_formatted", "00:00:00")
-            cd_total = cooldown_data.get("total_cd", meta["base_cd"])
-
-            # المهارة جاهزة إذا كانت مفتوحة بنقاط مواهب في القلعة وليست في فترة تبريد
-            # حماية الذهب: التبديل بين أطقم المواهب مجاني فقط عند VIP 7 فما فوق (خلاف ذلك يخصم 1000 ذهب)
-            skip_reason = None
-            if needs_set_switch and not has_free_switch and key != "warehouse":
-                is_ready = False
-                skip_reason = f"تتطلب طقم المواهب [{target_set}] ولكن القلعة VIP {vip_lv} (التبديل المجاني يتطلب VIP 7+ لمنع استهلاك 1000 ذهب)"
-            else:
-                is_ready = is_unlocked and (not has_cooldown)
-
-            results.append({
-                "key": key,
-                "id": loc.get("skill_id", skill_id),
-                "name": loc.get("skill_name", meta["name"]),
-                "icon": loc.get("icon", meta["icon"]),
-                "desc": meta["desc"],
-                "set_id": target_set,
-                "active_set": active_set,
-                "is_unlocked": is_unlocked,
-                "is_active_set_match": is_active_set_match,
-                "needs_set_switch": needs_set_switch,
-                "matching_sets": loc.get("sets", []),
-                "cd_total": cd_total,
-                "remain_seconds": remain_sec,
-                "remain_formatted": time_str,
-                "is_ready": is_ready,
-                "skip_reason": skip_reason
-            })
-
+            results.append(self._evaluate_skill(key, ctx))
         return results
+
+    def _build_context(self) -> Dict[str, Any]:
+        """لقطة حية من الذاكرة الحية (قراءة فقط) تُستخدم في تقييم جاهزية المهارات."""
+        init = self.conn.init_data
+        lord_skill = init.get("lordSkillCtrl", {})
+        if not isinstance(lord_skill, dict):
+            lord_skill = {}
+        vip_ctrl = init.get("vipCtrl", {})
+        try:
+            vip_lv = int(vip_ctrl.get("vipLv", 0) or 0) if isinstance(vip_ctrl, dict) else 0
+        except (TypeError, ValueError):
+            vip_lv = 0
+        castle_lv, farms = self._get_castle_info()
+        return {
+            "lord_skill": lord_skill,
+            "active_set": str(lord_skill.get("activeSetID") or "1"),
+            "vip_lv": vip_lv,
+            "castle_lv": castle_lv,
+            "farms": farms,
+            "server_now": self._get_server_now(),
+        }
+
+    def _evaluate_skill(self, key: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """تقييم جاهزية مهارة واحدة بالكامل من الذاكرة الحية دون أي طلب سيرفر."""
+        meta = SUPPORTED_SKILLS[key]
+        active_set: str = ctx["active_set"]
+        vip_lv: int = ctx["vip_lv"]
+        castle_lv: Optional[int] = ctx["castle_lv"]
+        farms: Optional[int] = ctx["farms"]
+        server_now: float = ctx["server_now"]
+
+        loc = find_skill_location(ctx["lord_skill"], key, server_now)
+        is_unlocked = bool(loc.get("found", False))
+        sets_ids = [str(s.get("set_id")) for s in loc.get("sets", [])]
+        cooldown_data = loc.get("cooldown", {})
+        has_cooldown = bool(cooldown_data.get("in_cooldown", False))
+        remain_sec = cooldown_data.get("remain_seconds", 0)
+        time_str = cooldown_data.get("remain_formatted", "00:00:00")
+        cd_total = cooldown_data.get("total_cd", meta["base_cd"])
+
+        needs_set_switch = False
+        candidate_sets: List[str] = []
+        target_set = active_set
+        if key == "warehouse":
+            target_set = "999"
+        elif is_unlocked:
+            if active_set in sets_ids:
+                target_set = active_set
+            else:
+                needs_set_switch = True
+                candidate_sets = [sid for sid in sets_ids if self._is_set_unlocked(sid, castle_lv, vip_lv)[0]]
+                target_set = candidate_sets[0] if candidate_sets else (sets_ids[0] if sets_ids else active_set)
+
+        buff_active, buff_remain = (False, 0)
+        skip_reason: Optional[str] = None
+        if is_unlocked and not has_cooldown:
+            buff_active, buff_remain = self._check_active_skill_buff(key, server_now)
+            if key == "warehouse":
+                _ok, reason = self._is_set_unlocked("999", castle_lv, vip_lv)
+                if not _ok:
+                    skip_reason = reason
+            if skip_reason is None and key == "harvest" and farms is not None and farms <= 0:
+                skip_reason = "لا يوجد أي حقل إنتاج مبني في القلعة"
+            if skip_reason is None and needs_set_switch:
+                # حماية الذهب: التبديل بين أطقم المواهب مجاني فقط عند VIP 7 فما فوق
+                if vip_lv < 7:
+                    skip_reason = f"تتطلب طقم المواهب [{target_set}] ولكن القلعة VIP {vip_lv} (التبديل المجاني يتطلب VIP 7+ لمنع استهلاك 1000 ذهب)"
+                elif not candidate_sets:
+                    reasons = [self._is_set_unlocked(sid, castle_lv, vip_lv)[1] for sid in sets_ids]
+                    skip_reason = next((r for r in reasons if r), "لا يوجد طقم مواهب مفتوح يحوي المهارة")
+
+        is_ready = bool(is_unlocked and not has_cooldown and not buff_active and skip_reason is None)
+
+        return {
+            "key": key,
+            "id": loc.get("skill_id", meta["id"]),
+            "name": loc.get("skill_name", meta["name"]),
+            "icon": loc.get("icon", meta["icon"]),
+            "desc": meta["desc"],
+            "set_id": target_set,
+            "active_set": active_set,
+            "is_unlocked": is_unlocked,
+            "is_active_set_match": bool(loc.get("is_in_active_set", False)),
+            "needs_set_switch": needs_set_switch,
+            "candidate_sets": candidate_sets,
+            "matching_sets": loc.get("sets", []),
+            "cd_total": cd_total,
+            "remain_seconds": remain_sec,
+            "remain_formatted": time_str,
+            "buff_active": buff_active,
+            "buff_remain_seconds": buff_remain,
+            "is_ready": is_ready,
+            "skip_reason": skip_reason,
+        }
+
+    @staticmethod
+    def _group_by_set(switching: List[Dict[str, Any]]) -> List[Tuple[str, List[Dict[str, Any]]]]:
+        """تجميع المهارات التي تحتاج تبديل طقم في أقل عدد ممكن من الأطقم (تبديل واحد لكل طقم)."""
+        remaining = list(switching)
+        groups: List[Tuple[str, List[Dict[str, Any]]]] = []
+        while remaining:
+            counts: Dict[str, int] = {}
+            for s in remaining:
+                for sid in s.get("candidate_sets", []):
+                    counts[sid] = counts.get(sid, 0) + 1
+            if not counts:
+                break
+            best = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            grp = [s for s in remaining if best in s.get("candidate_sets", [])]
+            groups.append((best, grp))
+            remaining = [s for s in remaining if best not in s.get("candidate_sets", [])]
+        return groups
 
     # ──────────────────────────────────────────────────────────────────
     #  تفعيل مهارة واحدة (Skill Activation)
     # ──────────────────────────────────────────────────────────────────
 
-    async def _activate_skill(self, skill_info: Dict[str, Any]) -> Tuple[bool, str]:
+    async def _activate_skill(self, skill_info: Dict[str, Any], set_id: str) -> Tuple[bool, str]:
         """
-        إرسال حزمة تفعيل المهارة إلى السيرفر والتحقق من النتيجة.
-        يدعم التبديل التلقائي الذكي بين أطقم المواهب (Talent Sets) بحماية VIP 7+ والعودة المؤكدة للطقم الأصلي عبر try...finally.
+        إرسال طلب تفعيل المهارة (1002/22) بعد فحص نهائي لحظي من الذاكرة الحية.
+        لا يعدّل الذاكرة الحية إطلاقاً: التبريد وبقية الحالة تصل من ردود وإشعارات السيرفر عبر LiveMemoryEngine.
         """
-        # إذا كانت المهارة غير مفتوحة في القلعة أصلاً
-        if not skill_info.get("is_unlocked", False):
-            return False, "المهارة غير مفتوحة أو لم يتم توزيع نقاط المواهب عليها في أي طقم"
+        # فحص لحظي أخير: جاهزية المهارة والطقم الحي الفعلي (لضمان 0 طلبات مرفوضة)
+        ctx = self._build_context()
+        fresh = self._evaluate_skill(skill_info["key"], ctx)
+        if not fresh["is_ready"]:
+            if fresh["skip_reason"]:
+                return False, f"تم التخطي قبل الإرسال: {fresh['skip_reason']}"
+            if fresh["buff_active"]:
+                return False, "تم التخطي قبل الإرسال: باف المهارة لا يزال نشطاً"
+            return False, "تم التخطي قبل الإرسال: المهارة غير جاهزة (تبريد أو غير مفتوحة)"
+        if set_id != "999" and ctx["active_set"] != set_id:
+            return False, f"تم التخطي قبل الإرسال: الطقم الحي [{ctx['active_set']}] لا يطابق الطقم المطلوب [{set_id}]"
 
-        target_set = "999" if (skill_info["key"] == "warehouse" or int(skill_info.get("id", 0)) in (58120, 58121)) else str(skill_info["set_id"])
-        active_set = str(skill_info.get("active_set", "1"))
-        need_switch = skill_info.get("needs_set_switch", False) and (target_set != active_set) and (skill_info["key"] != "warehouse") and (int(skill_info.get("id", 0)) not in (58120, 58121))
+        payload = {
+            "setId": set_id,
+            "skillID": int(fresh["id"])
+        }
 
-        vip_ctrl = self.conn.init_data.get("vipCtrl", {})
-        vip_lv = int(vip_ctrl.get("vipLv", 0)) if isinstance(vip_ctrl, dict) else 0
+        self.log.info(
+            f"🚀 جارٍ تفعيل مهارة [{fresh['name']}] (ID: {fresh['id']}, Set: {set_id})..."
+        )
 
-        if need_switch and vip_lv < 7:
-            return False, f"تم تخطي التبديل إلى الطقم [{target_set}] لحماية الذهب (القلعة VIP {vip_lv} والتبديل المجاني يتطلب VIP 7+)"
-
-        switched = False
         try:
-            if need_switch:
-                self.log.info(
-                    f"🔄 تبديل طقم المواهب من [{active_set}] إلى [{target_set}] لتفعيل مهارة [{skill_info['name']}] (VIP {vip_lv} مجاني)..."
-                )
-                sw_rsp = await self.conn.query("1002", "23", {"setID": target_set})
-                if not sw_rsp or str(sw_rsp.get("err", "")) != "0":
-                    err_code = str(sw_rsp.get("err", "timeout")) if sw_rsp else "no_response"
-                    return False, f"فشل تبديل طقم المواهب إلى {target_set} (كود {err_code}) — تحقق من تفعيل الـ VIP"
-                switched = True
-                if "lordSkillCtrl" in self.conn.init_data:
-                    self.conn.init_data["lordSkillCtrl"]["activeSetID"] = target_set
-                await asyncio.sleep(1.0)
-
-            payload = {
-                "setId": target_set,
-                "skillID": int(skill_info["id"])
-            }
-
-            self.log.info(
-                f"🚀 جارٍ تفعيل مهارة [{skill_info['name']}] (ID: {skill_info['id']}, Set: {target_set})..."
-            )
-
             rsp = await self.conn.query("1002", "22", payload)
-            if not rsp:
-                return False, "لم يتم استلام رد من السيرفر أثناء تفعيل المهارة"
-
-            err = str(rsp.get("err", ""))
-
-            # في حال وجود خطأ 7 (طقم غير نشط) ولم نكن قد قمنا بالتبديل مسبقاً (مع التحقق من VIP 7+)
-            if err == "7" and not switched and skill_info["key"] != "warehouse" and int(skill_info.get("id", 0)) not in (58120, 58121) and vip_lv >= 7:
-                self.log.info(f"🔄 إعادة المحاولة مع تبديل طقم المواهب إلى {target_set}...")
-                sw_rsp = await self.conn.query("1002", "23", {"setID": target_set})
-                if sw_rsp and str(sw_rsp.get("err", "")) == "0":
-                    switched = True
-                    if "lordSkillCtrl" in self.conn.init_data:
-                        self.conn.init_data["lordSkillCtrl"]["activeSetID"] = target_set
-                    await asyncio.sleep(1.0)
-                    rsp = await self.conn.query("1002", "22", payload)
-                    err = str(rsp.get("err", "")) if rsp else "no_response"
-
-            if err == "0" and isinstance(rsp, dict):
-                rsp_data = rsp.get("data", {})
-                new_cd = rsp_data.get("CD", skill_info["cd_total"]) if isinstance(rsp_data, dict) else skill_info["cd_total"]
-                # تحديث CDData محلياً
-                lord_skill = self.conn.init_data.setdefault("lordSkillCtrl", {})
-                cd_data = lord_skill.setdefault("CDData", {})
-                cd_data[str(skill_info["id"])] = {
-                    "CD": new_cd,
-                    "beginTime": int(time.time())
-                }
-                hours = new_cd // 3600
-                hours_label = f"{hours} ساعات" if (3 <= hours <= 10) else (f"{hours} ساعة" if hours > 10 else ("ساعتان" if hours == 2 else "ساعة واحدة"))
-                return True, f"تم التفعيل بنجاح (فترة التبريد: {hours_label})"
-            elif err == "3013" or err == "3027":
-                return False, "المهارة لا تزال قيد فترة التبريد في السيرفر (In Cooldown)"
-            elif err == "3020":
-                return False, f"المهارة غير موجودة في طقم المواهب رقم {target_set}"
-            elif err == "7":
-                return False, f"طقم المواهب {target_set} غير نشط في القلعة"
-            elif err == "3006":
-                return False, "المهارة غير مفتوحة أو لم يتم تعلمها"
-            else:
-                return False, f"فشل التفعيل (كود الخطأ: {err})"
-
         except Exception as e:
             return False, f"استثناء أثناء تفعيل المهارة: {e}"
 
-        finally:
-            if switched:
-                self.log.info(f"🛡️ انتظار أمان 2.5 ثانية قبل استرجاع الطقم الأصلي [{active_set}]...")
-                await asyncio.sleep(2.5)
-                self.log.info(f"🔁 إعادة تفعيل الطقم الأصلي [{active_set}] بعد اكتمال المهارة...")
-                try:
-                    re_rsp = await self.conn.query("1002", "23", {"setID": active_set})
-                    if re_rsp and str(re_rsp.get("err", "")) == "0":
-                        self.log.info(f"✅ تم استرجاع الطقم الأصلي [{active_set}] بنجاح.")
-                        if "lordSkillCtrl" in self.conn.init_data:
-                            self.conn.init_data["lordSkillCtrl"]["activeSetID"] = active_set
-                    else:
-                        self.log.warning(f"⚠️ تنبيه أثناء استرجاع الطقم الأصلي [{active_set}]: {re_rsp} — إعادة المحاولة...")
-                        await asyncio.sleep(2.5)
-                        re_rsp2 = await self.conn.query("1002", "23", {"setID": active_set})
-                        if re_rsp2 and str(re_rsp2.get("err", "")) == "0":
-                            self.log.info(f"✅ تم استرجاع الطقم الأصلي [{active_set}] بنجاح في المحاولة الثانية.")
-                            if "lordSkillCtrl" in self.conn.init_data:
-                                self.conn.init_data["lordSkillCtrl"]["activeSetID"] = active_set
-                        else:
-                            self.log.error(f"❌ فشل استرجاع الطقم الأصلي [{active_set}]: {re_rsp2}")
-                except Exception as ex:
-                    self.log.warning(f"⚠️ خطأ أثناء استرجاع الطقم الأصلي [{active_set}]: {ex}")
+        if not rsp:
+            return False, "لم يتم استلام رد من السيرفر أثناء تفعيل المهارة"
+
+        err = str(rsp.get("err", ""))
+        if err == "0":
+            rsp_data = rsp.get("data", {})
+            try:
+                new_cd = int(rsp_data.get("CD", fresh["cd_total"])) if isinstance(rsp_data, dict) else int(fresh["cd_total"])
+            except (TypeError, ValueError):
+                new_cd = int(fresh["cd_total"] or 0)
+            hours = new_cd // 3600
+            hours_label = f"{hours} ساعات" if (3 <= hours <= 10) else (f"{hours} ساعة" if hours > 10 else ("ساعتان" if hours == 2 else "ساعة واحدة"))
+            return True, f"تم التفعيل بنجاح (فترة التبريد: {hours_label})"
+        if err in ("3013", "3027"):
+            return False, "المهارة لا تزال قيد فترة التبريد في السيرفر (In Cooldown)"
+        if err == "3020":
+            return False, f"المهارة غير موجودة في طقم المواهب رقم {set_id}"
+        if err == "7":
+            return False, f"طقم المواهب {set_id} غير نشط في القلعة"
+        if err == "3006":
+            return False, "المهارة غير مفتوحة أو لم يتم تعلمها"
+        return False, f"فشل التفعيل (كود الخطأ: {err})"
+
+    async def _switch_set(self, set_id: str) -> bool:
+        """
+        إرسال طلب تبديل الطقم (1002/23) بعد التأكد أن الطقم الحي مختلف وأن الشروط مستوفاة.
+        يعتمد على رد السيرفر الذي يلتقطه LiveMemoryEngine لتحديث activeSetID (بلا أي كتابة يدوية).
+        """
+        ctx = self._build_context()
+        if ctx["active_set"] == set_id:
+            return True
+        if set_id == "999":
+            return False
+        if ctx["vip_lv"] < 7:
+            self.log.info(f"⏭️ تم تخطي التبديل إلى الطقم [{set_id}] لحماية الذهب (VIP {ctx['vip_lv']} < 7)")
+            return False
+        ok, reason = self._is_set_unlocked(set_id, ctx["castle_lv"], ctx["vip_lv"])
+        if not ok:
+            self.log.info(f"⏭️ تم تخطي التبديل إلى الطقم [{set_id}]: {reason}")
+            return False
+
+        self.log.info(f"🔄 تبديل طقم المواهب من [{ctx['active_set']}] إلى [{set_id}] (VIP {ctx['vip_lv']} مجاني)...")
+        try:
+            sw_rsp = await self.conn.query("1002", "23", {"setID": set_id})
+        except Exception as e:
+            self.log.warning(f"⚠️ استثناء أثناء تبديل الطقم إلى [{set_id}]: {e}")
+            return False
+        if not sw_rsp or str(sw_rsp.get("err", "")) != "0":
+            err_code = str(sw_rsp.get("err", "timeout")) if sw_rsp else "no_response"
+            self.log.warning(f"⚠️ فشل تبديل طقم المواهب إلى [{set_id}] (كود {err_code})")
+            return False
+
+        # انتظار وصول التحديث الحي للطقم من رد السيرفر (قراءة فقط)
+        for _ in range(8):
+            if self._build_context()["active_set"] == set_id:
+                return True
+            await asyncio.sleep(0.25)
+        self.log.warning(f"⚠️ لم يظهر الطقم [{set_id}] نشطاً في الذاكرة الحية بعد التبديل — تخطي مهاراته")
+        return False
 
     # ──────────────────────────────────────────────────────────────────
     #  تنفيذ المهمة (Main Task Flow)
@@ -612,11 +785,13 @@ class SkillsTask(BaseTask):
         """
         تنفيذ الاستعلام والتفعيل التلقائي للمهارات الجاهزة.
         """
-        # انتظار وصول بيانات lordSkillCtrl
-        for _ in range(15):
-            if "lordSkillCtrl" in self.conn.init_data:
-                break
-            await asyncio.sleep(0.3)
+        # لا انتظار مصطنع: إن لم تكن بيانات المهارات محمّلة في الذاكرة الحية نتخطى فوراً دون أي طلب
+        lord_skill_mem = self.conn.init_data.get("lordSkillCtrl")
+        if not isinstance(lord_skill_mem, dict) or not lord_skill_mem:
+            return TaskResult.ok("⏭️ بيانات المهارات غير محمّلة في الذاكرة الحية — تم التخطي", skills=[], activated=0)
+
+        if not self.target_keys:
+            return TaskResult.ok("⏭️ لا توجد مهارات محددة", skills=[], activated=0)
 
         skills = self.get_skills_status()
         if not skills:
@@ -626,7 +801,7 @@ class SkillsTask(BaseTask):
         cooldown_skills = [s for s in skills if s["is_unlocked"] and not s["is_ready"]]
         locked_skills = [s for s in skills if not s["is_unlocked"]]
 
-        # طباعة تنبيهات المهارات التي تم تخطي تبديل أطقمها لحماية الذهب
+        # طباعة تنبيهات المهارات التي تم تخطيها (VIP، شروط الأطقم، حقول الإنتاج...)
         for s in skills:
             if s.get("skip_reason"):
                 self.log.info(f"⏭️ {s['icon']} [{s['name']}]: {s['skip_reason']}")
@@ -646,18 +821,25 @@ class SkillsTask(BaseTask):
                 activated=0
             )
 
-        # البدء في تفعيل المهارات الجاهزة
         activated_count = 0
         failed_count = 0
+        sent_any = False
+        original_set = self._build_context()["active_set"]
+        switched_any = False
 
-        for i, skill in enumerate(ready_skills):
-            # فاصل زمني أمان ضد الحظر (Human Jitter)
-            if i > 0:
+        async def _run_one(skill: Dict[str, Any], set_id: str) -> None:
+            nonlocal activated_count, failed_count, sent_any
+            # فاصل زمني أمان ضد الحظر (Human Jitter) بين الطلبات المتتالية
+            if sent_any:
                 jitter = round(random.uniform(2.0, 3.8), 2)
                 self.log.info(f"🛡️ انتظار أمان بشري: {jitter} ثانية...")
                 await asyncio.sleep(jitter)
-
-            ok, note = await self._activate_skill(skill)
+            ok, note = await self._activate_skill(skill, set_id)
+            if note.startswith("تم التخطي قبل الإرسال"):
+                failed_count += 1
+                self.log.info(f"{skill['icon']} [{skill['name']}]: ⏭️ {note}")
+                return
+            sent_any = True
             if ok:
                 activated_count += 1
                 self.log.info(f"{skill['icon']} [{skill['name']}]: ✅ {note}")
@@ -665,10 +847,45 @@ class SkillsTask(BaseTask):
                 failed_count += 1
                 self.log.warning(f"{skill['icon']} [{skill['name']}]: ❌ {note}")
 
+        direct_skills = [s for s in ready_skills if not s["needs_set_switch"]]
+        switching_skills = [s for s in ready_skills if s["needs_set_switch"]]
+
+        try:
+            # 1) المهارات التي لا تحتاج تبديل طقم (الطقم النشط + مهارة الجارية 999)
+            for skill in direct_skills:
+                await _run_one(skill, "999" if skill["key"] == "warehouse" else skill["active_set"])
+
+            # 2) تجميع بقية المهارات حسب الطقم: تبديل واحد لكل طقم
+            for set_id, group in self._group_by_set(switching_skills):
+                if sent_any:
+                    await asyncio.sleep(round(random.uniform(1.0, 1.5), 2))
+                if not await self._switch_set(set_id):
+                    failed_count += len(group)
+                    continue
+                switched_any = True
+                await asyncio.sleep(round(random.uniform(1.0, 1.5), 2))
+                for skill in group:
+                    await _run_one(skill, set_id)
+        finally:
+            # 3) العودة للطقم الأصلي مرة واحدة فقط، اعتماداً على الطقم الحي الفعلي من الذاكرة الحية
+            if switched_any and original_set not in ("", "999") and getattr(self.conn, "_alive", True):
+                try:
+                    await asyncio.sleep(2.5)
+                    live_set = self._build_context()["active_set"]
+                    if live_set != original_set:
+                        self.log.info(f"🔁 إعادة تفعيل الطقم الأصلي [{original_set}] بعد اكتمال المهارات...")
+                        re_rsp = await self.conn.query("1002", "23", {"setID": original_set})
+                        if re_rsp and str(re_rsp.get("err", "")) == "0":
+                            self.log.info(f"✅ تم استرجاع الطقم الأصلي [{original_set}] بنجاح.")
+                        else:
+                            self.log.warning(f"⚠️ تعذر استرجاع الطقم الأصلي [{original_set}]: {re_rsp}")
+                except Exception as ex:
+                    self.log.warning(f"⚠️ خطأ أثناء استرجاع الطقم الأصلي [{original_set}]: {ex}")
+
         skills_word = "مهارة واحدة" if activated_count == 1 else ("مهارتين" if activated_count == 2 else f"{activated_count} مهارات")
         summary = (
             f"🎯 اكتملت المهمة: تم تفعيل {skills_word} بنجاح"
-            + (f" (وفشل {failed_count})" if failed_count > 0 else "")
+            + (f" (وتخطي/فشل {failed_count})" if failed_count > 0 else "")
             + f" | قيد التبريد: {len(cooldown_skills)}"
             + (f" | غير مفتوحة: {len(locked_skills)}" if locked_skills else "")
         )
