@@ -181,39 +181,34 @@ class FortressTask(BaseTask):
             await asyncio.sleep(0.3)
         await asyncio.sleep(0.3)
 
-    def _get_building_info(self, bid: str) -> Tuple[int, int]:
-        """استخراج مستوى وحالة المبنى من قائمة المباني blist."""
-        city_ctrl = self.conn.init_data.get("cityCtrl", {})
-        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
-        for b in blist:
-            binfo = b.get("binfo", {})
-            if str(binfo.get("bid")) == str(bid):
-                return int(binfo.get("lv", 0)), int(binfo.get("state", 0))
-        return 0, 0
+    @staticmethod
+    def _get_wall_base_capacity(wall_lv: int) -> int:
+        """سعة الفخاخ الأساسية للسور مطابقة 100% لجدول build102.lua (المستويات 1..130)."""
+        lv = int(wall_lv or 0)
+        if lv <= 0:
+            return 0
+        if lv <= 30:
+            return lv * 1000
+        if lv < 90:
+            # 31..39 -> 30000, 40..49 -> 31000, ..., 80..89 -> 35000
+            return 30000 + ((lv - 30) // 10) * 1000
+        # 90..99 -> 43000, 100..109 -> 51000, 110..119 -> 59000, 120..129 -> 67000, 130 -> 75000
+        return 43000 + ((min(lv, 130) - 90) // 10) * 8000
 
     def _get_wall_total_capacity(self) -> Tuple[int, int, int]:
         """
-        حساب سعة السور الإجمالية القصوى للفخاخ بدقة:
-          - سعة السور الأساسية من مستوى مبنى السور (bid: 102): مستوى السور × 1000.
-          - إضافات أبحاث التكنولوجيا لسعة الفخاخ (technologyCtrl):
-              * بحث 23006: حتى 2,000 فخ
-              * بحث 23014: حتى 6,750 فخ
-        تعيد: (السعة_الإجمالية, السعة_الأساسية, إضافات_التكنولوجيا)
+        حساب سعة السور الإجمالية القصوى للفخاخ من الذاكرة الحية وفق armyLogic_dec.lua:309-321:
+          - سعة السور الأساسية من build102.lua (1..130).
+          - إضافات أبحاث التكنولوجيا لسعة الفخاخ (23006 و 23014).
         """
-        wall_lv, _ = self._get_building_info("102")
-        base_cap = wall_lv * 1000
+        wall_lv, _ = self.get_building_info("102")
+        base_cap = self._get_wall_base_capacity(wall_lv)
 
-        tech_ctrl = self.conn.init_data.get("technologyCtrl", {})
         tech_add = 0
-        if isinstance(tech_ctrl, dict):
-            for tid_str, tdata in tech_ctrl.items():
-                try:
-                    tid = int(tid_str)
-                    lvl = int(tdata) if isinstance(tdata, (int, str)) else int(tdata.get("lv", 0) if isinstance(tdata, dict) else 0)
-                    if tid in _TECH_TRAP_CAP:
-                        tech_add += _TECH_TRAP_CAP[tid].get(lvl, 0)
-                except Exception:
-                    pass
+        for tid, lv_map in _TECH_TRAP_CAP.items():
+            lvl = self.get_tech_level(tid)
+            if lvl > 0:
+                tech_add += lv_map.get(lvl, 0)
 
         total_cap = base_cap + tech_add
         return total_cap, base_cap, tech_add
@@ -276,17 +271,11 @@ class FortressTask(BaseTask):
 
         # 3. سقف إنتاج الدفعة الواحدة (10-Hour Cap)
         # سرعة بناء الفخاخ (Technology + Lord Skills + Boe Attributes)
-        tech_ctrl = self.conn.init_data.get("technologyCtrl", {})
         tech_speed = 0.0
-        if isinstance(tech_ctrl, dict):
-            for tid_str, tdata in tech_ctrl.items():
-                try:
-                    tid = int(tid_str)
-                    lvl = int(tdata) if isinstance(tdata, (int, str)) else int(tdata.get("lv", 0) if isinstance(tdata, dict) else 0)
-                    if tid in _TECH_TRAP_SPEED:
-                        tech_speed += _TECH_TRAP_SPEED[tid].get(lvl, 0.0)
-                except Exception:
-                    pass
+        for tid, lv_map in _TECH_TRAP_SPEED.items():
+            lvl = self.get_tech_level(tid)
+            if lvl > 0:
+                tech_speed += lv_map.get(lvl, 0.0)
 
         # مهارات اللورد لسرعة الفخاخ (13004 بناء الفخاخ 1، 13012 بناء الفخاخ 2)
         lord_skills = self.conn.init_data.get("lordSkillCtrl", {})
@@ -323,10 +312,10 @@ class FortressTask(BaseTask):
             for tid in related_targets:
                 t_data = mod0.get(str(tid), {})
                 if isinstance(t_data, dict):
-                    # سرعة التدريب (21)
+                    # سرعة التدريب (21) — THOUSAND_RATE في المفتاح "1" وفق boeAttributeCtrl_dec.lua:254
                     val_21 = t_data.get("21", {})
                     if isinstance(val_21, dict):
-                        boe_speed += float(val_21.get("2", 0)) / 1000.0
+                        boe_speed += float(val_21.get("1", 0)) / 1000.0
                     # زيادة كمية التدريب (20)
                     val_20 = t_data.get("20", {})
                     if isinstance(val_20, dict):
@@ -370,58 +359,30 @@ class FortressTask(BaseTask):
         return False
 
     async def _train_adaptive(self, armyid: int, initial_count: int) -> Tuple[bool, int, str]:
-        """
-        إرسال طلب تدريب الفخاخ بالعدد المحسوب بدقة، مع نظام تصحيح تكيفي سريع:
-          1. بما أن الحساب دقيق ومطابق لمعادلة اللعبة والسور، ينجح الطلب عادة فوراً (err: 0).
-          2. في حال حدوث تجاوز سعة (4004 / 4003)، ينزل بنسبة 15% بحد أقصى محاولتين فعليتين فقط.
-          3. إعادة محاولة تلقائية في حال حدوث بطء في الشبكة (timeout) ضمن نفس سقف المحاولتين.
-          4. تشخيص الأخطاء وترجمتها بوضوح.
-        """
-        curr_count = initial_count
-        attempts = 0
-        max_attempts = 2
-        last_err = ""
+        """إرسال طلب تدريب الفخاخ (1005/2) مرة واحدة فقط بالعدد المحسوب بدقة دون تكرار طلبات مرفوضة."""
+        if initial_count < 1:
+            return False, 0, "العدد المطلوب أقل من 1"
 
-        while curr_count >= 1 and attempts < max_attempts:
-            attempts += 1
-            payload = {
-                "bid": "120",
-                "armyid": str(armyid),
-                "armycount": str(curr_count),
-                "mode": "0",
-                "isget": False
-            }
+        payload = {
+            "bid": "120",
+            "armyid": str(armyid),
+            "armycount": str(initial_count),
+            "mode": "0",
+            "isget": False,
+        }
 
-            resp = await self.conn.query("1005", "2", payload, timeout=6)
+        resp = await self.conn.query("1005", "2", payload, timeout=6)
+        err = str(resp.get("err", "0")) if resp else "timeout"
 
-            err = str(resp.get("err", "0")) if resp else "timeout"
-            last_err = err
-
-            if err == "0":
-                return True, curr_count, "0"
-
-            elif err == "4002":
-                return False, 0, "حصن الحرب مشغول بعملية تدريب جارية حالياً (busy)"
-
-            elif err == "4001":
-                return False, 0, "رتبة الفخ غير مفتوحة أو مستوى حصن الحرب غير كافٍ"
-
-            elif err in ("4004", "4003"):
-                if curr_count <= 1:
-                    break
-                step = max(5, int(curr_count * 0.15))
-                curr_count = max(1, curr_count - step)
-
-            elif err == "timeout":
-                self.log.warning(f"⚠️ بطء مؤقت في استجابة السيرفر (timeout)، محاولة تخفيض العدد...")
-                curr_count = max(1, curr_count - 5)
-            else:
-                return False, 0, f"كود سيرفر: {err}"
-
-            if attempts < max_attempts:
-                await asyncio.sleep(0.4)
-
-        return False, 0, f"تجاوز السعة القصوى المتاحة على السور (كود: {last_err})"
+        if err == "0":
+            return True, initial_count, "0"
+        if err == "4002":
+            return False, 0, "حصن الحرب مشغول بعملية تدريب جارية حالياً (4002)"
+        if err in ("4001", "4003"):
+            return False, 0, f"رتبة الفخ غير مفتوحة أو لا تطابق حصن الحرب ({err})"
+        if err == "4004":
+            return False, 0, "تجاوز السعة القصوى المتاحة على السور (4004)"
+        return False, 0, f"كود سيرفر: {err}"
 
     def _select_trap_armyid(self, fortress_lv: int) -> Tuple[str, int, int]:
         """
@@ -455,16 +416,6 @@ class FortressTask(BaseTask):
         return chosen_family, tier, armyid
 
     async def run(self) -> TaskResult:
-        # مزامنة سريعة لبيانات الحساب لضمان أحدث حالة
-        try:
-            r_sync = await self.conn.query("1005", "1", {}, timeout=4)
-            if r_sync and isinstance(r_sync.get("data"), dict):
-                ret_d = r_sync["data"]
-                if "trainArmy" in ret_d:
-                    self.conn.init_data.setdefault("armyCtrl", {})["trainArmy"] = ret_d["trainArmy"]
-        except Exception:
-            pass
-
         now_ts = int(time.time())
 
         # ════════════════════════════════════════════════════════════════
@@ -503,25 +454,27 @@ class FortressTask(BaseTask):
             if err == "0":
                 self.log.info("✅ تم بنجاح جمع واستلام الفخاخ الجاهزة من حصن الحرب! 🏰")
                 harvested = True
-                if "120" in train_army:
-                    del train_army["120"]
-                for qid in list(queue_ctrl.keys()):
-                    if isinstance(queue_ctrl[qid], dict) and (str(queue_ctrl[qid].get("data", {}).get("bid")) == "120" or str(qid) == "1207"):
-                        del queue_ctrl[qid]
                 await asyncio.sleep(1.2)
+                queue_ctrl = self.conn.init_data.get("queueCtrl", {}) if isinstance(self.conn.init_data.get("queueCtrl"), dict) else {}
             else:
-                self.log.warning(f"⚠️ تعذر استلام الفخاخ (كود: {err})")
+                msg = f"⚠️ تعذر استلام الفخاخ الجاهزة في حصن الحرب (كود: {err}) — تم التخطي لتجنب رفض التدريب."
+                self.log.warning(msg)
+                return TaskResult.ok(msg, status="busy")
 
         # ════════════════════════════════════════════════════════════════
         # المرحلة 2: التحقق من حالة حصن الحرب والسور
         # ════════════════════════════════════════════════════════════════
-        fortress_lv, fortress_state = self._get_building_info("120")
+        fortress_lv, fortress_state = self.get_building_info("120")
         if fortress_lv <= 0:
             msg = "⚠️ مبنى حصن الحرب (bid: 120) غير مشيد في القلعة!"
             self.log.warning(msg)
-            return TaskResult.fail(msg)
+            return TaskResult.ok(msg, status="no_action")
+        if fortress_state != 0:
+            msg = f"⏭️ حصن الحرب قيد البناء/الترقية حالياً (state={fortress_state}) — تم التخطي."
+            self.log.info(msg)
+            return TaskResult.ok(msg, status="busy")
 
-        wall_lv, _ = self._get_building_info("102")
+        wall_lv, _ = self.get_building_info("102")
         self.log.info(f"🏰 فحص المنشآت: حصن الحرب (مستوى {fortress_lv}) | السور (مستوى {wall_lv})")
 
         # فحص ما إذا كان الحصن قيد البناء/التدريب حالياً

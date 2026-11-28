@@ -886,20 +886,19 @@ class MonsterTask(BaseTask):
                 else:
                     break
 
-            safe_ceiling = min(req_max_lv, max_map_npc_lv, player_can_kill_lv, combat_safe_lv)
+            # الالتزام بسقف اللعبة الرسمي فقط (خريطة المملكة + القتل الأول) دون خفض مستوى المستخدم بتقدير قوة تقريبي
+            safe_ceiling = min(req_max_lv, max_map_npc_lv, player_can_kill_lv)
             safe_ceiling = max(1, min(safe_ceiling, 35))
-            safe_floor = min(req_min_lv, safe_ceiling)
+            safe_floor = 1 if safe_ceiling <= 5 else max(1, safe_ceiling - 5)
 
             reasons = []
             if safe_ceiling < req_max_lv:
-                if safe_ceiling == player_can_kill_lv and player_can_kill_lv < combat_safe_lv:
+                if safe_ceiling == player_can_kill_lv:
                     reasons.append(f"نظام القتل الأول باللعبة (المستويات أعلى من {safe_ceiling} مغلقة وتتطلب قتل المستويات السابقة أولاً لتفادي كود 8027)")
-                elif safe_ceiling == combat_safe_lv:
-                    reasons.append(f"معادلة قوة المعركة الرسمية (أقصى قوة لمسيرة القلعة {max_march_power:,.0f} تكفي بأمان حتى لفل {combat_safe_lv} بقوة FC={OFFICIAL_NPC_FC.get(combat_safe_lv, 0):,} لمنع خسارة القوات والانتحار)")
                 elif safe_ceiling == max_map_npc_lv:
                     reasons.append(f"الحد الأقصى لخريطة المملكة حالياً (لفل {max_map_npc_lv})")
 
-            reason_str = " | ".join(reasons) if reasons else "المستوى المختار متوافق تماماً مع طاقة القلعة وشروط اللعبة"
+            reason_str = " | ".join(reasons) if reasons else "المستوى المختار متوافق تماماً مع شروط اللعبة"
             return safe_floor, safe_ceiling, reason_str
 
     # ── المهمة الرئيسية ───────────────────────────────────────────
@@ -1146,6 +1145,8 @@ class MonsterTask(BaseTask):
         if not candidates:
             self.log.warning(f"⚠️ لا توجد أهداف متاحة من هذا النوع في نطاق {search_range}!")
             return "NO_TARGET"
+        # ترتيب الأهداف تنازلياً حسب المستوى لبدء الهجوم بأعلى مستوى داخل النطاق المطلوب
+        candidates.sort(key=lambda c: int(c.get('level', 0) or 0), reverse=True)
 
         # 4. جلب القوات المتوفرة بالقلعة من الذاكرة الحية مباشرة
         available = await self.get_available_troops()

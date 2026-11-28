@@ -670,6 +670,42 @@ class BaseTask(ABC):
                     max_lv = lv
         return max_lv
 
+    def get_building_info(self, bid: int | str) -> Tuple[int, int]:
+        """استخراج (المستوى، الحالة) لمبنى محدد من الذاكرة الحية (cityCtrl.blist) بصفر طلبات."""
+        city_ctrl = self.conn.init_data.get("cityCtrl", {}) if self.conn else {}
+        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
+        target = str(bid)
+        for b in blist:
+            if not isinstance(b, dict):
+                continue
+            binfo = b.get("binfo", {}) if isinstance(b.get("binfo"), dict) else b
+            if str(binfo.get("bid", "")) == target:
+                try:
+                    return int(binfo.get("lv", 0) or 0), int(binfo.get("state", 0) or 0)
+                except (ValueError, TypeError):
+                    return 0, 0
+        return 0, 0
+
+    def get_tech_level(self, tech_id: int | str) -> int:
+        """استخراج مستوى بحث محدد من الذاكرة الحية (technologyCtrl) مع دعم صيغة القائمة [id, lv]."""
+        tech_ctrl = self.conn.init_data.get("technologyCtrl", {}) if self.conn else {}
+        if not isinstance(tech_ctrl, dict):
+            return 0
+        tdata = tech_ctrl.get(str(tech_id))
+        if tdata is None and str(tech_id).isdigit():
+            tdata = tech_ctrl.get(int(tech_id))
+        try:
+            if isinstance(tdata, list) and len(tdata) >= 2:
+                return int(tdata[1] or 0)
+            if isinstance(tdata, dict):
+                return int(tdata.get("lv", 0) or 0)
+            if isinstance(tdata, (int, float, str)) and not isinstance(tdata, bool):
+                return int(float(tdata))
+        except (ValueError, TypeError):
+            pass
+        return 0
+
+
     def get_alliance_info(self) -> Dict[str, int]:
         """
         استخراج بيانات عضوية التحالف من الذاكرة الحية (Zero-Request / 0ms):
@@ -2072,7 +2108,7 @@ class BaseTask(ABC):
         self,
         force_sync: bool = False,
         allow_network: bool = True,
-        timeout: float = 2.0,
+        timeout: float = 6.0,
     ) -> List[Any]:
         """
         بوابة المزامنة الموحدة لطوابير المسيرات (1007/1000):
@@ -2089,7 +2125,7 @@ class BaseTask(ABC):
         mem_engine = getattr(conn, "memory_engine", None)
         is_synced = bool(getattr(mem_engine, "local_queues_synced", False))
 
-        need_sync = force_sync or (not queues and not is_synced)
+        need_sync = force_sync or not is_synced
         if not (need_sync and allow_network and getattr(conn, "is_connected", False) and hasattr(conn, "query")):
             return queues
 
@@ -2108,7 +2144,7 @@ class BaseTask(ABC):
         async def _do_sync() -> List[Any]:
             cur_queues = self._read_live_local_queues(conn)
             cur_synced = bool(getattr(mem_engine, "local_queues_synced", False))
-            if not force_sync and (cur_queues or cur_synced):
+            if not force_sync and cur_synced:
                 return cur_queues
 
             sync_reason = "force_sync=True (طلب مزامنة إجباري)" if force_sync else "local_queues غير مزامنة بعد (تهيئة أولى)"

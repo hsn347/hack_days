@@ -605,13 +605,20 @@ class MarchManagerTask(BaseTask):
         rem_seconds = self.get_remaining_seconds()
         max_wait_cycles = max(1, int(rem_seconds // 120))
 
+        # قراءة مستوى الغزاة المحدد في الواجهة (invaders.level أو combat.level) ثم حساب min_lv = max_lv - 5
+        inv_cfg = self.config.get("invaders", {}) if isinstance(self.config.get("invaders"), dict) else {}
+        comb_cfg = self.config.get("combat", {}) if isinstance(self.config.get("combat"), dict) else {}
+        comb_inv_lv = comb_cfg.get("level") if str(comb_cfg.get("choice", "invaders")).strip().lower() == "invaders" else None
+        target_max_lv = int(inv_cfg.get("level") or comb_inv_lv or cfg.get("max_lv") or 30)
+        target_min_lv = 1 if target_max_lv <= 5 else (target_max_lv - 5)
+
         # تجهيز إعدادات MonsterTask للهجوم على الغزاة
         monster_cfg = {
             "monster_type": "invaders",
             "max_marches": needed,
-            "min_lv": int(cfg.get("min_lv", 1)),
-            "max_lv": int(cfg.get("max_lv", 30)),
-            "formation_id": int(cfg.get("formation_id", 1)),
+            "min_lv": target_min_lv,
+            "max_lv": target_max_lv,
+            "formation_id": int(inv_cfg.get("formation_id") or comb_cfg.get("formation_id") or cfg.get("formation_id", 1)),
             "search_range": int(cfg.get("search_range", 80)),
             "wait_for_queue": True,          # الحالة 1: الانتظار عند امتلاء الفيالق
             "wait_interval": 120.0,          # انتظار دقيقتين مطابق لحساب الدورات
@@ -1154,10 +1161,11 @@ class MarchManagerTask(BaseTask):
                     continue
 
             self._busy_heroes = await self.get_live_busy_hero_ids()
+            target_min_lv = 1 if target_max_lv <= 5 else (target_max_lv - 5)
             combat_cfg = {
                 "monster_type": choice,
                 "max_marches": min(15, free_queues),
-                "min_lv": 1,
+                "min_lv": target_min_lv,
                 "max_lv": target_max_lv,
                 "formation_id": int(sub_cfg.get("formation_id") or cfg.get("formation_id", 1)),
                 "search_range": 120,

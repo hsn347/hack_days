@@ -62,6 +62,7 @@ class MailTask(BaseTask):
 
         self.delete_after_collect: bool = bool(self.config.get("delete_after_collect", True))
         self.wait_seconds: float = float(self.config.get("wait_seconds", 3.0))
+        self.min_mails_to_clean: int = int(self.config.get("min_mails_to_clean", 5))
 
     async def run(self) -> TaskResult:
         if not self.is_connected:
@@ -69,11 +70,41 @@ class MailTask(BaseTask):
 
         self.log.debug(f"📬 بدء مهمة فحص وجمع بريد القلعة (التبويبات: {self.set_types})...")
 
-        # تهيئة جلسة البريد مع السيرفر أولاً كما في ملفات اللعبة (mailCtrl:REQ_INIT_MAILDATA)
+        # تهيئة جلسة البريد مع السيرفر أولاً كما في ملفات اللعبة (mailCtrl_dec.lua:73-77)
         try:
-            await self.conn.query("1015", "1", {"version": "1"}, timeout=6.0)
+            r_init = await self.conn.query("1015", "1", {"num": 15, "version": "1"}, timeout=10.0)
         except Exception as e:
-            self.log.debug(f"تهيئة جلسة البريد 1015/1: {e}")
+            self.log.warning(f"⚠️ تعذر تهيئة جلسة البريد 1015/1: {e}")
+            return TaskResult.ok("⏭️ تعذر تهيئة جلسة البريد (تم التخطي لتفادي رفض السيرفر).")
+
+        if not r_init or r_init.get("err") != "0":
+            err_init = r_init.get("err") if r_init else "timeout"
+            self.log.warning(f"⚠️ فشل تهيئة جلسة البريد 1015/1 (كود: {err_init}) — تخطي المهمة.")
+            return TaskResult.ok(f"⏭️ فشل تهيئة جلسة البريد ({err_init}).")
+
+        # استخراج عدد الرسائل الفعلي لكل تبويب من numInfo (mailCtrl_dec.lua:719-722 و mailSet_dec.lua:37-41)
+        init_data = r_init.get("data") or {}
+        raw_num_info = init_data.get("numInfo")
+        tab_totals: Optional[Dict[int, int]] = None
+        if isinstance(raw_num_info, list):
+            tab_totals = {}
+            for entry in raw_num_info:
+                if not isinstance(entry, dict):
+                    continue
+                st = entry.get("setType")
+                if st is None:
+                    continue
+                try:
+                    st_int = int(st)
+                except (ValueError, TypeError):
+                    continue
+                inner = entry.get("numInfo")
+                count = 0
+                if isinstance(inner, dict):
+                    for info in inner.values():
+                        if isinstance(info, dict):
+                            count += int(info.get("num", 0) or 0)
+                tab_totals[st_int] = count
 
         total_collected = 0
         total_deleted = 0
@@ -83,9 +114,20 @@ class MailTask(BaseTask):
             if self.is_stopped():
                 break
 
+            tab_total: Optional[int] = None
+            if tab_totals is not None:
+                tab_total = tab_totals.get(int(set_type), 0)
+                if tab_total <= self.min_mails_to_clean:
+                    self.log.debug(
+                        f"📭 التبويب {set_type} يحتوي على {tab_total} رسالة (<= {self.min_mails_to_clean}) — تخطي دون إرسال 1015/19."
+                    )
+                    continue
+
             loop_iteration = 0
             max_loops = 6   # سقف أمان للدورة الواحدة (300 رسالة كحد أقصى) لتفادي سيل الطلبات المكثف
+            req_num = 50
             seen_mids = set()
+            fetched_in_tab = 0
 
             while loop_iteration < max_loops:
                 if self.is_stopped():
@@ -97,7 +139,7 @@ class MailTask(BaseTask):
                     r_list = await self.conn.query("1015", "19", {
                         "setType": int(set_type),
                         "key": "key",
-                        "num": 50,
+                        "num": req_num,
                         "version": "1"
                     }, timeout=8.0)
                 except Exception as e:
@@ -113,6 +155,8 @@ class MailTask(BaseTask):
                 if not isinstance(mail_list, list) or not mail_list:
                     self.log.debug(f"📭 انتهت جميع رسائل التبويب {set_type} واكتمل تنظيف الصندوق بالكامل.")
                     break
+
+                fetched_in_tab += len(mail_list)
 
                 # تصفية الرسائل غير المقفلة (isLock == 0) والتي لم يسبق معالجتها في هذه الدورة
                 unlocked_mids: List[int] = []
@@ -187,7 +231,12 @@ class MailTask(BaseTask):
                         except Exception as e:
                             self.log.warning(f"⚠️ خطأ أثناء حذف الرسائل 1015/4: {e}")
 
-                # استراحة طبيعية عشوائية قبل تكرار الاستعلام للتحقق إن بقيت رسائل أخرى
+                # التوقف فوراً إذا كانت هذه آخر دفعة (أقل من req_num أو بلغنا إجمالي التبويب) لمنع خطأ 11028
+                if len(mail_list) < req_num or (tab_total is not None and fetched_in_tab >= tab_total):
+                    self.log.debug(f"📭 اكتملت جميع رسائل التبويب {set_type} ({fetched_in_tab} رسالة) — لا حاجة لاستعلام إضافي.")
+                    break
+
+                # استراحة طبيعية عشوائية قبل تكرار الاستعلام لجلب الدفعة التالية
                 await asyncio.sleep(round(random.uniform(1.4, 2.6), 2))
 
         if not all_processed_mids:

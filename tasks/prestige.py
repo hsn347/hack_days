@@ -831,12 +831,13 @@ class PrestigeTask(BaseTask):
                 await fortress_task.on_start()
                 res_f = await fortress_task.run()
                 self.log.info(f"🏁 اكتمل تصنيع الفخاخ: {res_f.message if res_f else 'تم التنفيذ'}")
-                if res_f and res_f.success:
+                res_status = res_f.data.get("status") if (res_f and isinstance(res_f.data, dict)) else None
+                if res_f and res_f.success and res_status not in ("busy", "no_action"):
                     trained_all.append("traps")
                     messages.append(res_f.message or "تم تصنيع الفخاخ")
                 else:
-                    if res_f and res_f.status == "busy":
-                        busy_all.append("traps")
+                    # سواء كان الحصن مشغولاً أو السور ممتلئاً أو تعذر التنفيذ — لا نعيد استدعاءه مرة ثانية في نفس الدورة
+                    busy_all.append("traps")
                     messages.append(res_f.message if res_f else "فشل تصنيع الفخاخ")
             except Exception as e:
                 self.log.warning(f"⚠️ خطأ في مهمة تصنيع الفخاخ: {e}")
@@ -1102,9 +1103,15 @@ class PrestigeTask(BaseTask):
 
         # 4. حصن الحرب — تدريب الفخاخ تلقائياً
         if self.is_subtask_enabled("fortress"):
-            # إذا تم تصنيع الفخاخ بالفعل في خطوة التدريب المشتركة أو اكتملت المهمة مسبقاً
-            if "traps" in train_res.get("trained", []) or self.get_quest_info(4112014)["is_done"]:
-                self.log.info("✨ [استعلام مسبق] فخاخ حصن الحرب تم تصنيعها بالفعل في خطوة التدريب — يتم التخطي لتوفير الموارد.")
+            # إذا تم فحص/تصنيع الفخاخ بالفعل في خطوة التدريب المشتركة أو كان الحصن مشغولاً/السور ممتلئاً أو اكتملت المهمة مسبقاً
+            train_busy = train_res.get("busy", [])
+            if (
+                "traps" in (train_res.get("trained") or [])
+                or train_busy is True
+                or (isinstance(train_busy, (list, set, tuple)) and "traps" in train_busy)
+                or self.get_quest_info(4112014)["is_done"]
+            ):
+                self.log.info("✨ [استعلام مسبق] تم التعامل مع حصن الحرب بالفعل في خطوة التدريب — يتم التخطي لمنع التكرار.")
                 fortress_res = {"success": True, "skipped": True, "already_done": True}
             else:
                 fortress_res = await self.run_fortress_step()

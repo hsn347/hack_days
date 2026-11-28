@@ -2081,10 +2081,12 @@ class LiveMemoryEngine:
                     new_map.pop(org_id, None)
                 self.local_queues_map.clear()
                 self.local_queues_map.update(new_map)
+                self.local_queues_synced = True
                 applied += 1
                 ops.append(f"ADD_ALL({len(new_map)})")
             elif msg_type == 5:  # REMOVE_ALL
                 self.local_queues_map.clear()
+                self.local_queues_synced = True
                 applied += 1
                 ops.append("REMOVE_ALL")
             elif msg_type in (11, 21):  # DEL_WATCH_POS / QUEUE_TARGET_STATUS
@@ -2093,9 +2095,6 @@ class LiveMemoryEngine:
             else:
                 skipped += 1
                 ops.append(f"SKIP(msgType={raw_type})")
-
-        if applied > 0:
-            self.local_queues_synced = True
 
         own_q, other_q = self.get_local_queues_breakdown()
         # Mirror strictly own-castle marches in init_data["local_queues"]
