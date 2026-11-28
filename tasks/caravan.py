@@ -49,6 +49,9 @@ DEFAULT_ARMY_ID            = 1051      # فيلق الحراسة الافترا�
 NEW_ESCORT_ACTIVITY_ID     = "9001304" # المعرف الرسمي لفعالية القافلة الجديدة (NEW_TREASURE_ESCORT)
 MIN_ESCORT_CASTLE_LEVEL    = 12        # مستوى القلعة الأدنى لفتح القافلة (gOpenLv.eventEscort)
 DEFAULT_DAILY_ESCORT_LIMIT = 3         # الحد اليومي الرسمي للقوافل (escort_ts_limite.lua)
+SERVER_TZ_OFFSET_SECONDS   = 3 * 3600  # gCurrentServerTimeZone = 3 (gameDefines_dec.lua:4-5)
+ESCORT_OPEN_HOUR           = 18        # carriage_time.lua: time = {18, 23}
+ESCORT_CLOSE_HOUR          = 23        # carriage_time.lua: time = {18, 23}
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -179,6 +182,17 @@ class CaravanTask(BaseTask):
         """حساب المحاولات المتبقية من الحد اليومي الرسمي للقوافل."""
         return max(0, DEFAULT_DAILY_ESCORT_LIMIT - self.get_escort_daily_count())
 
+    def is_in_escort_time(self, now_ts: Optional[int] = None) -> Tuple[bool, int]:
+        """التحقق من نافذة إرسال القوافل الرسمية (18:00–23:00 بتوقيت السيرفر UTC+3)."""
+        now_val = int(now_ts) if now_ts is not None else self.get_server_now()
+        sec_of_day = (now_val + SERVER_TZ_OFFSET_SECONDS) % 86400
+        srv_hour = sec_of_day // 3600
+        if ESCORT_OPEN_HOUR <= srv_hour < ESCORT_CLOSE_HOUR:
+            return True, 0
+        open_sec = ESCORT_OPEN_HOUR * 3600
+        wait_sec = (open_sec - sec_of_day) if sec_of_day < open_sec else (86400 - sec_of_day + open_sec)
+        return False, max(60, wait_sec)
+
     def get_escort_max_cargo_weight(self) -> int:
         """حساب الحد الأقصى المسموح لحمولة القافلة من الذاكرة الحية."""
         buffs = self.get_escort_ctrl().get("buffs")
@@ -308,6 +322,16 @@ class CaravanTask(BaseTask):
                 "تم استهلاك الحد اليومي لإرسال القوافل لهذا اليوم",
                 status="daily_limit_reached",
                 retry_after=14400
+            )
+
+        # 3.6 التحقق من نافذة إرسال القوافل اليومية (18:00–23:00 بتوقيت السيرفر UTC+3) قبل إرسال 3139/1
+        in_time, wait_to_open = self.is_in_escort_time(now_ts)
+        if not in_time:
+            self.log.debug("ℹ️ خارج أوقات إرسال القوافل اليومية (18:00–23:00 بتوقيت السيرفر) — تخطي دون إرسال 3139/1 ⏳")
+            return TaskResult.ok(
+                "خارج أوقات إرسال القوافل اليومية (18:00–23:00 بتوقيت السيرفر)",
+                status="not_escort_time",
+                retry_after=min(wait_to_open, 3600)
             )
 
         # 4. إذا لم تكن هناك قافلة تسير ← اختيار أفضل بطل وحيوان أليف متاحين

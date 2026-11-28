@@ -15,7 +15,7 @@ api_server.py — خادم FastAPI لإدارة البوتات وحسابات ا
 """
 
 from __future__ import annotations
-
+import importlib, py_compile
 import os, sys, json, time, logging, argparse, threading, asyncio, queue, uuid, re, random, copy
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Set
@@ -3470,6 +3470,35 @@ async def get_castle_data(email: str, user_id: Optional[str] = None, castle_id: 
             except Exception:
                 pass
 
+@app.post("/api/admin/reload-task", dependencies=[Depends(verify_internal_access)])
+def reload_task_module(module: str):
+    # السماح فقط بملفات المهام المستقلة (استثناء الملفات الجذرية)
+    blocked = {"tasks.base_task", "tasks.exclude_manager", "tasks.march_capacity"}
+    if not module.startswith("tasks.") or module in blocked or module not in sys.modules:
+        return {"ok": False, "error": f"وحدة غير مدعومة أو غير محمّلة: {module}"}
+
+    mod = sys.modules[module]
+    try:
+        # 1. فحص الأخطاء النحوية قبل التحميل لحماية السيرفر
+        py_compile.compile(mod.__file__, doraise=True)
+        # 2. مسح كاش الاستيراد ثم إعادة تحميل الملف
+        importlib.invalidate_caches()
+        new_mod = importlib.reload(mod)
+        # 3. تحديث مراجع الكلاسات تلقائياً في bot_manager و march_manager و prestige
+        updated = []
+        for holder_name in ("bot_manager", "tasks.march_manager", "tasks.prestige"):
+            holder = sys.modules.get(holder_name)
+            if not holder:
+                continue
+            for attr, val in list(vars(holder).items()):
+                if getattr(val, "__module__", None) == module and hasattr(new_mod, attr):
+                    setattr(holder, attr, getattr(new_mod, attr))
+                    updated.append(f"{holder_name}.{attr}")
+        log.info(f"♻️ [Hot-Reload] تم تحديث {module} | المراجع المحدّثة: {updated}")
+        return {"ok": True, "reloaded": module, "updated_refs": updated}
+    except Exception as e:
+        log.error(f"❌ [Hot-Reload] فشل تحديث {module}: {e}")
+        return {"ok": False, "error": str(e)}
 
 @app.get("/api/errors")
 def get_error_log(lines: int = 100, admin: Dict[str, Any] = Depends(require_admin)):
