@@ -31,6 +31,7 @@ if _ROOT_DIR not in sys.path:
 
 import asyncio
 import copy
+import importlib
 import json
 import logging
 import threading
@@ -89,6 +90,228 @@ from tasks.warrior_exchange import WarriorExchangeTask
 from tasks.elf_boss import ElfBossTask
 from tasks.auction import AuctionTask
 
+
+# ═════════════════════════════════════════════════════════════════════════════
+# التحديث الساخن الآمن للمهام (Safe Zero-Downtime Task Hot-Reload)
+# ═════════════════════════════════════════════════════════════════════════════
+
+_HOT_RELOAD_LOCK = threading.Lock()
+_ORIG_CIRCUIT_BREAKER_ERR = getattr(sys.modules.get("tasks.base_task"), "ConnectionCircuitBreakerError", None)
+_TASKS_DIR = os.path.join(_ROOT_DIR, "tasks")
+
+# خريطة الاعتماديات الفعلية في مشروع العثمانية (ملف الأب -> الملفات المعتمدة عليه)
+_TASK_DEPENDENTS: Dict[str, List[str]] = {
+    "march_capacity": ["abra", "gather", "gather_2", "gold_gather", "monster", "ruins", "stronghold", "march_manager"],
+    "gather":         ["gold_gather", "march_manager", "march_coordinator"],
+    "gather_2":       ["march_manager"],
+    "gather_boost":   ["march_manager", "march_coordinator"],
+    "gold_gather":    ["march_manager", "march_coordinator"],
+    "monster":        ["abra", "stronghold", "march_manager", "march_coordinator"],
+    "abra":           ["march_manager", "march_coordinator"],
+    "ruins":          ["march_manager", "march_coordinator"],
+    "stronghold":     ["march_manager", "march_coordinator"],
+    "transport":      ["march_manager", "march_coordinator"],
+    "train":          ["prestige"],
+    "fortress":       ["prestige"],
+    "watermill":      ["prestige"],
+}
+
+# ترتيب أولوية إعادة التحميل لضمان تحديث الأصول قبل الفروع
+_PRIORITY_ORDER: List[str] = [
+    "base_task", "march_capacity", "gather", "monster", "abra", "stronghold",
+    "gather_2", "gather_boost", "gold_gather", "ruins", "transport",
+    "train", "fortress", "watermill",
+]
+
+# الأسماء المستعارة المستوردة بـ `as` في bot_manager.py لإعادة ربطها بدقة
+_BM_ALIAS_MAP: Dict[str, Tuple[str, str]] = {
+    "WORKSHOP_MATERIALS_MAP": ("tasks.material_workshop", "MATERIALS_MAP"),
+    "DEFAULT_SAVINGS_DAYS":   ("tasks.savings_bank", "DEFAULT_DAYS"),
+}
+
+
+def _resolve_task_stem(raw: str) -> str:
+    s = (raw or "").strip().replace("\\", "/")
+    if s.startswith("tasks/"):
+        s = s[len("tasks/"):]
+    elif s.startswith("tasks."):
+        s = s[len("tasks."):]
+    if s.endswith(".py"):
+        s = s[:-3]
+    if s.lower() == "all":
+        return "all"
+    return s
+
+
+def _collect_all_task_stems(include_exclude_manager: bool = False) -> List[str]:
+    stems: List[str] = []
+    if not os.path.isdir(_TASKS_DIR):
+        return stems
+    for fname in sorted(os.listdir(_TASKS_DIR)):
+        if not fname.endswith(".py") or fname == "__init__.py":
+            continue
+        stem = fname[:-3]
+        if stem == "exclude_manager" and not include_exclude_manager:
+            continue
+        stems.append(stem)
+    return stems
+
+
+def _order_stems_topologically(stems: Set[str]) -> List[str]:
+    ordered: List[str] = []
+    for p in _PRIORITY_ORDER:
+        if p in stems:
+            ordered.append(p)
+    for s in sorted(stems):
+        if s not in ordered:
+            ordered.append(s)
+    return ordered
+
+
+def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
+    """
+    إعادة تحميل ساخنة (Hot-Reload) لملف مهمة واحد أو عدة ملفات مهام (أو الكل)
+    مع تتبع الاعتماديات وفحص الصياغة المسبق والتراجع الذري الآمن عند أي خطأ،
+    دون إيقاف أي قلعة أو قطع أي اتصال TCP حي.
+    """
+    t0 = time.perf_counter()
+    raw_targets = [t for t in (targets or []) if str(t).strip()]
+    normalized = [_resolve_task_stem(str(t)) for t in raw_targets]
+    reload_all = (not normalized) or ("all" in normalized)
+
+    requested_stems: Set[str] = set()
+    if reload_all:
+        requested_stems.update(_collect_all_task_stems(include_exclude_manager=False))
+    else:
+        for stem in normalized:
+            if not stem or "/" in stem or ".." in stem or stem in ("__init__", "exclude_manager"):
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "stage": "validation",
+                    "rolled_back": False,
+                    "error": f"اسم ملف مهمة غير مسموح أو غير صالح: {stem!r}",
+                }
+            file_path = os.path.join(_TASKS_DIR, f"{stem}.py")
+            if not os.path.isfile(file_path):
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "stage": "validation",
+                    "rolled_back": False,
+                    "error": f"ملف المهمة غير موجود على السيرفر: tasks/{stem}.py",
+                }
+            requested_stems.add(stem)
+
+    expanded_stems: Set[str] = set(requested_stems)
+    if "base_task" in expanded_stems:
+        expanded_stems.update(_collect_all_task_stems(include_exclude_manager=False))
+    else:
+        q = list(expanded_stems)
+        while q:
+            cur = q.pop(0)
+            for dep in _TASK_DEPENDENTS.get(cur, []):
+                if dep not in expanded_stems and os.path.isfile(os.path.join(_TASKS_DIR, f"{dep}.py")):
+                    expanded_stems.add(dep)
+                    q.append(dep)
+
+    reload_order = _order_stems_topologically(expanded_stems)
+    auto_expanded = [s for s in reload_order if s not in requested_stems]
+
+    # 1. فحص الصياغة المسبق لجميع الملفات قبل لمس الذاكرة الحية
+    for stem in reload_order:
+        file_path = os.path.join(_TASKS_DIR, f"{stem}.py")
+        try:
+            with open(file_path, "r", encoding="utf-8") as fp:
+                src = fp.read()
+            compile(src, file_path, "exec")
+        except Exception as syn_err:
+            return {
+                "ok": False,
+                "status": "error",
+                "stage": "syntax_check",
+                "rolled_back": False,
+                "failed_module": f"tasks.{stem}",
+                "error": f"خطأ صياغة في tasks/{stem}.py: {syn_err}",
+            }
+
+    # 2. التنفيذ المحمي بقفل مع نسخة احتياطية كاملة للتراجع الذري (Rollback)
+    with _HOT_RELOAD_LOCK:
+        full_names = [f"tasks.{s}" for s in reload_order]
+        full_names_set = set(full_names)
+        old_modules = {fn: sys.modules.get(fn) for fn in full_names}
+        old_tasks_pkg = sys.modules.get("tasks")
+
+        # حفظ لقطة من كل مراجع bot_manager المرتبطة بالوحدات المستهدفة
+        old_globals: Dict[str, Any] = {}
+        for g_name, g_val in list(globals().items()):
+            if getattr(g_val, "__module__", None) in full_names_set:
+                old_globals[g_name] = g_val
+        for alias_name, (mod_name, _) in _BM_ALIAS_MAP.items():
+            if mod_name in full_names_set and alias_name in globals():
+                old_globals[alias_name] = globals()[alias_name]
+
+        try:
+            importlib.invalidate_caches()
+            for stem in reload_order:
+                full_name = f"tasks.{stem}"
+                if full_name in sys.modules:
+                    mod = importlib.reload(sys.modules[full_name])
+                else:
+                    mod = importlib.import_module(full_name)
+
+                # الحفاظ على هوية استثناء قاطع الدائرة لتجنب فشل التقاطه في الخيوط الجارية
+                if stem == "base_task" and _ORIG_CIRCUIT_BREAKER_ERR is not None:
+                    mod.ConnectionCircuitBreakerError = _ORIG_CIRCUIT_BREAKER_ERR
+
+            if "tasks" in sys.modules:
+                tasks_pkg = importlib.reload(sys.modules["tasks"])
+                if _ORIG_CIRCUIT_BREAKER_ERR is not None and hasattr(tasks_pkg, "ConnectionCircuitBreakerError"):
+                    tasks_pkg.ConnectionCircuitBreakerError = _ORIG_CIRCUIT_BREAKER_ERR
+
+            # إعادة ربط المراجع في bot_manager.py
+            updated_refs: List[str] = []
+            for g_name, old_val in old_globals.items():
+                if g_name in _BM_ALIAS_MAP:
+                    m_name, orig_attr = _BM_ALIAS_MAP[g_name]
+                    new_mod = sys.modules.get(m_name)
+                    if new_mod is not None and hasattr(new_mod, orig_attr):
+                        globals()[g_name] = getattr(new_mod, orig_attr)
+                        updated_refs.append(g_name)
+                else:
+                    m_name = getattr(old_val, "__module__", None)
+                    new_mod = sys.modules.get(m_name) if m_name else None
+                    if new_mod is not None and hasattr(new_mod, g_name):
+                        globals()[g_name] = getattr(new_mod, g_name)
+                        updated_refs.append(g_name)
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return {
+                "ok": True,
+                "status": "ok",
+                "reloaded": full_names,
+                "expanded_dependencies": [f"tasks.{s}" for s in auto_expanded],
+                "updated_refs": updated_refs,
+                "duration_ms": elapsed_ms,
+            }
+        except Exception as err:
+            # تراجع ذري كامل لإبقاء السيرفر سليماً 100%
+            for fn, prev_mod in old_modules.items():
+                if prev_mod is not None:
+                    sys.modules[fn] = prev_mod
+                else:
+                    sys.modules.pop(fn, None)
+            if old_tasks_pkg is not None:
+                sys.modules["tasks"] = old_tasks_pkg
+            for g_name, old_val in old_globals.items():
+                globals()[g_name] = old_val
+            return {
+                "ok": False,
+                "status": "error",
+                "stage": "reload",
+                "rolled_back": True,
+                "error": str(err),
+            }
 
 
 # ── إعداد نظام التسجيل (Logging) ───────────────────────────────────
