@@ -50,8 +50,8 @@ NEW_ESCORT_ACTIVITY_ID     = "9001304" # المعرف الرسمي لفعالي�
 MIN_ESCORT_CASTLE_LEVEL    = 12        # مستوى القلعة الأدنى لفتح القافلة (gOpenLv.eventEscort)
 DEFAULT_DAILY_ESCORT_LIMIT = 3         # الحد اليومي الرسمي للقوافل (escort_ts_limite.lua)
 SERVER_TZ_OFFSET_SECONDS   = 3 * 3600  # gCurrentServerTimeZone = 3 (gameDefines_dec.lua:4-5)
-ESCORT_OPEN_HOUR           = 18        # carriage_time.lua: time = {18, 23}
-ESCORT_CLOSE_HOUR          = 23        # carriage_time.lua: time = {18, 23}
+ESCORT_OPEN_HOUR           = 6         # escort_ts_constant.lua: ESCORT_TS_TIME = "06;24" (06:00–24:00 UTC+3)
+ESCORT_CLOSE_HOUR          = 24        # escort_ts_constant.lua: ESCORT_TS_TIME = "06;24" (06:00–24:00 UTC+3)
 
 
 # ════════════════════════════════════════════════════════════════════
