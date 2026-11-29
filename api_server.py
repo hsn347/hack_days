@@ -157,7 +157,29 @@ _deploy_mode: bool = False
 
 # ── التشغيل التدريجي العشوائي (Gradual Start) ────────────────────
 _gradual_cancel = threading.Event()    # إشارة إلغاء التشغيل التدريجي
-_gradual_running: bool = False         # هل تعمل عملية تشغيل تدريجي حالياً؟
+_gradual_running: bool = False   
+
+_gradual_progress: Dict[str, Any] = {
+    "running": False,
+    "total": 0,
+    "started": 0,
+    "skipped": 0,
+}
+
+
+def _get_gradual_progress_snapshot() -> Dict[str, Any]:
+    is_active = bool(_gradual_running)
+    total = int(_gradual_progress.get("total") or 0) if is_active else 0
+    started = int(_gradual_progress.get("started") or 0) if is_active else 0
+    skipped = int(_gradual_progress.get("skipped") or 0) if is_active else 0
+    remaining = max(0, total - started - skipped) if is_active else 0
+    return {
+        "running": is_active,
+        "total": total,
+        "started": started,
+        "skipped": skipped,
+        "remaining": remaining,
+    }      # هل تعمل عملية تشغيل تدريجي حالياً؟
 
 # ══════════════════════════════════════════════════════════════════
 # ══════════════════════════════════════════════════════════════════
@@ -325,11 +347,16 @@ def _get_real_status(castle_id: str) -> str:
                     found_t = th
                     break
             if not found_t:
-                # إذا لم يكن هناك Thread شغال، نفحص هل القلعة مسجلة كحالة خطأ في قاعدة البيانات
+                # إذا لم يكن هناك Thread شغال، نفحص هل القلعة محظورة من اللعبة أو في حالة خطأ
                 try:
                     c_rec = db.get_castle_by_id(matched_cid) or db.get_castle_by_id(castle_id)
-                    if c_rec and (c_rec.get("conn_state") == "error" or c_rec.get("state") == "error"):
-                        return 'error'
+                    if c_rec:
+                        db_conn = str(c_rec.get("conn_state") or "").lower()
+                        db_st = str(c_rec.get("state") or "").lower()
+                        if db_conn in ("sealed", "sealed_banned", "banned") or db_st in ("sealed", "sealed_banned", "banned"):
+                            return 'sealed'
+                        if db_conn == "error" or db_st == "error":
+                            return 'error'
                 except Exception:
                     pass
                 return 'idle'
@@ -338,7 +365,7 @@ def _get_real_status(castle_id: str) -> str:
             _threads[matched_cid] = found_t
 
         conn = _conn_states.get(matched_cid) or _conn_states.get(castle_id, 'connected')
-        if conn in ('disconnected', 'reconnecting', 'waiting', 'idle', 'deploying', 'error'):
+        if conn in ('disconnected', 'reconnecting', 'waiting', 'idle', 'deploying', 'error', 'sealed'):
             return conn
         return 'running'
 
@@ -922,7 +949,13 @@ def _bot_thread(req: StartBotRequest):
                         prev_ev = _conn_states.get(castle_id)
                         _conn_states[castle_id] = ev_state
                     if prev_ev != ev_state:
-                        bs = "idle" if ev_state == "idle" else ("waiting" if ev_state == "waiting" else "running")
+                        bs = (
+                            "idle" if ev_state == "idle"
+                            else "waiting" if ev_state == "waiting"
+                            else "sealed" if ev_state == "sealed"
+                            else "error" if ev_state == "error"
+                            else "running"
+                        )
                         update_castle_status_db(user_id, castle_id, bs, ev_msg or line, ev_state, next_run_time=ev_nr)
             except Exception as ex:
                 log.debug(f"Bot event parse error: {ex}")
@@ -1011,11 +1044,15 @@ def _bot_thread(req: StartBotRequest):
     c_final = db.get_castle_by_id(castle_id, user_id) or {}
     if not c_final:
         return
-    is_already_error = (c_final.get("conn_state") == "error" or c_final.get("state") == "error")
+    _terminal_states = ("error", "sealed", "sealed_banned", "banned")
+    is_already_error = (
+        str(c_final.get("conn_state") or "").lower() in _terminal_states
+        or str(c_final.get("state") or "").lower() in _terminal_states
+    )
 
     if is_already_error:
-        # إذا كانت القلعة توقفت بسبب خطأ صريح (مثل خطأ كلمة المرور)، نحتفظ بالحالة كما هي ولا نمسحها بـ "اكتمل البوت"
-        log.info(f"🛑 [{email}] الاحتفاظ بحالة الخطأ الصريحة في قاعدة البيانات: {c_final.get('conn_message')}")
+        # إذا كانت القلعة توقفت بسبب خطأ صريح أو حظر من اللعبة، نحتفظ بالحالة كما هي ولا نمسحها بـ "اكتمل البوت"
+        log.info(f"🛑 [{email}] الاحتفاظ بالحالة النهائية في قاعدة البيانات ({c_final.get('conn_state')}): {c_final.get('conn_message')}")
     elif was_user_stopped:
         _safe_log_put(log_q, f"[{datetime.now():%H:%M:%S}] ⏹️ تم إيقاف البوت بواسطة المستخدم")
         log.info(f"⏹️ [{email}] إيقاف يدوي")
@@ -1166,6 +1203,21 @@ def get_user_subscription(current_user: Dict[str, Any] = Depends(get_current_use
 
 # ── 🏰 Castle Endpoints ───────────────────────────────────────────
 
+def _is_password_error_record(c: Dict[str, Any]) -> bool:
+    st = str(c.get("state") or "").lower()
+    cs = str(c.get("conn_state") or "").lower()
+    if st != "error" and cs != "error":
+        return False
+    msg = str(c.get("conn_message") or "")
+    low = msg.lower()
+    return (
+        "كلمة المرور" in msg
+        or "كلمة السر" in msg
+        or "البريد الإلكتروني غير مسجل" in msg
+        or "password" in low
+    )
+
+
 @app.get("/api/castles")
 def list_castles(
     user_id: Optional[str] = Query(None),
@@ -1189,7 +1241,15 @@ def list_castles(
     for c in castles:
         cid = c.get("castle_id", "")
         real_st = _get_real_status(cid)
-        if real_st == "error" or c.get("conn_state") == "error" or c.get("state") == "error":
+        _st_vals = (
+            str(real_st or "").lower(),
+            str(c.get("conn_state") or "").lower(),
+            str(c.get("state") or "").lower(),
+        )
+        if any(v in ("sealed", "sealed_banned", "banned") for v in _st_vals):
+            c["state"] = "sealed"
+            c["conn_state"] = "sealed"
+        elif "error" in _st_vals:
             c["state"] = "error"
             c["conn_state"] = "error"
         else:
@@ -1199,6 +1259,7 @@ def list_castles(
                 c["conn_message"] = "البوت يعمل الآن..."
             elif real_st == "idle" and c.get("conn_message") in ("running", "connected", "waiting", "reconnecting"):
                 c["conn_message"] = "جاهز للتشغيل"
+        c["is_password_error"] = _is_password_error_record(c)
 
     return {"castles": castles}
 
@@ -1222,6 +1283,7 @@ def get_castle_details(castle_id: str, current_user: Dict[str, Any] = Depends(ge
         c["conn_state"] = real_st
         if real_st == "idle" and c.get("conn_message") in ("running", "connected", "waiting", "reconnecting"):
             c["conn_message"] = "جاهز للتشغيل"
+    c["is_password_error"] = _is_password_error_record(c)
 
     return {"castle": c}
 
@@ -1441,8 +1503,21 @@ def update_castle_creds(castle_id: str, req: CastleCredentialsUpdateRequest, cur
     if not ok:
         raise HTTPException(status_code=500, detail="تعذر تحديث بيانات تسجيل الدخول للقلعة")
 
-    return {"status": "success", "message": "تم تحديث بيانات القلعة بنجاح"}
+    # مسح خطأ كلمة المرور السابق وإعادة القلعة إلى حالة جاهز للتشغيل فوراً
+    try:
+        from core.session_manager import SessionManager
+        SessionManager.clear_last_error(clean_email)
+        if c.get("email") and str(c.get("email")).strip().lower() != clean_email:
+            SessionManager.clear_last_error(str(c.get("email")))
+    except Exception:
+        pass
 
+    if str(c.get("conn_state") or "").lower() == "error" or str(c.get("state") or "").lower() == "error":
+        owner_uid = str(c.get("user_id") or uid)
+        update_castle_status_db(owner_uid, castle_id, "idle", "جاهز للتشغيل", conn_state="idle")
+        _notify_user_status_change(owner_uid, castle_id)
+
+    return {"status": "success", "message": "تم تحديث بيانات القلعة بنجاح"}
 
 @app.post("/api/castles/{castle_id}/toggle-active")
 def toggle_castle_active_endpoint(castle_id: str, req: CastleToggleActiveRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
@@ -1588,6 +1663,227 @@ def get_admin_dashboard_stats(admin: Dict[str, Any] = Depends(require_admin)):
                         active_cids.add(cm["castle_id"])
         stats["activeBots"] = len(active_cids)
     return stats
+
+
+def _normalize_live_category(raw_cat: str) -> str:
+    c = str(raw_cat or "").strip().lower()
+    if c in ("running", "connected"):
+        return "running"
+    if c in ("waiting", "waiting_next_cycle"):
+        return "waiting"
+    if c in ("other_login", "other_device_login", "disconnected"):
+        return "other_login"
+    if c in ("reconnecting", "waiting_relogin"):
+        return "reconnecting"
+    if c == "starting":
+        return "starting"
+    return "running"
+
+
+def _build_admin_live_bots_payload() -> Dict[str, Any]:
+    """بناء لقطة العمليات الحية من الذاكرة بنفس بنية انتقام."""
+    bots: List[Dict[str, Any]] = []
+    active_cids: Set[str] = set()
+    now = time.time()
+
+    all_castles = db.get_all_castles()
+    by_cid = {str(c.get("castle_id") or ""): c for c in all_castles}
+    users_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _get_owner(uid: str) -> Dict[str, Any]:
+        if not uid:
+            return {}
+        if uid not in users_cache:
+            users_cache[uid] = db.get_user(uid) or {}
+        return users_cache[uid]
+
+    with _lock:
+        items = list(_threads.items())
+
+    for cid, th in items:
+        if not th.is_alive() or cid in _deleted_castles:
+            continue
+        stop_ev = _stop_events.get(cid)
+        if cid in _user_stopped or (stop_ev and stop_ev.is_set()):
+            continue
+
+        mgr = _bot_managers.get(cid)
+        email = _castle_emails.get(cid, "")
+        uid = _castle_users.get(cid, "")
+        c_row = by_cid.get(cid) or {}
+        owner = _get_owner(uid or str(c_row.get("user_id") or ""))
+
+        if mgr and hasattr(mgr, "get_live_info"):
+            try:
+                info = dict(mgr.get_live_info())
+            except Exception:
+                info = {}
+            if info.get("is_stalled") or info.get("is_stopped"):
+                continue
+        else:
+            info = {
+                "state": "starting",
+                "live_category": "starting",
+                "status_message": "جاري بدء التشغيل...",
+                "iteration": 0,
+                "loop_interval_minutes": int(c_row.get("loop_interval") or 40),
+                "next_run_time": None,
+                "reconnect_attempt": 0,
+                "max_reconnect_attempts": 2,
+                "last_kick_reason": "",
+                "uptime_seconds": 0,
+                "is_connection_alive": False,
+                "is_stopped": False,
+                "start_time": now,
+            }
+
+        cat = _normalize_live_category(info.get("live_category") or info.get("state") or "running")
+        raw_email = info.get("email") or email or c_row.get("email") or cid
+        real_ip = "direct"
+        real_ip_type = "direct"
+        is_proxied = False
+        try:
+            from proxy import get_proxy_ip_for_email, is_proxy_enabled, get_server_public_ip
+            if is_proxy_enabled():
+                resolved_ip = get_proxy_ip_for_email(raw_email) or "direct"
+                real_ip = resolved_ip
+                is_proxied = (resolved_ip != "direct")
+                real_ip_type = "socks5" if is_proxied else "direct"
+            else:
+                real_ip = get_server_public_ip() or "direct"
+        except Exception:
+            pass
+
+        info.update({
+            "castle_id": cid,
+            "email": raw_email,
+            "castle_name": c_row.get("castle_name") or "",
+            "lord_name": c_row.get("lord_name") or "",
+            "server_id": c_row.get("server_id") or None,
+            "user_id": uid or str(c_row.get("user_id") or ""),
+            "user_email": owner.get("email") or "",
+            "owner_name": owner.get("username") or "",
+            "thread_id": th.ident,
+            "thread_name": th.name,
+            "thread_alive": True,
+            "live_category": cat,
+            "max_reconnect_attempts": info.get("max_reconnect_attempts") or 2,
+            "real_ip": real_ip,
+            "proxy_ip": real_ip,
+            "real_ip_type": real_ip_type,
+            "is_proxied": is_proxied,
+        })
+        bots.append(info)
+        active_cids.add(cid)
+
+    summary = {
+        "total_active": len(bots),
+        "running": sum(1 for p in bots if p.get("live_category") == "running"),
+        "waiting": sum(1 for p in bots if p.get("live_category") == "waiting"),
+        "other_login": sum(1 for p in bots if p.get("live_category") == "other_login"),
+        "reconnecting": sum(1 for p in bots if p.get("live_category") == "reconnecting"),
+        "starting": sum(1 for p in bots if p.get("live_category") == "starting"),
+    }
+
+    try:
+        eligible_idle_count = sum(
+            1 for c in _collect_eligible_castles()
+            if c.get("castle_id") not in active_cids and not _is_running(c.get("castle_id", ""))
+        )
+    except Exception:
+        eligible_idle_count = 0
+
+    return {
+        "status": "ok",
+        "source": "live_memory",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "summary": summary,
+        "processes": bots,
+        "count": len(bots),
+        "eligible_idle_count": eligible_idle_count,
+        "gradual_startup": _get_gradual_progress_snapshot(),
+    }
+
+
+def _live_bots_diff_signature(payload: Dict[str, Any]) -> str:
+    procs_sig = [
+        (
+            p.get("castle_id"), p.get("email"), p.get("state"),
+            p.get("live_category"), p.get("status_message"),
+            p.get("iteration"), p.get("next_run_time"),
+            p.get("reconnect_attempt"), p.get("last_kick_reason"),
+            p.get("real_ip"), p.get("lord_name"), p.get("castle_name"),
+            p.get("user_email"),
+        )
+        for p in (payload.get("processes") or [])
+    ]
+    return json.dumps(
+        {
+            "summary": payload.get("summary"),
+            "eligible_idle_count": payload.get("eligible_idle_count"),
+            "gradual_startup": payload.get("gradual_startup"),
+            "procs": procs_sig,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
+@app.get("/api/admin/live-bots")
+@app.get("/api/admin/live-processes")
+def admin_live_bots(admin: Dict[str, Any] = Depends(require_super_admin)):
+    return _build_admin_live_bots_payload()
+
+
+@app.post("/api/admin/live-bots/start-eligible")
+@app.post("/api/admin/live-processes/start-eligible")
+def admin_start_eligible_gradual(admin: Dict[str, Any] = Depends(require_super_admin)):
+    global _gradual_running, _deploy_mode
+    if _gradual_running:
+        return {
+            "status": "already_running",
+            "gradual_startup": _get_gradual_progress_snapshot(),
+            "message": "عملية تشغيل تدريجي جارية بالفعل",
+        }
+    eligible_idle = [
+        c for c in _collect_eligible_castles()
+        if not _is_running(c.get("castle_id", ""))
+    ]
+    if not eligible_idle:
+        return {
+            "status": "empty",
+            "total": 0,
+            "gradual_startup": _get_gradual_progress_snapshot(),
+            "message": "لا توجد قلاع مؤهلة متوقفة للتشغيل حالياً",
+        }
+    _gradual_running = True
+    _deploy_mode = True
+    _gradual_cancel.clear()
+    shuffled = _interleave_shuffle(eligible_idle)
+    _gradual_progress.update({"running": True, "total": len(shuffled), "started": 0, "skipped": 0})
+    threading.Thread(target=_gradual_start_worker, args=(shuffled,), daemon=True, name="admin-gradual-start-eligible").start()
+    return {
+        "status": "started",
+        "total": len(shuffled),
+        "gradual_startup": _get_gradual_progress_snapshot(),
+        "message": f"بدأ التشغيل التدريجي لـ {len(shuffled)} قلعة جاهزة",
+    }
+
+
+@app.post("/api/admin/live-bots/cancel-gradual")
+@app.post("/api/admin/live-processes/cancel-gradual")
+def admin_cancel_gradual_start(admin: Dict[str, Any] = Depends(require_super_admin)):
+    global _gradual_running, _deploy_mode
+    _gradual_cancel.set()
+    _gradual_running = False
+    _deploy_mode = False
+    _gradual_progress.update({"running": False, "total": 0, "started": 0, "skipped": 0})
+    return {"status": "cancelled", "gradual_startup": _get_gradual_progress_snapshot()}
+
+
+@app.post("/api/bots/stop-all")
+def admin_stop_all_bots(admin: Dict[str, Any] = Depends(require_super_admin)):
+    return stop_all_bots()
 
 
 @app.get("/api/admin/live-processes")
@@ -2109,6 +2405,7 @@ def get_admin_users_castles(admin: Dict[str, Any] = Depends(require_super_admin)
                 c["conn_message"] = "البوت يعمل الآن..."
             elif real_st == "idle" and c.get("conn_message") in ("running", "connected", "waiting", "reconnecting"):
                 c["conn_message"] = "جاهز للتشغيل"
+        c["is_password_error"] = _is_password_error_record(c)
 
         if uid:
             if uid not in castles_by_user:
@@ -2243,6 +2540,7 @@ def get_admin_user_castles(uid: str, admin: Dict[str, Any] = Depends(require_adm
                 c["conn_message"] = "البوت يعمل الآن..."
             elif real_st == "idle" and c.get("conn_message") in ("running", "connected", "waiting", "reconnecting"):
                 c["conn_message"] = "جاهز للتشغيل"
+        c["is_password_error"] = _is_password_error_record(c)
     return {"status": "success", "user_id": uid, "castles": castles}
 
 
@@ -2794,7 +3092,7 @@ def _collect_eligible_castles() -> list:
                 continue
             c_st = str(c.get("state", "")).lower()
             conn_st = str(c.get("conn_state", "")).lower()
-            if "banned" in conn_st or "banned" in c_st or conn_st == "error":
+            if "banned" in conn_st or "banned" in c_st or "sealed" in conn_st or "sealed" in c_st or conn_st == "error":
                 continue
             raw_config = c.get("config", {})
             if isinstance(raw_config, str):
@@ -2850,6 +3148,7 @@ def _gradual_start_worker(castles: list):
     skipped = 0
     try:
         total = len(castles)
+        _gradual_progress.update({"running": True, "total": total, "started": 0, "skipped": 0})
         for i, c in enumerate(castles):
             if _gradual_cancel.is_set():
                 log.info(f"🛑 [Gradual] تم إلغاء التشغيل التدريجي بعد {started} حساب (من أصل {total})")
@@ -2860,6 +3159,7 @@ def _gradual_start_worker(castles: list):
 
             if _is_running(cid):
                 skipped += 1
+                _gradual_progress["skipped"] = skipped
                 continue
 
             with _lock:
@@ -2882,10 +3182,14 @@ def _gradual_start_worker(castles: list):
                 ok = _start_bot_internal(req_obj)
                 if ok:
                     started += 1
+                    _gradual_progress["started"] = started
                     log.info(f"✅ [Gradual] ({started}/{total}) بدأ: {c.get('email', cid[:8])}")
                 else:
                     skipped += 1
+                    _gradual_progress["skipped"] = skipped
             except Exception as ex:
+                skipped += 1
+                _gradual_progress["skipped"] = skipped
                 log.warning(f"⚠️ [Gradual] فشل {cid}: {ex}")
 
             # انتظار عشوائي 5-10 ثوانٍ قبل الحساب التالي
@@ -2899,6 +3203,7 @@ def _gradual_start_worker(castles: list):
 
         log.info(f"🎉 [Gradual] اكتمل: {started} بوت شُغِّل، {skipped} تم تخطيه، من أصل {total}")
     finally:
+        _gradual_progress.update({"running": False, "total": 0, "started": 0, "skipped": 0})
         # ضمان فتح القفل وتصفير الحالة دائماً
         _gradual_running = False
         _deploy_mode = False
@@ -2975,7 +3280,8 @@ def stop_all_bots():
                 UPDATE castle_states
                 SET state = 'idle', conn_state = 'idle',
                     conn_message = 'تم إيقاف البوت بواسطة المشرف'
-                WHERE conn_state NOT IN ('sealed_banned', 'banned') AND state NOT IN ('banned')
+                WHERE COALESCE(lower(conn_state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
+                  AND COALESCE(lower(state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
             """)
             conn.commit()
     except Exception as ex:
@@ -3474,6 +3780,81 @@ class ReloadTasksPayload(BaseModel):
     modules: Optional[List[str]] = None
 
 
+def _extract_seal_details(
+    status_message: Optional[str],
+    seal_type: Optional[int] = None,
+    seal_reason: Optional[str] = None,
+) -> tuple[Optional[int], str]:
+    """استخراج نوع الحظر وسببه الصافي من رسالة الحالة."""
+    raw_msg = str(status_message or "").strip()
+    clean_reason = str(seal_reason or "").strip()
+    if not clean_reason and raw_msg:
+        clean_reason = raw_msg
+        for prefix in (
+            "❌ [حساب محظور] الحساب مجمد أو محظور من إدارة اللعبة:",
+            "❌ [حساب محظور]",
+        ):
+            if clean_reason.startswith(prefix):
+                clean_reason = clean_reason[len(prefix):].strip()
+                break
+
+    inferred_type = seal_type
+    if inferred_type is None and (clean_reason or raw_msg):
+        txt = f"{clean_reason} {raw_msg}"
+        if "بيع أو نقل" in txt or "Sell Resource" in txt:
+            inferred_type = 1
+        elif "حسابات متعددة" in txt or "Too Many Accounts" in txt:
+            inferred_type = 2
+    return inferred_type, clean_reason
+
+
+@app.get("/api/admin/banned-castles")
+def admin_banned_castles(admin: Dict[str, Any] = Depends(require_super_admin)):
+    """القلاع المحظورة من إدارة اللعبة مع السبب وبيانات المالك (للمشرف الأعلى فقط)."""
+    items: List[Dict[str, Any]] = []
+    for c in db.get_banned_castles():
+        game_email = c.get("email") or ""
+        s_type, s_reason = _extract_seal_details(c.get("conn_message"))
+        items.append({
+            "castle_id": c.get("castle_id"),
+            "game_email": game_email,
+            "castle_name": c.get("castle_name") or "",
+            "lord_name": c.get("lord_name") or "",
+            "castle_level": c.get("castle_level"),
+            "power": c.get("lord_power"),
+            "server_id": c.get("server_id") or "",
+            "alliance_name": c.get("alliance_name") or "",
+            "is_active": c.get("is_active", True),
+            "state": c.get("state") or "",
+            "conn_state": c.get("conn_state") or "",
+            "seal_type": s_type,
+            "seal_reason": s_reason,
+            "status_message": c.get("conn_message") or "",
+            "banned_at": c.get("last_updated") or c.get("created_at") or "",
+            "created_at": c.get("created_at") or "",
+            "proxy_index": c.get("proxy_index"),
+            "owner": {
+                "uid": c.get("user_id") or "",
+                "email": c.get("owner_email") or "",
+                "username": c.get("owner_username") or "",
+                "phone": c.get("owner_phone") or "",
+                "tenant_domain": c.get("owner_tenant") or "",
+                "is_banned": bool(c.get("owner_banned")),
+                "subscription_end": c.get("owner_subscription_end") or "",
+            },
+        })
+    return {"status": "ok", "total": len(items), "items": items}
+
+
+@app.get("/api/admin/audit-logs")
+def admin_audit_logs(
+    limit: int = Query(100, ge=1, le=500),
+    admin: Dict[str, Any] = Depends(require_super_admin),
+):
+    """جلب سجل تدقيق عمليات الاشتراكات وإجراءات الإدارة (للمشرف الأعلى فقط)."""
+    return {"status": "ok", "logs": db.get_subscription_audit_logs(limit=limit)}
+
+
 @app.post("/api/admin/reload-task", dependencies=[Depends(verify_internal_access)])
 @app.post("/api/internal/reload-tasks", dependencies=[Depends(verify_internal_access)])
 def reload_task_module(
@@ -3735,6 +4116,50 @@ async def ws_user_status(websocket: WebSocket, user_id: str):
         if not disconnect_task.done():
             disconnect_task.cancel()
 
+@app.websocket("/ws/admin/live-processes")
+@app.websocket("/ws/admin/live-bots")
+async def ws_admin_live_processes(websocket: WebSocket):
+    token = websocket.query_params.get("token", "").strip()
+    if not token:
+        await websocket.close(code=1008)
+        return
+    try:
+        _ensure_firebase()
+        from firebase_admin import auth as fb_auth
+        decoded = fb_auth.verify_id_token(token)
+        if not is_super_admin(str(decoded.get("email", ""))):
+            await websocket.close(code=1008)
+            return
+    except Exception:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    last_sig: Optional[str] = None
+    idle_ticks = 0
+    force_refresh = True
+    try:
+        while True:
+            payload = _build_admin_live_bots_payload()
+            sig = _live_bots_diff_signature(payload)
+            if force_refresh or sig != last_sig:
+                await websocket.send_text(json.dumps({"type": "snapshot", **payload}, ensure_ascii=False))
+                last_sig = sig
+                idle_ticks = 0
+                force_refresh = False
+            else:
+                idle_ticks += 1
+                if idle_ticks >= 16:
+                    await websocket.send_text('{"type":"ping"}')
+                    idle_ticks = 0
+            try:
+                msg = await asyncio.wait_for(websocket.receive_text(), timeout=1.5)
+                if msg and msg.strip().lower() == "refresh":
+                    force_refresh = True
+            except asyncio.TimeoutError:
+                pass
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        pass
 
 def _handle_auto_resume():
     """استئناف تشغيل البوتات التي كانت شغالة قبل إعادة تشغيل السيرفر تلقائياً وبدون أي وميض أو تأخير في الواجهة."""
@@ -3869,8 +4294,9 @@ def on_startup():
 
 def main():
     parser = argparse.ArgumentParser(description="Empire Bot API Server (SQLite Powered)")
+    default_port = int(os.environ.get("PORT", 8765 if sys.platform == "win32" else 8000))
     parser.add_argument("--host",   default="0.0.0.0",  help="عنوان الاستماع [0.0.0.0]")
-    parser.add_argument("--port",   type=int, default=8000, help="المنفذ [8000]")
+    parser.add_argument("--port",   type=int, default=default_port, help=f"المنفذ [{default_port}]")
     parser.add_argument("--reload", action="store_true", help="إعادة تحميل تلقائي عند التعديل (تطوير)")
     args = parser.parse_args()
 

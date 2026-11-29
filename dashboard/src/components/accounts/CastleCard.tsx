@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import {
   ChevronDown, ChevronUp, Play, Square, Trash2, Edit2, Clock,
   Zap, Globe, MapPin, Crown, Activity, Lock, ShieldAlert, AlertTriangle,
-  Sparkles, Loader2
+  Sparkles, Loader2, Ban, KeyRound
 } from 'lucide-react'
 import { motion } from 'framer-motion'
 import { clsx } from 'clsx'
@@ -15,6 +15,7 @@ import { ConfirmPresetModal } from './ConfirmPresetModal'
 import { Castle, BotState, FIXED_PRESET_CONFIG } from '../../types'
 import { useBotControl, useRealBotStatus, useUpdateCastleConfig } from '../../hooks/useCastles'
 import { useAuth } from '../../hooks/useAuth'
+import { localizeApiError, localizeCastleSealReason } from '../../lib/localize'
 
 export interface CastleCardProps {
   castle: Castle
@@ -107,16 +108,34 @@ export function CastleCard({
   const isDeploying      = effectiveStatus === 'deploying'
   const isStoppingActive = isStopping || effectiveStatus === 'stopping'
   const isStartingActive = isStarting || effectiveStatus === 'starting'
-  const isError          = !isDeploying && !isStoppingActive && !isStartingActive && (
+  const sealedValues = ['sealed', 'sealed_banned', 'banned']
+  const isSealed         = !isDeploying && !isStoppingActive && !isStartingActive && (
+    sealedValues.includes(String(effectiveStatus || '').toLowerCase()) ||
+    sealedValues.includes(String(bot?.conn_state || '').toLowerCase()) ||
+    sealedValues.includes(String(bot?.state || '').toLowerCase())
+  )
+  const sealReasonText   = isSealed
+    ? localizeCastleSealReason(null, bot?.conn_message || bot?.last_error, t)
+    : ''
+  const isError          = !isDeploying && !isStoppingActive && !isStartingActive && !isSealed && (
     effectiveStatus === 'error' ||
     bot?.conn_state === 'error' ||
     bot?.state === 'error'
   )
-  const isDisconnected   = !isDeploying && !isStoppingActive && !isStartingActive && !isError && effectiveStatus === 'disconnected'
-  const isReconnecting   = !isDeploying && !isStoppingActive && !isStartingActive && !isError && effectiveStatus === 'reconnecting'
-  const isWaitingCycle   = !isDeploying && !isStoppingActive && !isStartingActive && !isError && effectiveStatus === 'waiting'
-  const isRunningNow     = !isDeploying && !isStoppingActive && !isStartingActive && !isError && (effectiveStatus === 'connected' || effectiveStatus === 'running')
-  const isBotActive      = !isError && !isStoppingActive && (isRunningNow || isWaitingCycle || isDisconnected || isReconnecting)
+  const errMsgLower      = String(bot?.conn_message || bot?.last_error || '').toLowerCase()
+  const isPasswordError  = isError && (
+    Boolean((castle as any)?.is_password_error) ||
+    Boolean((bot as any)?.is_password_error) ||
+    errMsgLower.includes('كلمة المرور') ||
+    errMsgLower.includes('كلمة السر') ||
+    errMsgLower.includes('البريد الإلكتروني غير مسجل') ||
+    errMsgLower.includes('password')
+  )
+  const isDisconnected   = !isDeploying && !isStoppingActive && !isStartingActive && !isError && !isSealed && effectiveStatus === 'disconnected'
+  const isReconnecting   = !isDeploying && !isStoppingActive && !isStartingActive && !isError && !isSealed && effectiveStatus === 'reconnecting'
+  const isWaitingCycle   = !isDeploying && !isStoppingActive && !isStartingActive && !isError && !isSealed && effectiveStatus === 'waiting'
+  const isRunningNow     = !isDeploying && !isStoppingActive && !isStartingActive && !isError && !isSealed && (effectiveStatus === 'connected' || effectiveStatus === 'running')
+  const isBotActive      = !isError && !isSealed && !isStoppingActive && (isRunningNow || isWaitingCycle || isDisconnected || isReconnecting)
 
   // مؤقت لتحديث العد التنازلي للدورة تلقائياً كل 30 ثانية
   const [nowTick, setNowTick] = useState(Date.now())
@@ -184,6 +203,11 @@ export function CastleCard({
       toast.error(t('accounts.expiredToast'))
       return
     }
+    if (isPasswordError) {
+      if (onEdit) onEdit(castle)
+      else toast.error(t('accounts.passwordErrorToast', 'كلمة المرور غير صحيحة — يرجى تعديلها أولاً'))
+      return
+    }
     if (isBotActive) {
       setShowStopModal(true)
     } else {
@@ -229,7 +253,7 @@ export function CastleCard({
           ? 'castle-card-locked dark:bg-gray-900 border-rose-500/40'
           : isDeploying
           ? 'castle-card-deploying dark:bg-gray-900 border-amber-500/50 ring-1 ring-amber-500/20'
-          : isError
+          : isError || isSealed
           ? 'castle-card-error dark:bg-gray-900 border-rose-500/50 ring-1 ring-rose-500/20'
           : isRunningNow
           ? 'castle-card-running dark:bg-gray-900 border-emerald-500/50 ring-1 ring-emerald-500/20'
@@ -265,7 +289,7 @@ export function CastleCard({
                 'flex justify-center items-center rounded-2xl w-11 sm:w-12 h-11 sm:h-12 overflow-hidden font-black text-base transition-all duration-300 castle-avatar',
                 isDeploying
                   ? 'avatar-deploying bg-gradient-to-br from-amber-500/25 via-amber-600/35 to-orange-500/25 border-2 border-amber-400/60 text-amber-800 dark:text-amber-300'
-                  : isError
+                  : isError || isSealed
                   ? 'avatar-error bg-gradient-to-br from-rose-500/25 via-rose-600/35 to-red-500/25 border-2 border-rose-400/60 text-rose-300 shadow-[0_0_15px_rgba(244,63,94,0.3)]'
                   : isRunningNow
                   ? 'avatar-running bg-gradient-to-br from-emerald-500/25 via-emerald-600/35 to-teal-500/25 border-2 border-emerald-400/60 text-emerald-300 shadow-[0_0_20px_rgba(16,185,129,0.4)]'
@@ -327,10 +351,27 @@ export function CastleCard({
                   <AlertTriangle size={12} className="text-rose-400" />
                   <span>{t('status.stoppedExpired')}</span>
                 </span>
+              ) : isSealed ? (
+                <span
+                  className="flex items-center gap-1.5 bg-rose-500/20 px-2 sm:px-2.5 py-0.5 border border-rose-500/50 rounded-full font-bold text-[10px] text-rose-700 dark:text-rose-300 sm:text-xs castle-status-badge status-badge-sealed"
+                  title={sealReasonText}
+                >
+                  <ShieldAlert size={12} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                  <span>{t('status.castleSealed', 'محظور من اللعبة')}</span>
+                </span>
               ) : isError ? (
-                <span className="flex items-center gap-1.5 bg-rose-500/20 shadow-[0_0_12px_rgba(244,63,94,0.3)] px-2.5 py-0.5 border border-rose-500/50 rounded-full font-bold text-[10px] text-rose-300 sm:text-xs animate-pulse castle-status-badge status-badge-error">
-                  <span className="bg-rose-400 rounded-full w-1.5 h-1.5" />
-                  <span>{bot?.conn_message ? t('status.authError', 'خطأ في المصادقة') : t('status.error', 'خطأ')}</span>
+                <span className="flex items-center gap-1.5 bg-rose-500/20 shadow-[0_0_12px_rgba(244,63,94,0.3)] px-2.5 py-0.5 border border-rose-500/50 rounded-full font-bold text-[10px] text-rose-700 dark:text-rose-300 sm:text-xs castle-status-badge status-badge-error">
+                  {isPasswordError ? (
+                    <>
+                      <KeyRound size={12} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                      <span>{t('status.passwordError', 'كلمة المرور خاطئة')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="bg-rose-500 dark:bg-rose-400 rounded-full w-1.5 h-1.5 animate-pulse" />
+                      <span>{t('status.error', 'خطأ في الاتصال')}</span>
+                    </>
+                  )}
                 </span>
               ) : isPending || effectiveStatus === 'pending' ? (
                 <span className="flex items-center gap-1 bg-amber-500/15 px-2 py-0.5 border border-amber-500/30 rounded-full font-semibold text-[10px] text-amber-400 sm:text-xs castle-status-badge status-badge-pending">
@@ -389,15 +430,29 @@ export function CastleCard({
               {castle.email}
             </div>
 
-            {/* Error Alert Strip */}
-            {isError && (
-              <div className="flex items-center gap-1.5 bg-rose-500/15 mt-1.5 px-2.5 py-1 border border-rose-500/35 rounded-lg font-semibold text-[11px] text-rose-200 animate-pulse">
-                <AlertTriangle size={13} className="text-rose-400 shrink-0" />
-                <span className="truncate" title={bot?.conn_message || bot?.last_error || t('accounts.authFixPrompt', 'خطأ في البريد أو كلمة المرور — اضغط ✏️ للتعديل')}>
-                  {bot?.conn_message || bot?.last_error || t('accounts.authFixPrompt', 'خطأ في البريد أو كلمة المرور — اضغط ✏️ للتعديل')}
-                </span>
+            {/* Sealed / Game-Banned Reason Strip */}
+            {isSealed && sealReasonText && (
+              <div
+                className="inline-flex items-center gap-1.5 bg-rose-500/10 mt-1.5 sm:mt-2 px-2.5 py-1 border border-rose-500/30 rounded-lg max-w-full font-semibold text-[11px] text-rose-700 dark:text-rose-300 sm:text-xs castle-seal-reason"
+                title={sealReasonText}
+              >
+                <Ban size={12} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                <span className="truncate">{sealReasonText}</span>
               </div>
             )}
+
+            {/* Error Alert Strip */}
+            {isError && (() => {
+              const errorStripText = localizeApiError(bot?.conn_message || bot?.last_error, t) || t('accounts.authFixPrompt', 'خطأ في البريد أو كلمة المرور — اضغط ✏️ للتعديل')
+              return (
+                <div className="flex items-center gap-1.5 bg-rose-50 dark:bg-rose-500/15 mt-1.5 px-2.5 py-1 border border-rose-300 dark:border-rose-500/35 rounded-lg font-semibold text-[11px] text-rose-700 dark:text-rose-200">
+                  <AlertTriangle size={13} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                  <span className="truncate" title={errorStripText}>
+                    {errorStripText}
+                  </span>
+                </div>
+              )
+            })()}
 
             {/* Row 3: Meta Stat Badges */}
             <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
@@ -483,6 +538,16 @@ export function CastleCard({
               <Clock size={13} />
               {t('status.pending')}
             </span>
+          ) : isPasswordError ? (
+            <button
+              type="button"
+              onClick={handleToggleClick}
+              title={t('accounts.passwordErrorTooltip', 'كلمة المرور غير صحيحة — اضغط للتعديل')}
+              className="flex sm:flex-initial flex-1 justify-center items-center gap-1.5 bg-rose-500/15 hover:bg-rose-500/25 px-3.5 py-2 sm:py-1.5 border border-rose-500/40 rounded-xl sm:rounded-lg font-bold text-rose-700 dark:text-rose-300 text-xs transition-all duration-200 cursor-pointer select-none castle-btn-toggle"
+            >
+              <KeyRound size={13} className="text-rose-600 dark:text-rose-400" />
+              <span>{t('accounts.editPasswordBtn', 'تعديل كلمة السر')}</span>
+            </button>
           ) : (
             <button
               onClick={handleToggleClick}
@@ -586,13 +651,6 @@ export function CastleCard({
         className="bg-white/[0.01] px-4 sm:px-5 pt-3 pb-3.5 border-white/8 border-t select-none castle-resources-row"
       >
         <ResourceBar resources={resources} />
-        {bot.last_error && (
-          <div className="flex items-center gap-2 mt-2 text-rose-400 text-xs">
-            <span className="max-w-full truncate" title={bot.last_error}>
-              ⚠ {bot.last_error}
-            </span>
-          </div>
-        )}
       </div>
 
       {/* ── Expanded Task Settings Accordion (Instant & Fast) ── */}

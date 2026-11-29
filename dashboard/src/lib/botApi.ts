@@ -549,6 +549,34 @@ export async function stopBot(castleId: string, options?: RequestOptions): Promi
   return res.json()
 }
 
+
+export async function stopAllBotsAdmin(): Promise<{ status: string }> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/bots/stop-all`, {
+    method:  'POST',
+    headers: authHeaders,
+  })
+  if (!res.ok) {
+    const err = await res.text()
+    throw new Error(parseAndLocalizeApiError(err))
+  }
+  return res.json()
+}
+
+export async function getWsAuthQuery(): Promise<string> {
+  try {
+    if (typeof (auth as any).authStateReady === 'function') {
+      await (auth as any).authStateReady()
+    }
+    const user = auth.currentUser
+    if (user) {
+      const token = await user.getIdToken()
+      return `?token=${encodeURIComponent(token)}`
+    }
+  } catch {}
+  return ''
+}
+
 export async function stopUserBots(userId: string, options?: RequestOptions): Promise<{ status: string; stopped_count: number }> {
   const authHeaders = await getAuthHeader()
   const res = await fetch(`${getApiBaseUrl()}/api/bot/stop-user/${userId}`, {
@@ -750,51 +778,64 @@ export interface LiveProcessesResponse {
   summary: {
     total_active: number
     running: number
-    waiting_next_cycle: number
-    other_device_login: number
+    waiting: number
+    other_login: number
     reconnecting: number
-    waiting_relogin: number
     starting: number
-    stalled?: number
-    stalled_count?: number
-    waiting?: number
-    other_login?: number
-    Running?: number
-    'Waiting for Next Cycle'?: number
-    'Other Device Login'?: number
-    Reconnecting?: number
-    'Waiting for Re-login'?: number
-    Starting?: number
   }
   processes: LiveProcessInfo[]
-  stalled_processes?: LiveProcessInfo[]
+  eligible_idle_count?: number
+  gradual_startup?: GradualStartupStatus
 }
 
-export interface LiveProcessesQueryParams extends RequestOptions {
-  page?: number
-  page_size?: number
-  search?: string
-  status?: string
+export interface GradualStartupStatus {
+  running: boolean
+  total: number
+  started: number
+  skipped: number
+  remaining: number
 }
 
-export async function getAdminLiveProcesses(
-  params?: LiveProcessesQueryParams,
-  options?: RequestOptions
-): Promise<LiveProcessesResponse> {
+export async function getAdminLiveProcesses(): Promise<LiveProcessesResponse> {
   const authHeaders = await getAuthHeader()
-  const q = new URLSearchParams()
-  if (params?.page) q.set('page', String(params.page))
-  if (params?.page_size) q.set('page_size', String(params.page_size))
-  if (params?.search && params.search.trim()) q.set('search', params.search.trim())
-  if (params?.status && params.status !== 'all') q.set('status', params.status.trim())
-
-  const effectiveSignal = params?.signal || options?.signal
-  const qs = q.toString() ? `?${q.toString()}` : ''
-  const res = await fetch(`${getApiBaseUrl()}/api/admin/live-processes${qs}`, {
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/live-bots`, {
     headers: authHeaders,
-    signal:  effectiveSignal,
   })
   if (!res.ok) throw new Error('فشل جلب العمليات الحية من السيرفر')
+  return res.json()
+}
+
+export async function startEligibleBotsGradualAdmin(): Promise<{
+  status: 'started' | 'empty' | 'already_running' | string
+  total?: number
+  message?: string
+  gradual_startup?: GradualStartupStatus
+}> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/live-bots/start-eligible`, {
+    method: 'POST',
+    headers: authHeaders,
+  })
+  if (!res.ok) {
+    const err = await res.text()
+    throw new Error(parseAndLocalizeApiError(err))
+  }
+  return res.json()
+}
+
+export async function cancelGradualStartAdmin(): Promise<{
+  status: string
+  gradual_startup?: GradualStartupStatus
+}> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/live-bots/cancel-gradual`, {
+    method: 'POST',
+    headers: authHeaders,
+  })
+  if (!res.ok) {
+    const err = await res.text()
+    throw new Error(parseAndLocalizeApiError(err))
+  }
   return res.json()
 }
 
@@ -1141,5 +1182,72 @@ export async function disableElfForAllCastles(options?: RequestOptions): Promise
     throw new Error(data.detail || 'فشل إيقاف مهمة العفريت لجميع القلاع')
   }
   return res.json()
+}
+
+
+
+export interface AdminBannedCastle {
+  castle_id: string
+  game_email: string
+  castle_name: string
+  lord_name: string
+  castle_level: number | null
+  power: number | null
+  server_id: string | number
+  alliance_name: string
+  is_active: boolean
+  state: string
+  conn_state: string
+  seal_type: number | null
+  seal_reason: string
+  status_message: string
+  banned_at: string
+  created_at: string
+  proxy_index: number | null
+  owner: {
+    uid: string
+    email: string
+    username: string
+    phone: string
+    tenant_domain: string
+    is_banned: boolean
+    subscription_end: string
+  }
+}
+
+export interface AdminAuditLogItem {
+  id: number
+  actor_uid: string
+  actor_email: string
+  target_uid: string
+  action: string
+  details: Record<string, any>
+  created_at: string
+}
+
+export async function fetchAdminBannedCastles(): Promise<AdminBannedCastle[]> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/banned-castles`, {
+    headers: { ...authHeaders },
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || 'فشل جلب قائمة القلاع المحظورة')
+  }
+  const data = await res.json()
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+export async function fetchAdminAuditLogs(limit = 100): Promise<AdminAuditLogItem[]> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}/api/admin/audit-logs?limit=${limit}`, {
+    headers: { ...authHeaders },
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || 'فشل جلب سجل التدقيق الإداري')
+  }
+  const data = await res.json()
+  return Array.isArray(data?.logs) ? data.logs : []
 }
 

@@ -9,16 +9,16 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'http://localhost:8000',
+        target: 'http://localhost:8765',
         changeOrigin: false,
       },
       '/manifest.json': {
-        target: 'http://localhost:8000',
+        target: 'http://localhost:8765',
         changeOrigin: false,
         rewrite: () => '/api/manifest.json',
       },
       '/ws': {
-        target: 'ws://localhost:8000',
+        target: 'ws://localhost:8765',
         ws: true,
       },
     },

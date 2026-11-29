@@ -279,6 +279,20 @@ def init_db(db_path: Optional[str] = None) -> None:
                 );
                 """)
 
+                # ── جدول سجل التدقيق الإداري (الاشتراكات والحظر والموافقات) ──
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS subscription_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor_uid TEXT DEFAULT '',
+                    actor_email TEXT DEFAULT '',
+                    target_uid TEXT DEFAULT '',
+                    action TEXT NOT NULL,
+                    details TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON subscription_audit_log(created_at DESC);")
+
                 # إسقاط جدول التنبيهات الحرجة القديم تلقائياً لتنظيف قاعدة البيانات
                 conn.execute("DROP TABLE IF EXISTS critical_alerts;")
 
@@ -1935,6 +1949,8 @@ def upsert_castle_conn_state(
         general_state = "running"
     elif conn_state == "idle":
         general_state = "idle"
+    elif conn_state in ("sealed", "sealed_banned", "banned"):
+        general_state = "sealed"
     elif conn_state == "error":
         general_state = "error"
 
@@ -2442,13 +2458,17 @@ def reset_stuck_castles_db(exclude_castle_ids: Optional[List[str]] = None, db_pa
                     UPDATE castle_states 
                     SET state = 'idle', conn_state = 'idle', conn_message = 'جاهز للتشغيل (أعيد ضبط الحالة بأمان)'
                     WHERE (state != 'idle' OR conn_state != 'idle')
+                      AND COALESCE(lower(state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
+                      AND COALESCE(lower(conn_state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
                       AND castle_id NOT IN ({placeholders})
                 """, exclude_castle_ids)
             else:
                 cur = conn.execute("""
                     UPDATE castle_states 
                     SET state = 'idle', conn_state = 'idle', conn_message = 'جاهز للتشغيل (أعيد ضبط الحالة بأمان)'
-                    WHERE state != 'idle' OR conn_state != 'idle'
+                    WHERE (state != 'idle' OR conn_state != 'idle')
+                      AND COALESCE(lower(state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
+                      AND COALESCE(lower(conn_state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
                 """)
             conn.commit()
             return cur.rowcount
@@ -2470,7 +2490,6 @@ def find_castles_by_id_prefix(prefix: str, db_path: Optional[str] = None) -> Lis
     except Exception as e:
         log.warning(f"Error finding castle by prefix {prefix}: {e}")
         return []
-
 
 
 def toggle_castle_active(castle_id: str, is_active: bool, user_id: Optional[str] = None, db_path: Optional[str] = None) -> bool:
@@ -2495,7 +2514,85 @@ def toggle_castle_active(castle_id: str, is_active: bool, user_id: Optional[str]
         log.warning(f"⚠️ تعذر تغيير حالة تفعيل القلعة ({castle_id}): {e}")
         return False
 
+def get_banned_castles() -> List[Dict[str, Any]]:
+    """
+    جلب القلاع المحظورة من إدارة اللعبة (state/conn_state = sealed | sealed_banned | banned) مع بيانات مالكها.
+    قراءة فورية من SQLite بلا أي كلمة مرور أو config.
+    """
+    try:
+        with get_connection() as conn:
+            rows = conn.execute("""
+                SELECT c.castle_id, c.user_id, c.email, c.castle_name, c.is_active,
+                       c.lord_name, c.castle_level, c.lord_power, c.server_id, c.alliance_name,
+                       c.state, c.conn_state, c.conn_message,
+                       c.proxy_index, c.last_updated, c.created_at,
+                       u.email AS owner_email, u.username AS owner_username,
+                       u.phone AS owner_phone, u.tenant_domain AS owner_tenant,
+                       u.is_banned AS owner_banned, u.subscription_expires_at AS owner_subscription_end
+                FROM castle_states c
+                LEFT JOIN users u ON u.uid = c.user_id
+                WHERE COALESCE(c.conn_state, '') IN ('sealed', 'sealed_banned', 'banned')
+                   OR COALESCE(c.state, '') IN ('sealed', 'sealed_banned', 'banned')
+                ORDER BY COALESCE(c.last_updated, c.created_at) DESC
+            """).fetchall()
+        result: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["is_active"] = bool(d.get("is_active", 1))
+            result.append(d)
+        return result
+    except Exception as e:
+        log.warning(f"⚠️ تعذر جلب القلاع المحظورة: {e}")
+        return []
 
+
+def log_subscription_audit(
+    actor_uid: str,
+    actor_email: str,
+    target_uid: str,
+    action: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    """تسجيل عملية إدارية في سجل التدقيق (الاشتراكات، الموافقات، الحظر)."""
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        details_str = json.dumps(details or {}, ensure_ascii=False)
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO subscription_audit_log (actor_uid, actor_email, target_uid, action, details, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (actor_uid or "", actor_email or "", target_uid or "", action, details_str, now_iso),
+            )
+            conn.commit()
+    except Exception as e:
+        log.warning(f"⚠️ تعذر تسجيل حدث في سجل التدقيق: {e}")
+
+
+def get_subscription_audit_logs(limit: int = 100) -> List[Dict[str, Any]]:
+    """جلب أحدث أحداث سجل التدقيق الإداري."""
+    safe_limit = max(1, min(500, int(limit)))
+    try:
+        with get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, actor_uid, actor_email, target_uid, action, details, created_at FROM subscription_audit_log ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        result: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            raw_det = d.get("details")
+            if isinstance(raw_det, str):
+                try:
+                    d["details"] = json.loads(raw_det) if raw_det else {}
+                except Exception:
+                    d["details"] = {}
+            result.append(d)
+        return result
+    except Exception as e:
+        log.warning(f"⚠️ تعذر قراءة سجل التدقيق الإداري: {e}")
+        return []
 
 
 

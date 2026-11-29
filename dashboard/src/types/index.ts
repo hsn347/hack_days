@@ -62,7 +62,7 @@ export interface Resources {
   last_updated: string
 }
 
-export type BotState = 'running' | 'idle' | 'error' | 'paused' | 'pending' | 'disconnected' | 'reconnecting' | 'waiting' | 'deploying'
+export type BotState = 'running' | 'idle' | 'error' | 'sealed' | 'paused' | 'pending' | 'disconnected' | 'reconnecting' | 'waiting' | 'deploying'
 
 export interface BotStatus {
   state: BotState

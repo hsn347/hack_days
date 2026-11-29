@@ -202,10 +202,21 @@ class SessionManager:
     # ── تسجيل دخول وحفظ ───────────────────────────────────────────
 
     _LAST_AUTH_ERRORS: Dict[str, str] = {}
+    _LAST_AUTH_IS_PASSWORD_ERROR: Dict[str, bool] = {}
 
     @classmethod
     def get_last_error(cls, email: str) -> Optional[str]:
         return cls._LAST_AUTH_ERRORS.get(email.strip().lower())
+
+    @classmethod
+    def is_last_password_error(cls, email: str) -> bool:
+        return bool(cls._LAST_AUTH_IS_PASSWORD_ERROR.get(email.strip().lower(), False))
+
+    @classmethod
+    def clear_last_error(cls, email: str) -> None:
+        clean = email.strip().lower()
+        cls._LAST_AUTH_ERRORS.pop(clean, None)
+        cls._LAST_AUTH_IS_PASSWORD_ERROR.pop(clean, None)
 
     def login_and_save(self, email: str, password: str) -> Optional[AccountSession]:
         """تسجيل دخول ببريد وكلمة مرور وحفظ الجلسة مع تصنيف دقيق للأخطاء."""
@@ -219,25 +230,31 @@ class SessionManager:
         res = onemt_auth.sdk_login(email, password, proxy_url=proxy_url)
         if not res.get('success'):
             err_code = str(res.get('error_code', ''))
+            err_code_up = err_code.upper()
             raw_err  = str(res.get('error_msg', ''))
-            
-            if err_code == 'BUSINESS_ACCOUNT_PASSWORD_LIMIT' or 'كلمة السر خاطئة' in raw_err:
+            is_pwd_err = False
+
+            if err_code_up == 'BUSINESS_ACCOUNT_PASSWORD_LIMIT' or 'PASSWORD' in err_code_up or 'كلمة السر خاطئة' in raw_err:
                 msg = "❌ كلمة المرور غير صحيحة (تأكد من كتابتها بدقة)"
-            elif err_code == 'BUSINESS_ACCOUNT_FORBIDDEN' or 'إيقاف فاعلية الحساب' in raw_err:
+                is_pwd_err = True
+            elif err_code_up == 'BUSINESS_ACCOUNT_FORBIDDEN' or 'إيقاف فاعلية الحساب' in raw_err:
                 msg = "🛑 تم إيقاف الحساب لمدة ساعة من اللعبة بسبب تكرار كلمة المرور 5 مرات"
-            elif err_code in ('INVALID_USER', 'USER_NOT_EXIST', 'ACCOUNT_NOT_EXIST') or 'غير موجود' in raw_err:
+                is_pwd_err = True
+            elif err_code_up in ('INVALID_USER', 'USER_NOT_EXIST', 'ACCOUNT_NOT_EXIST', 'EMAIL_NOT_EXISTS') or 'غير موجود' in raw_err:
                 msg = "❌ البريد الإلكتروني غير مسجل أو غير صحيح"
+                is_pwd_err = True
             elif raw_err:
-                msg = f"❌ فشل تسجيل الدخول: {raw_err}"
+                msg = f"❌ فشل الاتصال بسيرفر الدخول: {raw_err}"
             else:
-                msg = "❌ خطأ في البريد أو كلمة المرور"
+                msg = "❌ تعذر الاتصال بسيرفر تسجيل الدخول (خطأ شبكة مؤقت)"
 
             self._LAST_AUTH_ERRORS[clean_email] = msg
+            self._LAST_AUTH_IS_PASSWORD_ERROR[clean_email] = is_pwd_err
             log.error(f"❌ فشل تسجيل الدخول لـ {email}: {msg}")
             return None
 
         # نجاح تسجيل الدخول — مسح أي خطأ سابق
-        self._LAST_AUTH_ERRORS.pop(clean_email, None)
+        self.clear_last_error(clean_email)
         uid = str(res['userId'])
         sid = str(res['sessionId'])
         self.save_session(email, uid, sid, source="sdk_login")

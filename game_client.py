@@ -379,7 +379,11 @@ class GateCredentials:
 #  Async Login (wrapper حول LoginServer من onemt_bot.py)
 # ════════════════════════════════════════════════════════════════════
 
-async def async_login(account: AccountSession, proxy_url: Optional[str] = None) -> Optional[GateCredentials]:
+async def async_login(
+    account: AccountSession,
+    proxy_url: Optional[str] = None,
+    error_out: Optional[dict] = None,
+) -> Optional[GateCredentials]:
     """يتصل بـ Login Server ويستقبل Gate credentials (async via executor)"""
     loop = asyncio.get_event_loop()
 
@@ -403,7 +407,12 @@ async def async_login(account: AccountSession, proxy_url: Optional[str] = None) 
     try:
         result = await loop.run_in_executor(None, _do_login)
     except Exception as e:
-        log.error(f"[Login] {account.email}: {e}")
+        err_text = str(e)
+        log.error(f"[Login] {account.email}: {err_text}")
+        if error_out is not None:
+            error_out["error"] = err_text
+            low = err_text.lower()
+            error_out["is_sealed"] = ("be sealed" in low) or ("sealed" in low) or ("502 " in low)
         return None
 
     if not result.get('success'):
@@ -1173,6 +1182,8 @@ class GameConnection:
         self._spy_mode: bool                   = False
         self._packet_listeners: List[Callable] = []
         self._log_callback: Optional[Callable[[str], Any]] = None
+        self.last_login_error: str             = ""
+        self.is_sealed: bool                   = False
 
     @property
     def log_callback(self) -> Optional[Callable[[str], Any]]:
@@ -1212,8 +1223,14 @@ class GameConnection:
             self._gate.spy_mode = bool(val)
 
     async def connect(self) -> bool:
-        self.creds = await async_login(self.account, proxy_url=self.proxy_url)
-        if not self.creds: return False
+        self.last_login_error = ""
+        self.is_sealed = False
+        err_info: dict = {}
+        self.creds = await async_login(self.account, proxy_url=self.proxy_url, error_out=err_info)
+        if not self.creds:
+            self.last_login_error = err_info.get("error", "")
+            self.is_sealed = bool(err_info.get("is_sealed", False))
+            return False
         if hasattr(self.creds, 'email') or not getattr(self.creds, 'email', None):
             self.creds.email = self.account.email
         self._gate = GateClient(self.creds, proxy_url=self.proxy_url)

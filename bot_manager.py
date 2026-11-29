@@ -1362,7 +1362,7 @@ class BotManager:
             "start_time": start_ts,
         }
 
-    def stop(self) -> None:
+    def stop(self, preserve_state: bool = False) -> None:
         """إيقاف فوري ولحظي للبوت وقطع مقبس الاتصال فوراً لإنهاء أي مهمة أو انتظار دون أي تأخير."""
         self._stop_event.set()
 
@@ -1389,7 +1389,8 @@ class BotManager:
             except Exception:
                 pass
 
-        self._update_bot_conn_state("idle", "تم إيقاف البوت بواسطة المستخدم")
+        if not preserve_state:
+            self._update_bot_conn_state("idle", "تم إيقاف البوت بواسطة المستخدم")
 
     def check_subscription_validity(self) -> Tuple[bool, str]:
         """فحص صلاحية اشتراك المستخدم وحالة الحظر محلياً من SQLite بدون أي اتصال بالشبكة."""
@@ -1837,6 +1838,8 @@ class BotManager:
         if self._stop_event.is_set():
             return False
 
+        self.is_sealed = False
+        self.last_auth_error = None
         self.conn = GameConnection(self.account, on_disconnect=_on_disconnect)
         self.conn.log_callback = self._log_callback
         ok = await self.conn.connect()
@@ -1847,6 +1850,29 @@ class BotManager:
                     await self.conn.close()
                 except Exception:
                     pass
+            return False
+
+        if not ok and getattr(self.conn, "is_sealed", False):
+            import re as _re
+            raw_seal = getattr(self.conn, "last_login_error", "") or "502 0 Be Sealed"
+            _m_seal = _re.search(r"502\s+(\d+)", raw_seal)
+            _seal_code = _m_seal.group(1) if _m_seal else "0"
+            _SEAL_REASONS_AR = {
+                "0": "حظر من إدارة اللعبة",
+                "1": "حظر بسبب بيع أو نقل الموارد",
+                "2": "حظر بسبب تعدد الحسابات",
+                "3": "حظر بسبب مخالفة الدردشة / الإساءة اللفظية",
+                "4": "الحساب محذوف أو ملغى",
+                "5": "تجميد الحساب (نشاط غير طبيعي)",
+                "10": "حظر بسبب شحن غير قانوني",
+                "11": "حظر بسبب رسائل الدعوة في الدردشة",
+                "99": "حظر بصمة الجهاز",
+            }
+            seal_msg = _SEAL_REASONS_AR.get(_seal_code, "تم حظر أو تجميد الحساب من إدارة اللعبة")
+            self.is_sealed = True
+            self.last_auth_error = seal_msg
+            self._log(f"🚫 {seal_msg}")
+            self._update_bot_conn_state("sealed", seal_msg)
             return False
 
         if not ok and self.user_id and self.castle_id:
@@ -1868,6 +1894,14 @@ class BotManager:
                             await self.conn.close()
                         except Exception:
                             pass
+                    return False
+                if not ok and getattr(self.conn, "is_sealed", False):
+                    raw_seal = getattr(self.conn, "last_login_error", "") or "502 0 Be Sealed"
+                    seal_msg = f"الحساب محظور من اللعبة ({raw_seal})"
+                    self.is_sealed = True
+                    self.last_auth_error = seal_msg
+                    self._log(f"🚫 {seal_msg}")
+                    self._update_bot_conn_state("sealed", seal_msg)
                     return False
 
         if not ok:
@@ -3197,6 +3231,7 @@ class BotManager:
                 return {
                     "success": False,
                     "is_auth_error": bool(getattr(self, "last_auth_error", None)),
+                    "is_sealed": bool(getattr(self, "is_sealed", False)),
                     "error": err,
                 }
 
@@ -3280,23 +3315,25 @@ class BotManager:
             if self._stop_event.is_set():
                 break
 
-            if cycle_res and isinstance(cycle_res, dict) and cycle_res.get("is_auth_error"):
-                auth_msg = cycle_res.get("error") or "خطأ في البريد أو كلمة المرور"
-                self._log(f"🛑 إيقاف فوري: {auth_msg}")
-                self._update_bot_conn_state("error", auth_msg)
+            if cycle_res and isinstance(cycle_res, dict) and (cycle_res.get("is_auth_error") or cycle_res.get("is_sealed")):
+                is_sealed_err = bool(cycle_res.get("is_sealed") or getattr(self, "is_sealed", False))
+                final_state = "sealed" if is_sealed_err else "error"
+                auth_msg = cycle_res.get("error") or ("الحساب محظور من اللعبة" if is_sealed_err else "خطأ في البريد أو كلمة المرور")
+                self._log(f"🛑 إيقاف فوري ({final_state}): {auth_msg}")
+                self._update_bot_conn_state(final_state, auth_msg)
                 try:
                     import core.database as db
                     if getattr(self, "castle_id", None):
                         db.upsert_castle_conn_state(
                             email=self.email,
-                            conn_state="error",
+                            conn_state=final_state,
                             message=auth_msg,
                             user_id=getattr(self, "user_id", None),
                             castle_id=getattr(self, "castle_id", None)
                         )
                 except Exception:
                     pass
-                self.stop()
+                self.stop(preserve_state=True)
                 break
 
             try:
@@ -3362,7 +3399,7 @@ class BotManager:
                 await self.conn.close()
             except Exception:
                 pass
-        if getattr(self, "conn_state", "") != "error":
+        if getattr(self, "conn_state", "") not in ("error", "sealed", "sealed_banned", "banned"):
             self._update_bot_conn_state("idle", "تم إيقاف البوت بواسطة المستخدم")
 
 

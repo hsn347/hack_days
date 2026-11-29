@@ -260,6 +260,95 @@ export function localizeApiError(rawError?: string | null, t?: TFunction): strin
     return t('accounts.deployingToast', 'جاري رفع التغييرات إلى السيرفر... يرجى الانتظار حتى اكتمال التحديث واستئناف البوت تلقائياً')
   }
 
+  // 21. Password & Login Auth Errors
+  if (
+    str.includes('إيقاف الحساب لمدة ساعة') ||
+    str.includes('تكرار كلمة المرور') ||
+    str.includes('BUSINESS_ACCOUNT_FORBIDDEN')
+  ) {
+    return t('apiErrors.passwordLockedHour', 'تم إيقاف الحساب لمدة ساعة من اللعبة بسبب تكرار كلمة المرور 5 مرات')
+  }
+
+  if (
+    str.includes('كلمة المرور غير صحيحة') ||
+    str.includes('كلمة السر خاطئة') ||
+    str.includes('BUSINESS_ACCOUNT_PASSWORD_LIMIT')
+  ) {
+    return t('apiErrors.passwordError', 'كلمة المرور غير صحيحة (تأكد من كتابتها بدقة)')
+  }
+
+  if (
+    str.includes('البريد الإلكتروني غير مسجل') ||
+    str.includes('EMAIL_NOT_EXISTS') ||
+    str.includes('USER_NOT_EXIST')
+  ) {
+    return t('apiErrors.emailNotRegistered', 'البريد الإلكتروني غير مسجل أو غير صحيح')
+  }
+
+  if (
+    str.includes('خطأ شبكة مؤقت') ||
+    str.includes('تعذر الاتصال بسيرفر تسجيل الدخول')
+  ) {
+    return t('apiErrors.loginNetworkError', 'تعذر الاتصال بسيرفر تسجيل الدخول (خطأ شبكة مؤقت)')
+  }
+
   return str
+}
+
+export function localizeCastleSealReason(
+  sealType?: number | null,
+  rawReason?: string | null,
+  t?: TFunction
+): string {
+  const cleanRaw = String(rawReason || '')
+    .replace(/❌\s*\[حساب محظور\]\s*(الحساب مجمد أو محظور من إدارة اللعبة:\s*)?/g, '')
+    .trim()
+
+  const inferCode = (): string | null => {
+    if (sealType !== null && sealType !== undefined && !Number.isNaN(Number(sealType))) {
+      return String(sealType)
+    }
+    const low = cleanRaw.toLowerCase()
+    if (!low) return null
+
+    // استخراج الكود الرقمي من رد سيرفر اللعبة الرسمي: "502 <sealType> Be Sealed"
+    const m502 = cleanRaw.match(/502\s+(\d+)/)
+    if (m502) return m502[1]
+
+    if (low.includes('business_user_deleted') || cleanRaw.includes('محذوف') || cleanRaw.includes('ملغى')) return '4'
+    if (cleanRaw.includes('بيع أو نقل') || low.includes('sell_resource') || low.includes('sell resource')) return '1'
+    if (cleanRaw.includes('تعدد الحسابات') || cleanRaw.includes('حسابات متعددة') || low.includes('too_many_accounts') || low.includes('too many accounts')) return '2'
+    if (cleanRaw.includes('الدردشة') || cleanRaw.includes('الشتائم') || low.includes('curse') || low.includes('chat violation')) return '3'
+    if (cleanRaw.includes('تجميد') || low.includes('abnormal')) return '5'
+    if (cleanRaw.includes('شحن غير قانوني') || low.includes('illegal recharge')) return '10'
+    if (cleanRaw.includes('دعوة') || low.includes('invite')) return '11'
+    if (cleanRaw.includes('بصمة الجهاز') || low.includes('device')) return '99'
+    if (low.includes('be sealed') || low.includes('account_sealed') || cleanRaw.includes('حظر من إدارة اللعبة')) return '0'
+    return null
+  }
+
+  const defaults: Record<string, string> = {
+    '0': 'حظر من إدارة اللعبة',
+    '1': 'حظر بسبب بيع أو نقل الموارد',
+    '2': 'حظر بسبب تعدد الحسابات',
+    '3': 'حظر بسبب مخالفة الدردشة / الإساءة اللفظية',
+    '4': 'الحساب محذوف أو ملغى',
+    '5': 'تجميد الحساب (نشاط غير طبيعي)',
+    '10': 'حظر بسبب شحن غير قانوني',
+    '11': 'حظر بسبب رسائل الدعوة في الدردشة',
+    '99': 'حظر بصمة الجهاز',
+  }
+
+  const code = inferCode()
+  if (code !== null && code in defaults) {
+    return t ? t(`sealReasons.${code}`, defaults[code]) : defaults[code]
+  }
+
+  if (cleanRaw && !/auth failed|be sealed|502/i.test(cleanRaw)) {
+    return cleanRaw
+  }
+  return t
+    ? t('sealReasons.fallback', 'تم حظر أو تجميد الحساب من إدارة اللعبة')
+    : 'تم حظر أو تجميد الحساب من إدارة اللعبة'
 }
 

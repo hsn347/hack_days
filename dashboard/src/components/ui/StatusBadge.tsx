@@ -12,6 +12,7 @@ const stateStyles: Record<BotState, string> = {
   running:      'badge-green',
   idle:         'badge-gray',
   error:        'badge-red',
+  sealed:       'badge-red',
   paused:       'badge-yellow',
   pending:      'badge-yellow',
   disconnected: 'badge-yellow',
@@ -24,6 +25,7 @@ const dotStyles: Record<BotState, string> = {
   running:      'bg-emerald-400 animate-pulse',
   idle:         'bg-gray-500',
   error:        'bg-red-500 animate-pulse',
+  sealed:       'bg-rose-500',
   paused:       'bg-yellow-500',
   pending:      'bg-yellow-500 animate-pulse',
   disconnected: 'bg-amber-400 animate-pulse',
@@ -35,7 +37,7 @@ const dotStyles: Record<BotState, string> = {
 export function StatusBadge({ state, label, showDot = true }: StatusBadgeProps) {
   return (
     <span className={clsx('badge', stateStyles[state])}>
-      {showDot && <span className={clsx('w-1.5 h-1.5 rounded-full', dotStyles[state])} />}
+      {showDot && <span className={clsx('rounded-full w-1.5 h-1.5', dotStyles[state])} />}
       {label}
     </span>
   )

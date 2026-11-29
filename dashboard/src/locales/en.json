@@ -197,6 +197,9 @@
     "expiredBanner": "Your subscription has expired. Bot operations are stopped for all castles. Please contact admin to renew.",
     "lockedBanned": "Banned",
     "lockedExpired": "Expired",
+    "editPasswordBtn": "Edit Password",
+    "passwordErrorTooltip": "Incorrect password — click to edit",
+    "passwordErrorToast": "Incorrect password — please edit it first",
     "fixedPreset": "Default Preset",
     "fixedPresetTooltip": "Apply fixed preset task settings to this castle",
     "confirmFixedPreset": "Apply fixed preset settings to this castle? The 12 specified tasks will be enabled and all other tasks disabled.",
@@ -515,6 +518,7 @@
     "safe": "Safe"
   },
   "status": {
+    "passwordError": "Wrong Password",
     "starting": "Starting...",
     "stopping": "Stopping...",
     "running": "Running",
@@ -533,7 +537,20 @@
     "expired": "Expired",
     "suspended": "Suspended",
     "banned": "Stopped (Banned by Admin)",
+    "castleSealed": "Banned in Game",
     "stoppedExpired": "Stopped (Subscription Expired)"
+  },
+  "sealReasons": {
+    "0": "Banned by game administration",
+    "1": "Banned for resource selling / trading",
+    "2": "Banned for multiple accounts violation",
+    "3": "Banned for chat / verbal abuse violation",
+    "4": "Account deleted or deactivated",
+    "5": "Account suspended (abnormal activity)",
+    "10": "Banned for illegal recharge violation",
+    "11": "Banned for chat invite spam violation",
+    "99": "Device signature ban",
+    "fallback": "Account suspended or banned by the game"
   },
   "settings": {
     "title": "Settings",
@@ -706,6 +723,36 @@
       "logoutSuccess": "Logged out successfully"
     },
     "live": {
+      "activeCount": "{{count}} Active",
+      "allFilter": "All",
+      "cancelGradualBtn": "Cancel Queue",
+      "cancelGradualSuccess": "Gradual startup queue cancelled",
+      "clearAndShowAll": "Show all processes",
+      "connectingBadge": "Connecting...",
+      "directBadgeTooltip": "Direct connection ({{target}})",
+      "directLabel": "Direct",
+      "filterStarting": "Starting",
+      "gradualProgress": "Starting ({{started}}/{{total}})",
+      "liveBadge": "Live",
+      "nextCycleAt": "Next: {{time}}",
+      "retryBtn": "Retry",
+      "socksBadgeTooltip": "Active SOCKS5 tunnel ({{target}})",
+      "startEligibleAlreadyRunning": "A gradual startup is already in progress",
+      "startEligibleBtn": "Start Eligible ({{count}})",
+      "startEligibleConfirm": "Start Gradually",
+      "startEligibleDesc": "{{count}} approved idle castles will be started gradually (5–10s random delay between each).",
+      "startEligibleEmpty": "No eligible idle castles available to start",
+      "startEligibleError": "Failed to start gradual queue: {{error}}",
+      "startEligibleStarted": "Gradual startup started for {{count}} eligible castles",
+      "startEligibleTitle": "Gradually Start Eligible Castles",
+      "startingEligible": "Starting...",
+      "stopAllBtn": "Stop All",
+      "stopAllDesc": "All currently active bots ({{count}}) will be stopped and disconnected.",
+      "stopAllSuccess": "All live processes stopped successfully",
+      "stopAllTitle": "Stop All Live Processes",
+      "stopProcessDesc": "The bot for this castle will be stopped immediately.",
+      "stopTitle": "Stop Process",
+      "stoppingAll": "Stopping...",
       "title": "Live Memory Processes",
       "runtimeBadge": "Live Runtime Threads",
       "subtitle": "Real-time query directly from active threads and runtime instances (no database lookups)",
@@ -874,6 +921,10 @@
     "updateProfileFailed": "Failed to update profile",
     "castleSuspendedOrInactive": "Cannot start this castle because it is pending or inactive in your current plan",
     "accountNotRegistered": "This account is not registered in this system",
-    "accessDenied": "Access denied: You do not have permissions to manage the system"
+    "accessDenied": "Access denied: You do not have permissions to manage the system",
+    "passwordError": "Incorrect password (please check it carefully)",
+    "passwordLockedHour": "Account locked by the game for 1 hour due to 5 wrong password attempts",
+    "emailNotRegistered": "Email is not registered or incorrect",
+    "loginNetworkError": "Failed to connect to login server (temporary network error)"
   }
 }

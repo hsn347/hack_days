@@ -14,6 +14,7 @@ const AdminLiveProcessesPage = React.lazy(() => import('./pages/AdminLiveProcess
 const AdminMerchantsPage = React.lazy(() => import('./pages/AdminMerchants').then(m => ({ default: m.AdminMerchantsPage })))
 const AdminProxiesPage = React.lazy(() => import('./pages/AdminProxies').then(m => ({ default: m.AdminProxiesPage })))
 const AdminUsersCastlesPage = React.lazy(() => import('./pages/AdminUsersCastles').then(m => ({ default: m.AdminUsersCastlesPage })))
+const AdminBannedCastlesPage = React.lazy(() => import('./pages/AdminBannedCastles').then(m => ({ default: m.AdminBannedCastlesPage })))
 import { AuthContext, useAuthProvider } from './hooks/useAuth'
 import { TenantProvider }  from './context/TenantContext'
 import { DevTenantSwitcher } from './components/common/DevTenantSwitcher'
@@ -31,7 +32,7 @@ function AuthProvider({ children }: { children: React.ReactNode }) {
 function PrivateRoute({ children }: { children: React.ReactNode }) {
   const ctx = React.useContext(AuthContext)
   if (ctx?.loading) return (
-    <div className="min-h-screen bg-dark-bg flex items-center justify-center">
+    <div className="flex justify-center items-center bg-dark-bg min-h-screen">
       <div className="text-primary-400 animate-pulse">{i18n.t('common.loading', 'جارٍ التحميل...')}</div>
     </div>
   )
@@ -210,6 +211,9 @@ export default function App() {
                 <Route path="/admin/users-castles" element={
                   <SuperAdminRoute><AdminUsersCastlesPage /></SuperAdminRoute>
                 } />
+                <Route path="/admin/banned-castles" element={
+              <SuperAdminRoute><AdminBannedCastlesPage /></SuperAdminRoute>
+            } />
 
                 <Route path="*" element={<HomeRoute />} />
               </Routes>
