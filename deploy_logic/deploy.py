@@ -22,6 +22,8 @@ python deploy_logic/deploy.py --restart-all       # إيقاف الكل + إعا
 import os
 import sys
 import time
+import json
+import shlex
 import tarfile
 import subprocess
 import argparse
@@ -674,6 +676,117 @@ def restart_all():
     print("✅ تم إرسال أمر إعادة التشغيل التدريجي بنجاح!")
 
 
+def _resolve_local_task_files(targets=None):
+    tasks_dir = os.path.join(LOCAL_DIR, "tasks")
+    cleaned = [t.strip().replace("\\", "/") for t in (targets or []) if t and t.strip()]
+    if not cleaned or any(t.lower() == "all" for t in cleaned):
+        return sorted(
+            f[:-3]
+            for f in os.listdir(tasks_dir)
+            if f.endswith(".py") and f not in ("__init__.py", "exclude_manager.py")
+        )
+
+    stems = []
+    for raw in cleaned:
+        s = raw
+        if s.startswith("tasks/"):
+            s = s[len("tasks/"):]
+        elif s.startswith("tasks."):
+            s = s[len("tasks."):]
+        if s.endswith(".py"):
+            s = s[:-3]
+        local_path = os.path.join(tasks_dir, f"{s}.py")
+        if not os.path.isfile(local_path):
+            raise FileNotFoundError(f"ملف المهمة غير موجود محلياً: tasks/{s}.py")
+        if s not in stems:
+            stems.append(s)
+    return stems
+
+
+def hot_reload_tasks(targets=None):
+    """رفع ملف مهمة واحد أو عدة ملفات مهام وتطبيقها فوراً على السيرفر بدون إيقاف أي قلعة (0% انقطاع)."""
+    print("\n" + "=" * 65)
+    print("♻️  التحديث الساخن للمهام (Hot-Reload Tasks) - [0% انقطاع]")
+    print("⚡ لن يتم إيقاف أو إعادة تشغيل أي قلعة شغالة!")
+    print("=" * 65)
+
+    try:
+        stems = _resolve_local_task_files(targets)
+    except FileNotFoundError as e:
+        print(f"❌ {e}")
+        return
+
+    if not stems:
+        print("❌ لم يتم العثور على أي ملفات مهام للرفع.")
+        return
+
+    # 1. فحص الصياغة محلياً قبل الرفع لحماية السيرفر
+    tasks_dir = os.path.join(LOCAL_DIR, "tasks")
+    for stem in stems:
+        local_path = os.path.join(tasks_dir, f"{stem}.py")
+        try:
+            with open(local_path, "r", encoding="utf-8") as fp:
+                compile(fp.read(), local_path, "exec")
+        except Exception as syn_err:
+            print(f"❌ خطأ صياغة محلي في tasks/{stem}.py — تم إلغاء الرفع لحماية السيرفر:\n   {syn_err}")
+            return
+
+    print(f"📦 الملفات المحددة للرفع ({len(stems)}): {', '.join(f'tasks/{s}.py' for s in stems)}")
+
+    client = get_ssh_client()
+    try:
+        print("\n⬆️  [1/2] رفع ملفات المهام المحددة ذرياً عبر SFTP...")
+        sftp = client.open_sftp()
+        mv_cmds = []
+        for stem in stems:
+            local_path = os.path.join(tasks_dir, f"{stem}.py")
+            remote_tmp = f"{REMOTE_DIR}/tasks/.{stem}.py.hot_tmp"
+            remote_dst = f"{REMOTE_DIR}/tasks/{stem}.py"
+            sftp.put(local_path, remote_tmp)
+            mv_cmds.append(f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_dst)}")
+        sftp.close()
+        _run(client, " && ".join(mv_cmds), timeout=30)
+        print("   ✅ تم استبدال ملفات المهام على السيرفر بنجاح.")
+
+        print("\n♻️  [2/2] تفعيل إعادة التحميل الساخن داخل العملية الشغالة...")
+        payload_json = json.dumps({"modules": stems}, ensure_ascii=False)
+        curl_cmd = (
+            "curl -s -X POST http://127.0.0.1:8000/api/internal/reload-tasks "
+            f"-H 'Content-Type: application/json' -d {shlex.quote(payload_json)}"
+        )
+        resp_raw = _run(client, curl_cmd, timeout=30)
+        try:
+            res = json.loads(resp_raw)
+        except Exception:
+            print(f"   ⚠️ استجابة غير متوقعة من السيرفر: {resp_raw}")
+            return
+
+        if res.get("status") == "ok" or res.get("ok"):
+            reloaded = res.get("reloaded", [])
+            expanded = res.get("expanded_dependencies", [])
+            untouched = res.get("active_bots_untouched", 0)
+            dur = res.get("duration_ms", 0)
+            print(f"   ✅ تم التحديث الساخن بنجاح خلال {dur}ms!")
+            print(f"   📌 الوحدات المحدَّثة ({len(reloaded)}): {', '.join(reloaded)}")
+            if expanded:
+                print(f"   🔗 اعتماديات توسعت تلقائياً: {', '.join(expanded)}")
+            print(f"   🛡️ القلاع النشطة المتصلة دون أي انقطاع: {untouched}")
+        else:
+            print(f"   ❌ فشل التحديث الساخن (rolled_back={res.get('rolled_back')}): {res.get('error')}")
+    finally:
+        client.close()
+
+
+def _interactive_hot_reload_tasks():
+    print("\nأدخل اسم ملف مهمة واحد أو عدة ملفات مفصولة بمسافة (مثلاً: caravan train)")
+    print("أو اكتب all لتحديث جميع ملفات المهام:")
+    raw = input("👉 أسماء المهام: ").strip()
+    if not raw:
+        print("تم الإلغاء.")
+        return
+    hot_reload_tasks(raw.split())
+
+
 def main():
     parser = argparse.ArgumentParser(description="أداة النشر والتحديث والتحكم لـ IBRA BOT")
     parser.add_argument("--frontend",   "-1", action="store_true", help="تحديث الواجهة فقط بدون لمس البوتات")
@@ -688,6 +801,7 @@ def main():
     parser.add_argument("--upload-only",    dest="upload_only",    action="store_true", help="رفع ملفات الباك إند فقط بدون لمس البوتات")
     parser.add_argument("--cancel-queue",   dest="cancel_queue",   action="store_true", help="إلغاء التشغيل التدريجي الجاري (الشغالة تبقى)")
     parser.add_argument("--restart-all",    dest="restart_all",    action="store_true", help="إيقاف الكل + إعادة تشغيل تدريجي بالتحديثات")
+    parser.add_argument("--reload-tasks",   dest="reload_tasks",   nargs="*", metavar="TASK", help="تحديث ساخن لملف مهمة أو عدة ملفات مهام بدون إيقاف القلاع (0%% انقطاع)")
     args = parser.parse_args()
 
     if args.frontend:
@@ -726,6 +840,9 @@ def main():
     if args.restart_all:
         restart_all()
         return
+    if args.reload_tasks is not None:
+        hot_reload_tasks(args.reload_tasks)
+        return
 
     # القائمة التفاعلية
     print("\n" + "═" * 65)
@@ -744,6 +861,7 @@ def main():
     print(" [10] 🆕 رفع ملفات الباك إند فقط (بدون إعادة تشغيل)")
     print(" [11] 🆕 إلغاء التشغيل التدريجي (الشغالة تبقى)")
     print(" [12] 🆕 إيقاف الكل + إعادة تشغيل تدريجي بالتحديثات")
+    print(" [13] ♻️  تحديث ساخن لملف/ملفات مهام بدون إيقاف القلاع (Hot-Reload) - [0% انقطاع]")
     print("  [0] إلغاء وخروج")
     print("═" * 65)
 
@@ -766,6 +884,7 @@ def main():
         "10": upload_only,
         "11": cancel_queue,
         "12": restart_all,
+        "13": _interactive_hot_reload_tasks,
     }
 
     action = actions.get(choice)
