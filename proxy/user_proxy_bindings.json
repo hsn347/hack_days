@@ -28,8 +28,7 @@
       "xotabek304@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
       "jdjxlkdmdmjdkdm@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@208.66.76.99:6023",
       "jzarco.all@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
-      "abosealamere15@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578",
-      "shook124@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204"
+      "abosealamere15@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578"
     }
   },
   "free": {
@@ -64,9 +63,8 @@
     "xotabek304@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
     "jdjxlkdmdmjdkdm@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@208.66.76.99:6023",
     "jzarco.all@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
-    "abosealamere15@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578",
-    "shook124@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204"
+    "abosealamere15@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578"
   },
-  "active_mode": "residential",
-  "updated_at": 1795979005.862922
+  "active_mode": "direct",
+  "updated_at": 1795988400.9758062
 }

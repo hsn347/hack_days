@@ -245,10 +245,32 @@ class TrainTask(BaseTask):
         city_ctrl = self.conn.init_data.get("cityCtrl", {})
         blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
         for b in blist:
-            binfo = b.get("binfo", {})
+            if not isinstance(b, dict):
+                continue
+            binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
             if str(binfo.get("bid")) == str(bid):
-                return int(binfo.get("lv", 0)), int(binfo.get("state", 0))
+                return int(binfo.get("lv", 0) or 0), int(binfo.get("state", 0) or 0)
         return 0, 0
+
+    def _find_barracks_queue(self, bid: str, queue_type: str = "") -> Optional[Dict[str, Any]]:
+        """البحث عن طابور التدريب الخاص بالثكنة في queueCtrl (يدعم كلاً من dict و list)."""
+        queue_ctrl = self.conn.init_data.get("queueCtrl", {})
+        entries: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(queue_ctrl, dict):
+            entries = [(str(k), v) for k, v in queue_ctrl.items() if isinstance(v, dict)]
+        elif isinstance(queue_ctrl, list):
+            entries = [
+                (str(v.get("qtype") or v.get("queuetype") or ""), v)
+                for v in queue_ctrl
+                if isinstance(v, dict)
+            ]
+
+        for qid, qdata in entries:
+            q_bid = str((qdata.get("data") or {}).get("bid", "")) if isinstance(qdata.get("data"), dict) else ""
+            q_type = str(qdata.get("qtype") or qdata.get("queuetype") or qid)
+            if (bid and q_bid == str(bid)) or (queue_type and q_type == str(queue_type)):
+                return qdata
+        return None
 
     def _calculate_auto_army_count(self, bid: str, armyid: int) -> dict:
         """
@@ -387,10 +409,10 @@ class TrainTask(BaseTask):
             elif err == "4002":
                 return False, 0, "الثكنة مشغولة بعملية تدريب جارية حالياً (busy)"
 
-            elif err == "4001":
-                return False, 0, "رتبة الجندي غير مفتوحة أو مستوى الثكنة غير كافٍ"
+            elif err in ("4001", "4003"):
+                return False, 0, f"رتبة الجندي غير مفتوحة أو مستوى الثكنة غير كافٍ ({err})"
 
-            elif err in ("4004", "4003"):
+            elif err == "4004":
                 # تراجع ذكي مباشر بنسبة 15% بدلاً من التدرج الصغير العشوائي لتجنب تكرار الخطأ
                 step = max(5, int(curr_count * 0.15))
                 curr_count = max(1, curr_count - step)
@@ -418,18 +440,19 @@ class TrainTask(BaseTask):
         if not isinstance(train_army, dict):
             train_army = {}
 
-        queue_ctrl = self.conn.init_data.get("queueCtrl", {})
-        if not isinstance(queue_ctrl, dict):
-            queue_ctrl = {}
-
         all_bids = ["116", "117", "118", "119"]
-        # خريطة عكسية لمعرفة اسم المبنى وأيقونته
+        # خريطة عكسية لمعرفة اسم المبنى وأيقونته ونوع طابوره
         bid_to_meta = {meta["bid"]: meta for meta in BUILDING_TROOP_MAP.values()}
 
         for bid in all_bids:
+            b_lv, _ = self._get_building_info(bid)
+            if b_lv <= 0:
+                continue
+
             meta = bid_to_meta.get(bid, {})
             b_name = meta.get("name_ar", f"مبنى {bid}")
             b_icon = meta.get("icon", "🏛️")
+            q_type = meta.get("queue_type", "")
 
             is_ready = False
             ready_info = {}
@@ -441,16 +464,17 @@ class TrainTask(BaseTask):
 
             # 2. فحص طابور التدريب queueCtrl
             if not is_ready:
-                for qid, qdata in queue_ctrl.items():
-                    if isinstance(qdata, dict) and str(qdata.get("data", {}).get("bid")) == str(bid):
-                        st = int(qdata.get("starttime", 0))
-                        tt = int(qdata.get("totaltime", 0))
-                        if st + tt > 0 and now_ts >= (st + tt):
-                            is_ready = True
-                            ready_info = {
-                                str(qdata.get("data", {}).get("armyid")): str(qdata.get("data", {}).get("armycount"))
-                            }
-                        break
+                qdata = self._find_barracks_queue(bid, q_type)
+                if isinstance(qdata, dict):
+                    st = float(qdata.get("starttime", 0) or 0)
+                    tt = float(qdata.get("totaltime", 0) or 0)
+                    end_f = float(qdata.get("endtime") or (st + tt))
+                    if end_f > 0 and now_ts >= end_f:
+                        is_ready = True
+                        q_inner = qdata.get("data") if isinstance(qdata.get("data"), dict) else {}
+                        ready_info = {
+                            str(q_inner.get("armyid", "")): str(q_inner.get("armycount", ""))
+                        }
 
             if is_ready:
                 self.log.info(f"📦 وُجدت قوات جاهزة للاستلام في {b_icon} [{b_name}] (معلومات: {ready_info})! جاري الجمع...")
@@ -464,12 +488,6 @@ class TrainTask(BaseTask):
                         "bid": bid,
                         "details": ready_info
                     })
-                    # إزالة المبنى من trainArmy و queueCtrl ليكون حراً فوراً لأي تدريب جديد
-                    if bid in train_army:
-                        del train_army[bid]
-                    for qid in list(queue_ctrl.keys()):
-                        if isinstance(queue_ctrl[qid], dict) and str(queue_ctrl[qid].get("data", {}).get("bid")) == str(bid):
-                            del queue_ctrl[qid]
                 else:
                     self.log.warning(f"⚠️ فشل استلام القوات من {b_name} (كود: {err})")
 
@@ -479,8 +497,8 @@ class TrainTask(BaseTask):
         return harvested
 
     async def run(self) -> TaskResult:
-        # الاعتماد الكامل على الذاكرة الحية armyCtrl (Zero-Query)
-        now_ts = int(time.time())
+        # الاعتماد الكامل على الذاكرة الحية armyCtrl & queueCtrl (Zero-Query)
+        now_ts = int(self.get_server_now())
 
         # ════════════════════════════════════════════════════════════════
         # المرحلة 1: جمع واستلام كافة الجنود الجاهزين في جميع المباني إجبارياً
@@ -489,17 +507,13 @@ class TrainTask(BaseTask):
         collected_summary = await self._harvest_all_ready_barracks(now_ts)
         if collected_summary:
             self.log.info(f"🎉 تم جمع الجنود الجاهزين من {len(collected_summary)} مبنى بنجاح!")
-            # منح السيرفر ثانية واحدة لتحديث حالة الثكنات والموارد
             await asyncio.sleep(1.2)
+            now_ts = int(self.get_server_now())
 
         # ════════════════════════════════════════════════════════════════
         # المرحلة 2: بدء تدريب القوات للأنواع المطلوبة من المستخدم
         # ════════════════════════════════════════════════════════════════
         self.log.info(f"🪖 بدء مرحلة تدريب الجيش | الأنواع المطلوبة: {len(self.selected_types)} مبنى...")
-
-        queue_ctrl = self.conn.init_data.get("queueCtrl", {})
-        if not isinstance(queue_ctrl, dict):
-            queue_ctrl = {}
 
         trained_summary: List[Dict[str, Any]] = []
         busy_summary: List[Dict[str, Any]] = []
@@ -510,23 +524,29 @@ class TrainTask(BaseTask):
             bid = meta["bid"]
             b_name = meta["name_ar"]
             b_icon = meta["icon"]
+            q_type = meta.get("queue_type", "")
 
             b_lv, b_state = self._get_building_info(bid)
             if b_lv <= 0:
-                self.log.warning(f"⚠️ المبنى {b_icon} [{b_name}] (bid={bid}) غير مبني في القلعة.")
+                self.log.info(f"⏭️ المبنى {b_icon} [{b_name}] (bid={bid}) غير مبني في القلعة — تم التخطي.")
+                continue
+            if b_state != 0:
+                # CoolingOperateList في cityBuildingInfo.lua يمنع التدريب أثناء بناء/ترقية الثكنة
+                self.log.info(f"⏳ المبنى {b_icon} [{b_name}] قيد البناء/الترقية حالياً (state={b_state}) — تم التخطي.")
+                busy_summary.append({
+                    "type": b_name,
+                    "bid": bid,
+                    "remaining_seconds": 60
+                })
                 continue
 
             # فحص ما إذا كان المبنى قيد التدريب حالياً في queueCtrl
-            active_queue = None
-            for qid, qdata in queue_ctrl.items():
-                if isinstance(qdata, dict) and str(qdata.get("data", {}).get("bid")) == str(bid):
-                    active_queue = qdata
-                    break
+            active_queue = self._find_barracks_queue(bid, q_type)
 
             if active_queue:
-                start_t = int(active_queue.get("starttime", 0))
-                total_t = int(active_queue.get("totaltime", 0))
-                end_t = start_t + total_t
+                start_t = float(active_queue.get("starttime", 0) or 0)
+                total_t = float(active_queue.get("totaltime", 0) or 0)
+                end_t = int(float(active_queue.get("endtime") or (start_t + total_t)))
 
                 if now_ts < end_t:
                     # ما زال قيد التدريب

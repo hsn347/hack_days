@@ -98,6 +98,7 @@ ALLOWED_CONTROLLERS: FrozenSet[str] = frozenset({
     "shopItemBuyTimesMgr",
     "storesCtrl",
     "boeBagCtrl",
+    "treviFountainCtrl",
 
     # --- Aliases & Internal State Keys (4) ---
     "lord",
@@ -915,6 +916,10 @@ class LiveMemoryEngine:
         "1038": ("_handle_notify_king_group_aty", ("newEscortAgCtrl",), True),
         "KING_GROUP_ATY": ("_handle_notify_king_group_aty", ("newEscortAgCtrl",), True),
         "NOTIFY_KING_GROUP_ATY": ("_handle_notify_king_group_aty", ("newEscortAgCtrl",), True),
+        "13": ("_handle_notify_trevi_fountain", ("treviFountainCtrl",), True),
+        "TREVIFOUNTAIN": ("_handle_notify_trevi_fountain", ("treviFountainCtrl",), True),
+        "NOTIFY_TREVIFOUNTAIN": ("_handle_notify_trevi_fountain", ("treviFountainCtrl",), True),
+        "NOTIFY_TREVIFOUNTAIN_UPDATE": ("_handle_notify_trevi_fountain", ("treviFountainCtrl",), True),
     }
 
     def ingest_packet_with_report(self, packet: Any, req_data: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -1049,14 +1054,22 @@ class LiveMemoryEngine:
                             merged_controllers.append("lordSkillCtrl")
                         controller_status = "merged"
 
-                # 2.3 Sync queueCtrl (Hospital Cure Queue 1202) from CMD 1005/4 response
-                # Matches Lua armyCtrl:cureWoundedArmyRsp (armyCtrl_dec.lua:635-661)
-                if cmd == "1005" and subcmd == "4" and str(packet.get("err", "-1")) == "0":
+                # 2.3 Sync armyCtrl & queueCtrl (Hospital 1202 + Training/Traps 1203..1208, 1252) from CMD 1005 responses
+                # Matches Lua armyCtrl (1005/1 init, 1005/2 trainArmyRsp, 1005/3 fireArmyRsp, 1005/4 cureWoundedArmyRsp, 1005/5 getTrainArmyRsp)
+                if cmd == "1005" and str(packet.get("err", "-1")) == "0":
                     p_data = packet.get("data")
-                    if isinstance(p_data, dict) and self._sync_hospital_queue_from_response(p_data):
-                        if "queueCtrl" not in merged_controllers:
-                            merged_controllers.append("queueCtrl")
-                        controller_status = "merged"
+                    if subcmd == "4":
+                        if isinstance(p_data, dict) and self._sync_hospital_queue_from_response(p_data, req_data=req_data):
+                            for sc in ("queueCtrl", "armyCtrl"):
+                                if sc not in merged_controllers:
+                                    merged_controllers.append(sc)
+                            controller_status = "merged"
+                    elif subcmd in ("1", "2", "3", "5"):
+                        synced_army_ctrls = self._sync_army_from_response(subcmd, packet, req_data=req_data)
+                        for sc in synced_army_ctrls:
+                            if sc not in merged_controllers:
+                                merged_controllers.append(sc)
+                            controller_status = "merged"
 
                 # 2.4 Sync allianceTreasureCtrl from CMD 2015 responses (2015/1..7)
                 # Matches Lua allianceTreasureCtrl_dec.lua:121-265 (reads ret.rspdata / ret.data)
@@ -1086,6 +1099,22 @@ class LiveMemoryEngine:
                     if self._sync_new_escort_from_response(subcmd, packet):
                         if "newEscortAgCtrl" not in merged_controllers:
                             merged_controllers.append("newEscortAgCtrl")
+                        controller_status = "merged"
+
+                # 2.8 Sync treviFountainCtrl from CMD 1018 responses (1018/1 init, 1018/2 wish)
+                if cmd == "1018" and str(packet.get("err", "-1")) == "0":
+                    p_data = packet.get("data")
+                    if isinstance(p_data, dict) and self._sync_trevi_fountain_from_response(subcmd, p_data):
+                        if "treviFountainCtrl" not in merged_controllers:
+                            merged_controllers.append("treviFountainCtrl")
+                        controller_status = "merged"
+
+                # 2.9 Sync technologyCtrl & queueCtrl (1212/1250) from CMD 1017 responses (1017/1..4)
+                if cmd == "1017" and str(packet.get("err", "-1")) == "0":
+                    synced_tech_ctrls = self._sync_technology_from_response(subcmd, packet)
+                    for sc in synced_tech_ctrls:
+                        if sc not in merged_controllers:
+                            merged_controllers.append(sc)
                         controller_status = "merged"
             except Exception as exc:
                 controller_status = "failed"
@@ -1639,25 +1668,60 @@ class LiveMemoryEngine:
             optype_str = str(optype) if optype is not None else ""
 
             # Check if this is a completion, deletion, or cancellation event
-            # Matches Lua queueCtrl:updatequeue (queueCtrl_dec.lua:295-303): dispatchQueueEvent removes non-build queues such as 1202
+            # Matches Lua queueCtrl:updatequeue (queueCtrl.lua:295-303): dispatchQueueEvent removes all non-build queues (e.g. 1202, 1212, 1250)
             is_finish = (
                 notify_type in ("finish", "del", "remove", "cancel")
                 or optype_str == "11"
-                or (has_dispatch_event and qtype == "1202")
+                or (has_dispatch_event and qtype not in ("", "1200", "1201"))
             )
             is_cancel = notify_type == "cancel" or optype_str == "11"
 
             # 1. Remove or update in queueCtrl
             if qtype:
                 if is_finish:
+                    prev_q_entry = None
                     if isinstance(queue_ctrl, dict):
-                        queue_ctrl.pop(qtype, None)
+                        prev_q_entry = queue_ctrl.pop(qtype, None)
                     elif isinstance(queue_ctrl, list):
+                        for q in queue_ctrl:
+                            if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") == qtype:
+                                prev_q_entry = q
+                                break
                         queue_ctrl = [
                             q for q in queue_ctrl
                             if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != qtype
                         ]
                         self.init_data["queueCtrl"] = queue_ctrl
+
+                    # Sync completed training troops/traps into armyCtrl.trainArmy (matches armyCtrl:armyQueueCallback, armyCtrl_dec.lua:133-141)
+                    if not is_cancel and qtype in self._ARMY_TRAINING_QUEUE_TYPES:
+                        prev_q_data = prev_q_entry.get("data") if isinstance(prev_q_entry, dict) and isinstance(prev_q_entry.get("data"), dict) else {}
+                        t_bid = data_ctx.get("bid") or event.get("bid") or prev_q_data.get("bid") or self._ARMY_QUEUE_TYPE_TO_BID.get(qtype)
+                        t_aid = data_ctx.get("armyid") or event.get("armyid") or prev_q_data.get("armyid")
+                        t_cnt = data_ctx.get("armycount") or event.get("armycount") or prev_q_data.get("armycount")
+                        speed_up = str(data_ctx.get("speedUpComplete") or event.get("speedUpComplete") or prev_q_data.get("speedUpComplete") or "")
+                        if speed_up not in ("1", "2") and t_bid is not None and t_aid is not None and t_cnt is not None:
+                            try:
+                                cnt_int = int(float(t_cnt))
+                            except (TypeError, ValueError):
+                                cnt_int = 0
+                            if cnt_int > 0:
+                                self._add_ready_train_army(str(t_bid), str(t_aid), cnt_int)
+
+                    # Sync completed research level into technologyCtrl (matches technologyCtrl:technologyQueueCallback)
+                    if not is_cancel and qtype in ("1212", "1250") and isinstance(data_ctx, dict):
+                        tech_ctrl = self.init_data.setdefault("technologyCtrl", {})
+                        if not isinstance(tech_ctrl, dict):
+                            tech_ctrl = {}
+                            self.init_data["technologyCtrl"] = tech_ctrl
+                        for k_tid, v_entry in data_ctx.items():
+                            if str(k_tid).isdigit() and isinstance(v_entry, list) and len(v_entry) >= 2:
+                                try:
+                                    t_id_val = v_entry[0] if v_entry[0] is not None else k_tid
+                                    t_lv_val = int(v_entry[1])
+                                    tech_ctrl[str(k_tid)] = [t_id_val, t_lv_val]
+                                except (TypeError, ValueError):
+                                    pass
                 else:
                     if isinstance(queue_ctrl, dict):
                         queue_ctrl[qtype] = copy.deepcopy(event)
@@ -1667,7 +1731,12 @@ class LiveMemoryEngine:
             iid = event.get("iid") or data_ctx.get("iid") or item.get("iid")
             b_index = event.get("index") or data_ctx.get("index") or item.get("index")
 
-            if is_finish and qtype != "1202" and (qtype in ("1200", "1201") or bid is not None or b_index is not None):
+            if (
+                is_finish
+                and qtype not in ("1202", "1212", "1250")
+                and qtype not in self._ARMY_TRAINING_QUEUE_TYPES
+                and (qtype in ("1200", "1201") or bid is not None or b_index is not None)
+            ):
                 blist = city_ctrl.get("blist", [])
                 if isinstance(blist, list):
                     target_b = None
@@ -3585,14 +3654,313 @@ class LiveMemoryEngine:
 
         return False
 
-    def _sync_hospital_queue_from_response(self, data: Dict[str, Any]) -> bool:
+    # Official building <-> queueType mapping from armyLogic.lua:158-178 & queueTypeDef.lua:11-56
+    _ARMY_BID_TO_QUEUE_TYPE: Dict[str, str] = {
+        "206": "1202",  # Hospital
+        "118": "1203",  # Infantry Barracks (Bubingying)
+        "116": "1204",  # Cavalry Stables (Qibingying)
+        "117": "1205",  # Archer Range (Gongbingying)
+        "119": "1206",  # Chariot Workshop (Zhanchegongfang)
+        "120": "1207",  # War Fortress (Zhanzhengbaolei)
+        "302": "1208",  # Elite Palace
+        "121": "1252",  # Drill Grounds
+    }
+    _ARMY_QUEUE_TYPE_TO_BID: Dict[str, str] = {
+        "1203": "118",
+        "1204": "116",
+        "1205": "117",
+        "1206": "119",
+        "1207": "120",
+        "1208": "302",
+        "1252": "121",
+    }
+    _ARMY_TRAINING_QUEUE_TYPES: FrozenSet[str] = frozenset({
+        "1203", "1204", "1205", "1206", "1207", "1208", "1252"
+    })
+
+    def _merge_army_info_dict(self, army_info: Dict[str, Any]) -> None:
+        """Merges an official armyInfo dict into self.init_data['armyCtrl'] safely in-place."""
+        army_ctrl = self.init_data.setdefault("armyCtrl", {})
+        if not isinstance(army_ctrl, dict):
+            army_ctrl = {}
+            self.init_data["armyCtrl"] = army_ctrl
+        for exact_key in ("totalArmy", "woundedArmy", "trainArmy", "singleTrainAddInfo"):
+            if exact_key in army_info and army_info[exact_key] is not None:
+                army_ctrl[exact_key] = copy.deepcopy(army_info[exact_key])
+        smart_deep_merge(army_ctrl, army_info, in_place=True)
+
+    def _add_ready_train_army(self, bid_str: str, armyid_str: str, add_count: int) -> None:
+        """Matches Lua armyCtrl:addTrainArmy (armyCtrl_dec.lua:355-377)."""
+        if add_count <= 0 or not bid_str or not armyid_str:
+            return
+        army_ctrl = self.init_data.setdefault("armyCtrl", {})
+        if not isinstance(army_ctrl, dict):
+            army_ctrl = {}
+            self.init_data["armyCtrl"] = army_ctrl
+        train_map = army_ctrl.setdefault("trainArmy", {})
+        if not isinstance(train_map, dict):
+            train_map = {}
+            army_ctrl["trainArmy"] = train_map
+        b_map = train_map.get(bid_str)
+        if not isinstance(b_map, dict):
+            b_map = {}
+            train_map[bid_str] = b_map
+        try:
+            prev_cnt = int(float(b_map.get(armyid_str, 0) or 0))
+        except (TypeError, ValueError):
+            prev_cnt = 0
+        b_map[armyid_str] = str(prev_cnt + add_count)
+
+    def _update_army_table_delta(self, section_key: str, armyid_str: str, delta: int) -> None:
+        """Matches Lua armyCtrl:updateArmyCount / updateWoundedArmy (armyCtrl_dec.lua:309-353)."""
+        if delta == 0 or not armyid_str:
+            return
+        army_ctrl = self.init_data.setdefault("armyCtrl", {})
+        if not isinstance(army_ctrl, dict):
+            army_ctrl = {}
+            self.init_data["armyCtrl"] = army_ctrl
+        sec = army_ctrl.setdefault(section_key, {})
+        if not isinstance(sec, dict):
+            sec = {}
+            army_ctrl[section_key] = sec
+        try:
+            cur_val = int(float(sec.get(armyid_str, 0) or 0))
+        except (TypeError, ValueError):
+            cur_val = 0
+        new_val = cur_val + delta
+        if new_val <= 0:
+            sec.pop(armyid_str, None)
+        else:
+            sec[armyid_str] = str(new_val)
+
+    def _sync_army_from_response(
+        self,
+        subcmd: str,
+        packet: Dict[str, Any],
+        req_data: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
         """
-        Synchronizes queueCtrl['1202'] (Hospital Cure Queue) directly from CMD 1005/4 response,
-        matching Lua armyCtrl:cureWoundedArmyRsp (armyCtrl_dec.lua:635-661).
+        Synchronizes armyCtrl and queueCtrl (1203..1208, 1252) directly from CMD 1005 responses,
+        matching Lua armyCtrl (armyCtrl_dec.lua:518-633, 691-738):
+          - 1005/1 (initArmyDataRsp)
+          - 1005/2 (trainArmyRsp: updates armyInfo + adds queue 1203..1208/1252 into queueCtrl)
+          - 1005/3 (fireArmyRsp: deducts dismissed troops or applies armyInfo)
+          - 1005/5 (getTrainArmyRsp: moves harvested trainArmy[bid] into totalArmy & clears finished queue)
+        """
+        touched: List[str] = []
+        p_data = packet.get("data")
+        if not isinstance(p_data, dict):
+            return touched
+
+        if subcmd == "1":
+            if "armyCtrl" not in p_data and not (
+                isinstance(p_data.get("retdata"), dict) and "armyCtrl" in p_data["retdata"]
+            ):
+                if any(k in p_data for k in ("totalArmy", "woundedArmy", "trainArmy")):
+                    self._merge_army_info_dict(p_data)
+                    touched.append("armyCtrl")
+            return touched
+
+        if subcmd == "2":
+            army_info = p_data.get("armyInfo")
+            if isinstance(army_info, dict):
+                self._merge_army_info_dict(army_info)
+                touched.append("armyCtrl")
+
+            if p_data.get("bFirstTrain") is True and not isinstance(p_data.get("retdata"), dict):
+                return touched
+
+            retdata = (
+                p_data.get("retdata")
+                if isinstance(p_data.get("retdata"), dict)
+                else (p_data if any(k in p_data for k in ("queuetype", "totaltime", "lefttime")) else None)
+            )
+            if not isinstance(retdata, dict):
+                return touched
+
+            req_d = req_data if isinstance(req_data, dict) else {}
+            bid_str = str(p_data.get("bid") or retdata.get("bid") or req_d.get("bid") or "").strip()
+            armyid_str = str(p_data.get("armyid") or retdata.get("armyid") or req_d.get("armyid") or "").strip()
+            armycount_str = str(p_data.get("armycount") or retdata.get("armycount") or req_d.get("armycount") or "").strip()
+            qt_str = str(retdata.get("queuetype") or self._ARMY_BID_TO_QUEUE_TYPE.get(bid_str, "")).strip()
+            if not qt_str:
+                return touched
+
+            try:
+                totaltime = float(retdata.get("totaltime", 0) or 0)
+            except (TypeError, ValueError):
+                totaltime = 0.0
+            raw_left = retdata.get("lefttime")
+            try:
+                lefttime = float(raw_left) if raw_left is not None else totaltime
+            except (TypeError, ValueError):
+                lefttime = totaltime
+
+            queue_ctrl = self.init_data.get("queueCtrl")
+            if not isinstance(queue_ctrl, (dict, list)):
+                queue_ctrl = {}
+                self.init_data["queueCtrl"] = queue_ctrl
+
+            if lefttime <= 0:
+                if isinstance(queue_ctrl, dict):
+                    if queue_ctrl.pop(qt_str, None) is not None:
+                        touched.append("queueCtrl")
+                else:
+                    new_list = [
+                        q for q in queue_ctrl
+                        if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != qt_str
+                    ]
+                    if len(new_list) != len(queue_ctrl):
+                        self.init_data["queueCtrl"] = new_list
+                        touched.append("queueCtrl")
+                return touched
+
+            now_server = self.get_server_time()
+            effective_start = now_server - max(0.0, totaltime - lefttime)
+            endtime = now_server + lefttime
+            raw_costres = retdata.get("costres")
+            entry: Dict[str, Any] = {
+                "qtype": qt_str,
+                "queuetype": qt_str,
+                "starttime": effective_start,
+                "totaltime": totaltime,
+                "lefttime": lefttime,
+                "endtime": endtime,
+                "data": {
+                    "bid": bid_str,
+                    "armyid": armyid_str,
+                    "armycount": armycount_str,
+                    "costres": copy.deepcopy(raw_costres) if isinstance(raw_costres, (dict, list)) else {},
+                },
+            }
+
+            if isinstance(queue_ctrl, dict):
+                queue_ctrl[qt_str] = entry
+            else:
+                replaced = False
+                for idx, q in enumerate(queue_ctrl):
+                    if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") == qt_str:
+                        queue_ctrl[idx] = entry
+                        replaced = True
+                        break
+                if not replaced:
+                    queue_ctrl.append(entry)
+
+            touched.append("queueCtrl")
+            return touched
+
+        if subcmd == "3":
+            army_info = p_data.get("armyInfo")
+            if isinstance(army_info, dict):
+                self._merge_army_info_dict(army_info)
+                touched.append("armyCtrl")
+                return touched
+            req_d = req_data if isinstance(req_data, dict) else {}
+            aid_str = str(p_data.get("armyid") or req_d.get("armyid") or "").strip()
+            raw_cnt = p_data.get("armycount") if p_data.get("armycount") is not None else req_d.get("armycount")
+            raw_otype = p_data.get("otype") if p_data.get("otype") is not None else req_d.get("otype", "0")
+            try:
+                cnt_int = int(float(raw_cnt or 0))
+            except (TypeError, ValueError):
+                cnt_int = 0
+            if aid_str and cnt_int > 0:
+                sec_name = "woundedArmy" if str(raw_otype) == "1" else "totalArmy"
+                self._update_army_table_delta(sec_name, aid_str, -cnt_int)
+                touched.append("armyCtrl")
+            return touched
+
+        if subcmd == "5":
+            req_d = req_data if isinstance(req_data, dict) else {}
+            bid_str = str(p_data.get("bid") or req_d.get("bid") or "").strip()
+            army_info = p_data.get("armyInfo")
+            if isinstance(army_info, dict):
+                self._merge_army_info_dict(army_info)
+                touched.append("armyCtrl")
+            elif bid_str:
+                army_ctrl = self.init_data.setdefault("armyCtrl", {})
+                if not isinstance(army_ctrl, dict):
+                    army_ctrl = {}
+                    self.init_data["armyCtrl"] = army_ctrl
+                train_map = army_ctrl.get("trainArmy")
+                if isinstance(train_map, dict):
+                    matched_keys = [k for k in list(train_map.keys()) if str(k).strip() == bid_str]
+                    for mk in matched_keys:
+                        harvested_map = train_map.pop(mk, None)
+                        if isinstance(harvested_map, dict):
+                            for k_aid, v_cnt in harvested_map.items():
+                                try:
+                                    c_int = int(float(v_cnt or 0))
+                                except (TypeError, ValueError):
+                                    c_int = 0
+                                if c_int > 0:
+                                    self._update_army_table_delta("totalArmy", str(k_aid), c_int)
+                        if "armyCtrl" not in touched:
+                            touched.append("armyCtrl")
+
+            if bid_str:
+                qt_for_bid = self._ARMY_BID_TO_QUEUE_TYPE.get(bid_str, "")
+                queue_ctrl = self.init_data.get("queueCtrl")
+                if isinstance(queue_ctrl, dict):
+                    stale_qids = [
+                        qk for qk, qv in list(queue_ctrl.items())
+                        if (qt_for_bid and str(qk) == qt_for_bid)
+                        or (isinstance(qv, dict) and str((qv.get("data") or {}).get("bid", "")) == bid_str)
+                    ]
+                    for qk in stale_qids:
+                        queue_ctrl.pop(qk, None)
+                    if stale_qids and "queueCtrl" not in touched:
+                        touched.append("queueCtrl")
+                elif isinstance(queue_ctrl, list):
+                    new_q = [
+                        qv for qv in queue_ctrl
+                        if not (
+                            isinstance(qv, dict)
+                            and (
+                                (qt_for_bid and str(qv.get("qtype") or qv.get("queuetype") or "") == qt_for_bid)
+                                or str((qv.get("data") or {}).get("bid", "")) == bid_str
+                            )
+                        )
+                    ]
+                    if len(new_q) != len(queue_ctrl):
+                        self.init_data["queueCtrl"] = new_q
+                        if "queueCtrl" not in touched:
+                            touched.append("queueCtrl")
+            return touched
+
+        return touched
+
+    def _sync_hospital_queue_from_response(
+        self,
+        data: Dict[str, Any],
+        req_data: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Synchronizes queueCtrl['1202'] (Hospital Cure Queue) and armyCtrl.woundedArmy directly
+        from CMD 1005/4 response, matching Lua armyCtrl:cureWoundedArmyRsp (armyCtrl_dec.lua:635-661).
         """
         retdata = data.get("retdata")
         if not isinstance(retdata, dict):
             return False
+
+        req_d = req_data if isinstance(req_data, dict) else {}
+        cured_map = (
+            data.get("armyinfo")
+            if isinstance(data.get("armyinfo"), dict)
+            else (req_d.get("armyinfo") if isinstance(req_d.get("armyinfo"), dict) else {})
+        )
+
+        # Sync woundedArmy (authoritative armyInfo if returned, else deduct cured batch safely)
+        army_info = data.get("armyInfo")
+        if isinstance(army_info, dict):
+            self._merge_army_info_dict(army_info)
+        elif cured_map:
+            for k_aid, v_cnt in cured_map.items():
+                try:
+                    c_int = int(float(v_cnt or 0))
+                except (TypeError, ValueError):
+                    c_int = 0
+                if c_int > 0:
+                    self._update_army_table_delta("woundedArmy", str(k_aid), -c_int)
 
         qt_str = str(retdata.get("queuetype") or "1202").strip() or "1202"
         try:
@@ -3612,19 +3980,18 @@ class LiveMemoryEngine:
 
         if lefttime <= 0:
             if isinstance(queue_ctrl, dict):
-                return queue_ctrl.pop(qt_str, None) is not None
-            new_list = [
-                q for q in queue_ctrl
-                if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != qt_str
-            ]
-            removed = len(new_list) != len(queue_ctrl)
-            if removed:
-                self.init_data["queueCtrl"] = new_list
-            return removed
+                queue_ctrl.pop(qt_str, None)
+            else:
+                self.init_data["queueCtrl"] = [
+                    q for q in queue_ctrl
+                    if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != qt_str
+                ]
+            return True
 
         now_server = self.get_server_time()
         effective_start = now_server - max(0.0, totaltime - lefttime)
         endtime = now_server + lefttime
+        raw_costres = retdata.get("costres")
 
         entry: Dict[str, Any] = {
             "qtype": qt_str,
@@ -3635,8 +4002,8 @@ class LiveMemoryEngine:
             "endtime": endtime,
             "data": {
                 "bid": "206",
-                "armyinfo": copy.deepcopy(data.get("armyinfo")) if isinstance(data.get("armyinfo"), dict) else {},
-                "costres": copy.deepcopy(retdata.get("costres")) if isinstance(retdata.get("costres"), dict) else {},
+                "armyinfo": copy.deepcopy(cured_map) if isinstance(cured_map, dict) else {},
+                "costres": copy.deepcopy(raw_costres) if isinstance(raw_costres, (dict, list)) else {},
                 "ishelp": 0,
             },
         }
@@ -3654,6 +4021,171 @@ class LiveMemoryEngine:
                 queue_ctrl.append(entry)
 
         return True
+
+    def _handle_notify_trevi_fountain(self, notify_data: Any) -> None:
+        """
+        Synchronizes NOTIFY_TREVIFOUNTAIN (subcmd 13) matching Lua treviFountainCtrl:notifyTreviFountainData:
+          - If entry.data is present: replaces originData with entry.data.
+          - If entry.multipleTimes is present: updates total free wishes (setting pornMultipleTimes=0 when data is absent).
+        """
+        tf = self.init_data.get("treviFountainCtrl")
+        if not isinstance(tf, dict):
+            tf = {}
+            self.init_data["treviFountainCtrl"] = tf
+
+        entries = notify_data if isinstance(notify_data, list) else ([notify_data] if isinstance(notify_data, dict) else [])
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            has_full_data = False
+            if isinstance(entry.get("data"), dict) and entry["data"]:
+                tf = copy.deepcopy(entry["data"])
+                self.init_data["treviFountainCtrl"] = tf
+                has_full_data = True
+            if entry.get("multipleTimes") is not None:
+                tf["multipleTimes"] = entry["multipleTimes"]
+                if not has_full_data and "pornMultipleTimes" not in entry:
+                    tf["pornMultipleTimes"] = 0
+                elif "pornMultipleTimes" in entry:
+                    tf["pornMultipleTimes"] = entry["pornMultipleTimes"]
+
+    def _sync_trevi_fountain_from_response(self, subcmd: str, data: Dict[str, Any]) -> bool:
+        """
+        Synchronizes treviFountainCtrl directly from CMD 1018 responses matching Lua treviFountainCtrl:
+          - 1018/1 (getInitTreviFountainRsp)
+          - 1018/2 (getMultipleRsp)
+        """
+        if subcmd not in ("1", "2") or not isinstance(data, dict) or not data:
+            return False
+        if "multipleTimes" not in data and "foodMultipleTimes" not in data:
+            return False
+        tf = self.init_data.get("treviFountainCtrl")
+        if isinstance(tf, dict):
+            tf.update(copy.deepcopy(data))
+        else:
+            self.init_data["treviFountainCtrl"] = copy.deepcopy(data)
+        return True
+
+    def _sync_technology_from_response(self, subcmd: str, packet: Dict[str, Any]) -> List[str]:
+        """
+        Synchronizes technologyCtrl and queueCtrl (1212/1250) from CMD 1017 responses
+        matching Lua technologyCtrl (1017/1 initTech, 1017/2 research, 1017/3 initQueue, 1017/4 cancel).
+        """
+        touched: List[str] = []
+        p_data = packet.get("data")
+
+        if subcmd == "1" and isinstance(p_data, dict):
+            self.init_data["technologyCtrl"] = copy.deepcopy(p_data)
+            touched.append("technologyCtrl")
+            return touched
+
+        if subcmd == "2" and isinstance(p_data, dict):
+            origin = p_data.get("data")
+            if isinstance(origin, dict):
+                self.init_data["technologyCtrl"] = copy.deepcopy(origin)
+                touched.append("technologyCtrl")
+
+            modify = p_data.get("modifyData")
+            try:
+                r_type = int(p_data.get("type", 1) or 1)
+            except (TypeError, ValueError):
+                r_type = 1
+
+            if isinstance(modify, list) and len(modify) >= 2:
+                tid_str = str(modify[0]).strip()
+                try:
+                    tgt_lv = int(modify[1])
+                except (TypeError, ValueError):
+                    tgt_lv = 1
+
+                tech_ctrl = self.init_data.setdefault("technologyCtrl", {})
+                if not isinstance(tech_ctrl, dict):
+                    tech_ctrl = {}
+                    self.init_data["technologyCtrl"] = tech_ctrl
+
+                if r_type == 2:
+                    tech_ctrl[tid_str] = [modify[0], tgt_lv]
+                    if "technologyCtrl" not in touched:
+                        touched.append("technologyCtrl")
+                elif r_type == 1:
+                    cur_entry = tech_ctrl.get(tid_str)
+                    cur_lv = int(cur_entry[1]) if isinstance(cur_entry, list) and len(cur_entry) >= 2 and str(cur_entry[1]).isdigit() else 0
+                    if cur_lv < tgt_lv:
+                        qt_str = "1250" if tid_str.startswith("110") else "1212"
+                        raw_rem = p_data.get("remainTime") or p_data.get("lefttime") or p_data.get("totaltime")
+                        try:
+                            dur = float(raw_rem) if raw_rem is not None else 0.0
+                        except (TypeError, ValueError):
+                            dur = 0.0
+                        if dur <= 0:
+                            try:
+                                from tasks.research import load_tech_prereqs
+                                dur = float(load_tech_prereqs().get(tid_str, {}).get(str(tgt_lv), {}).get("cost_time", 60) or 60)
+                            except Exception:
+                                dur = 60.0
+                        now_srv = self.get_server_time()
+                        q_entry = {
+                            "qtype": qt_str,
+                            "queuetype": qt_str,
+                            "starttime": now_srv,
+                            "totaltime": dur,
+                            "lefttime": dur,
+                            "endtime": now_srv + dur,
+                            "data": {tid_str: copy.deepcopy(modify), "ishelp": 0},
+                        }
+                        q_ctrl = self.init_data.setdefault("queueCtrl", {})
+                        if isinstance(q_ctrl, dict):
+                            q_ctrl[qt_str] = q_entry
+                        elif isinstance(q_ctrl, list):
+                            q_ctrl = [q for q in q_ctrl if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != qt_str]
+                            q_ctrl.append(q_entry)
+                            self.init_data["queueCtrl"] = q_ctrl
+                        if "queueCtrl" not in touched:
+                            touched.append("queueCtrl")
+            return touched
+
+        if subcmd == "3" and isinstance(p_data, dict):
+            q_ctrl = self.init_data.setdefault("queueCtrl", {})
+            now_srv = self.get_server_time()
+            try:
+                rem = float(p_data.get("remainTime", 0) or 0)
+            except (TypeError, ValueError):
+                rem = 0.0
+            extra = p_data.get("extraData")
+            if rem > 0 and isinstance(extra, dict) and extra:
+                q_entry = {
+                    "qtype": "1212",
+                    "queuetype": "1212",
+                    "starttime": now_srv,
+                    "totaltime": rem,
+                    "lefttime": rem,
+                    "endtime": now_srv + rem,
+                    "data": copy.deepcopy(extra),
+                }
+                if isinstance(q_ctrl, dict):
+                    q_ctrl["1212"] = q_entry
+                elif isinstance(q_ctrl, list):
+                    q_ctrl = [q for q in q_ctrl if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != "1212"]
+                    q_ctrl.append(q_entry)
+                    self.init_data["queueCtrl"] = q_ctrl
+            elif isinstance(q_ctrl, dict):
+                q_ctrl.pop("1212", None)
+            touched.append("queueCtrl")
+            return touched
+
+        if subcmd == "4":
+            qt_cancel = str(packet.get("queueType") or (p_data.get("queueType") if isinstance(p_data, dict) else None) or "1212")
+            q_ctrl = self.init_data.get("queueCtrl")
+            if isinstance(q_ctrl, dict) and q_ctrl.pop(qt_cancel, None) is not None:
+                touched.append("queueCtrl")
+            elif isinstance(q_ctrl, list):
+                new_q = [q for q in q_ctrl if isinstance(q, dict) and str(q.get("qtype") or q.get("queuetype") or "") != qt_cancel]
+                if len(new_q) != len(q_ctrl):
+                    self.init_data["queueCtrl"] = new_q
+                    touched.append("queueCtrl")
+            return touched
+
+        return touched
 
     # ──────────────────────────────────────────────────────────────────────────
     # Memory Readiness Gate

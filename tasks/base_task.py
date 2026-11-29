@@ -405,24 +405,29 @@ class BaseTask(ABC):
 
         init_data = getattr(self.conn, 'init_data', {}) if hasattr(self, 'conn') and self.conn else {}
 
-        # 1. استخراج بيانات التقنيات مع دعم الذاكرة الحية والحزم المؤقتة والاستعلام الشبكي
+        # 1. استخراج بيانات التقنيات من الذاكرة الحية أولاً (حتى لو كان technologyCtrl قاموساً فارغاً {} في القلاع الضعيفة)
         tech_data: Dict[str, Any] = {}
-        if isinstance(init_data, dict):
+        has_tech_loaded = False
+        if isinstance(init_data, dict) and 'technologyCtrl' in init_data:
             raw_tech = init_data.get('technologyCtrl')
-            if isinstance(raw_tech, dict) and raw_tech:
+            if isinstance(raw_tech, dict):
                 tech_data = raw_tech
+                has_tech_loaded = True
 
-        if not tech_data and hasattr(self, 'conn') and self.conn:
+        if not has_tech_loaded and hasattr(self, 'conn') and self.conn:
             cached = getattr(self.conn, 'cached_packets', {})
             resp_cached = cached.get(('1017', '1')) or cached.get(('1017', 1)) or cached.get((1017, 1))
-            if isinstance(resp_cached, dict) and resp_cached.get('err') == '0':
-                tech_data = resp_cached.get('data', {})
+            if isinstance(resp_cached, dict) and str(resp_cached.get('err', '')) == '0':
+                raw_d = resp_cached.get('data')
+                tech_data = raw_d if isinstance(raw_d, dict) else {}
+                has_tech_loaded = True
 
-        if not tech_data and allow_network and getattr(self, 'is_connected', False):
+        if not has_tech_loaded and allow_network and getattr(self, 'is_connected', False):
             try:
                 resp = await self.conn.query('1017', '1', {}, timeout=4)
-                if isinstance(resp, dict) and resp.get('err') == '0':
-                    tech_data = resp.get('data', {})
+                if isinstance(resp, dict) and str(resp.get('err', '')) == '0':
+                    raw_d = resp.get('data')
+                    tech_data = raw_d if isinstance(raw_d, dict) else {}
                     if isinstance(init_data, dict):
                         init_data['technologyCtrl'] = tech_data
             except Exception:

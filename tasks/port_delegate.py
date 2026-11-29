@@ -559,9 +559,17 @@ class PortDelegateTask(BaseTask):
         if not isinstance(time_rwd, dict):
             time_rwd = None
 
-        # إذا لم يتم فتح الحرب البحرية / الميناء إطلاقاً
-        if cur_level_id <= 0 and not time_rwd:
-            return False, "الحرب البحرية غير مفتوحة في القلعة حالياً", 0
+        # قفل اللعبة الرسمي للجائزة الآلية (islandCtrl.lua:855-870 / constant.lua: OFFLINE_UNLOCK = 4910103)
+        if cur_level_id < 4910103:
+            return False, f"الجائزة الآلية تفتح بعد إتمام المرحلة 4910103 (الحالي: {cur_level_id})", 0
+
+        # التحقق من مرور الحد الأدنى للتراكم (constant.lua: PVE_OFFLINE_TIME = 300 ثانية)
+        if isinstance(time_rwd, dict):
+            begin_ts = float(time_rwd.get("beginTime", 0) or 0)
+            prev_levels = time_rwd.get("levels")
+            has_prev_acc = isinstance(prev_levels, dict) and any(float(v or 0) > 0 for v in prev_levels.values())
+            if begin_ts > 0 and not has_prev_acc and (self.get_server_now() - begin_ts) < 300:
+                return False, "لم تمضِ 5 دقائق على آخر استلام للجائزة الآلية", 0
 
         old_points = self.get_island_points()
         try:

@@ -114,9 +114,16 @@ class MaterialWorkshopTask(BaseTask):
         self.selected_mids = parse_materials_choice(raw_mat)
 
     async def run(self) -> TaskResult:
+        # قفل اللعبة الرسمي (heroEquipmentCtrl.lua:532-536 / constant.lua: HERO_EQUIP_UNLOCKED_CASTLV_LV = 16)
+        castle_lv = self.get_castle_level()
+        if castle_lv < 16:
+            msg = f"ورشة المواد تفتح عند مستوى القلعة 16 (الحالي: {castle_lv}) — تم التخطي."
+            self.log.info(f"⏭️ {msg}")
+            return TaskResult.ok(msg, status="locked", retry_after=86400)
+
         self.log.debug("🔨 بدء مهمة ورشة المواد (إنتاج خامات العتاد)...")
 
-        now_ts = int(time.time())
+        now_ts = int(self.get_server_now())
 
         # 1. قراءة حالة مسار الإنتاج الحالي
         queue_ctrl = self.conn.init_data.get('queueCtrl', {})

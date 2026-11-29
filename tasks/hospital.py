@@ -102,8 +102,8 @@ class HospitalTask(BaseTask):
                 c_num = int(t_obj.get("cNum", t_obj.get("c_num", 0)))
                 l_num = int(t_obj.get("lNum", t_obj.get("l_num", 0)))
                 status = int(t_obj.get("status", 0))
-                # status == 4 (جاهزة للاستلام), status == 5 (تم استلامها), أو تحقيق الهدف المطلوب
-                is_done = (status in (4, 5)) or (l_num > 0 and c_num >= l_num)
+                # gTaskStatus (wholeDefine.lua): 3=COMPLETE (جاهزة للاستلام), 4=REWARD, 5=OVER
+                is_done = (status in (3, 4, 5)) or (l_num > 0 and c_num >= l_num)
                 remaining = max(0, l_num - c_num) if l_num > 0 else 0
                 return is_done, {
                     "found": True,
@@ -129,7 +129,7 @@ class HospitalTask(BaseTask):
                     l_num = int(task_obj.get("l_num", task_obj.get("lNum", 0)))
                     status = int(task_obj.get("status", 0))
                     is_finish = int(task_obj.get("is_finish", task_obj.get("isFinish", 0)))
-                    is_done = (status in (4, 5)) or (is_finish == 1) or (l_num > 0 and c_num >= l_num)
+                    is_done = (status in (3, 4, 5)) or (is_finish == 1) or (l_num > 0 and c_num >= l_num)
                     remaining = max(0, l_num - c_num) if l_num > 0 else 0
                     return is_done, {
                         "found": True,
@@ -160,54 +160,66 @@ class HospitalTask(BaseTask):
 
     def check_hospital_building(self) -> Tuple[bool, int, str]:
         """
-        التحقق من وجود مبنى المشفى في القلعة ومستواه من قائمة blist.
+        التحقق من وجود مبنى المشفى (bid=206) في القلعة ومستواه من قائمة blist.
+        ملاحظة رسمية (cityBuildingInfo.lua:1381-1386): المشفى يسمح بالعلاج (OpHeal)
+        حتى أثناء الترقية (CoolingOperateList) طالما كان مشيداً فعلاً (lv >= 1).
         يعيد: (متاح, المستوى, وصف الحالة)
         """
         city_ctrl = self.conn.init_data.get("cityCtrl", {})
         blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
 
         hospitals = []
-        for b in blist:
-            binfo = b.get("binfo", {}) if isinstance(b, dict) else {}
-            if str(binfo.get("bid")) == HOSPITAL_BID:
-                hospitals.append(binfo)
+        if isinstance(blist, list):
+            for b in blist:
+                if not isinstance(b, dict):
+                    continue
+                binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+                if str(binfo.get("bid")) == HOSPITAL_BID:
+                    hospitals.append(binfo)
 
         if not hospitals:
             return False, 0, "⚠️ لا يوجد مبنى مشفى (Hospital) مشيد بالقلعة!"
 
-        # اختيار أعلى مستوى للمشفى إن وجد أكثر من مبنى
-        max_lv = max(int(h.get("lv", 0)) for h in hospitals)
+        # اختيار أعلى مستوى للمشفى إن وجد أكثر من مبنى (مبنى بمستوى 0 قيد البناء الأولي لا يقبل العلاج)
+        max_lv = max(int(h.get("lv", 0) or 0) for h in hospitals)
         if max_lv <= 0:
-            return False, 0, "⚠️ مبنى المشفى ما زال قيد الإنشاء بمستوى 0!"
+            return False, 0, "⚠️ مبنى المشفى ما زال قيد الإنشاء الأولي بمستوى 0!"
 
         return True, max_lv, f"مشفى جاهز (مستوى {max_lv})"
 
     def check_hospital_queue(self) -> Tuple[bool, float, str]:
         """
-        فحص ما إذا كان المشفى قيد العلاج حالياً من طابور queueCtrl['1202'].
+        فحص ما إذا كان المشفى قيد العلاج حالياً من طابور queueCtrl['1202'] (يدعم dict و list).
         يعيد: (متاح للعلاج_الآن, الثواني_المتبقية, وصف_الحالة)
         """
         queue_ctrl = self.conn.init_data.get("queueCtrl", {})
-        if not isinstance(queue_ctrl, dict):
-            return True, 0.0, "لا توجد طوابير مسجلة (المشفى متاح)"
+        hosp_q: Optional[Dict[str, Any]] = None
 
-        # البحث عن طابور علاج المشفى بالمعرف الحصري 1202 (hostpital_queue)
-        # ملاحظة: طوابير 1200 و1201 هي طوابير ترقية المباني وليست طوابير علاج
-        hosp_q = queue_ctrl.get(HOSPITAL_QUEUE_TYPE)
-        if not hosp_q:
-            for qid, qdata in queue_ctrl.items():
+        if isinstance(queue_ctrl, dict):
+            hosp_q = queue_ctrl.get(HOSPITAL_QUEUE_TYPE)
+            if not isinstance(hosp_q, dict):
+                hosp_q = None
+                for qid, qdata in queue_ctrl.items():
+                    if isinstance(qdata, dict):
+                        q_t = str(qdata.get("qtype") or qdata.get("queuetype") or qid)
+                        if q_t == HOSPITAL_QUEUE_TYPE:
+                            hosp_q = qdata
+                            break
+        elif isinstance(queue_ctrl, list):
+            for qdata in queue_ctrl:
                 if isinstance(qdata, dict):
-                    if str(qdata.get("qtype")) == HOSPITAL_QUEUE_TYPE or str(qid) == HOSPITAL_QUEUE_TYPE:
+                    q_t = str(qdata.get("qtype") or qdata.get("queuetype") or "")
+                    if q_t == HOSPITAL_QUEUE_TYPE:
                         hosp_q = qdata
                         break
 
-        if not hosp_q or not isinstance(hosp_q, dict):
+        if not hosp_q:
             return True, 0.0, "طابور المشفى شاغر ومتاح للعلاج"
 
-        now_ts = time.time()
-        starttime = float(hosp_q.get("starttime", 0))
-        totaltime = float(hosp_q.get("totaltime", 0))
-        endtime = starttime + totaltime
+        now_ts = self.get_server_now()
+        starttime = float(hosp_q.get("starttime", 0) or 0)
+        totaltime = float(hosp_q.get("totaltime", 0) or 0)
+        endtime = float(hosp_q.get("endtime") or (starttime + totaltime))
 
         if endtime > now_ts:
             remain = endtime - now_ts
@@ -439,56 +451,12 @@ class HospitalTask(BaseTask):
 
         err = str(resp.get("err", "-1"))
         if err == "0":
-            data = resp.get("data", {})
-            retdata = data.get("retdata", {})
-            totaltime = float(retdata.get("totaltime", 0.0))
-            queuetype = str(retdata.get("queuetype", HOSPITAL_QUEUE_TYPE))
+            data = resp.get("data", {}) if isinstance(resp.get("data"), dict) else {}
+            retdata = data.get("retdata", {}) if isinstance(data.get("retdata"), dict) else {}
+            totaltime = float(retdata.get("totaltime", 0.0) or 0.0)
 
-            # تحديث الذاكرة المحلية للجلسة: خصم الجنود المعالجين فقط والحفاظ على بقية الجرحى
-            if "armyCtrl" in self.conn.init_data and isinstance(self.conn.init_data["armyCtrl"], dict):
-                cached_wounded = self.conn.init_data["armyCtrl"].get("woundedArmy")
-                if isinstance(cached_wounded, dict):
-                    for aid, cnt_str in armyinfo.items():
-                        c_rem = max(0, int(cached_wounded.get(aid, 0)) - int(cnt_str))
-                        if c_rem > 0:
-                            cached_wounded[aid] = str(c_rem)
-                        else:
-                            cached_wounded.pop(aid, None)
-
-            if "queueCtrl" in self.conn.init_data and isinstance(self.conn.init_data["queueCtrl"], dict):
-                self.conn.init_data["queueCtrl"][queuetype] = {
-                    "starttime": time.time(),
-                    "totaltime": totaltime,
-                    "qtype": queuetype,
-                    "data": {
-                        "bid": HOSPITAL_BID,
-                        "armyinfo": armyinfo,
-                        "costres": retdata.get("costres", {})
-                    }
-                }
-
-            # تحديث حالة مهمة علاج الجرحى في مهام الهيبة محلياً (إن وجدت)
-            merit = self.conn.init_data.get("meritoriousTaskCtrl")
-            if isinstance(merit, dict):
-                task_data = merit.setdefault("taskData", {})
-                if isinstance(task_data, dict):
-                    t_info = task_data.setdefault(str(PRESTIGE_CURE_QUEST_ID), {
-                        "id": PRESTIGE_CURE_QUEST_ID,
-                        "cNum": 0,
-                        "lNum": remaining_needed if remaining_needed > 0 else 500,
-                        "status": 2
-                    })
-                    if isinstance(t_info, dict):
-                        new_c = int(t_info.get("cNum", 0)) + heal_count
-                        t_info["cNum"] = new_c
-                        l_target = int(t_info.get("lNum", 0))
-                        if l_target > 0 and new_c >= l_target:
-                            t_info["status"] = 4  # أصبحت منجزة وجاهزة للاستلام فوراً
-
-                daily = merit.setdefault("daily_task", {})
-                if isinstance(daily, dict):
-                    daily[str(PRESTIGE_CURE_QUEST_ID)] = int(daily.get(str(PRESTIGE_CURE_QUEST_ID), 0)) + 1
-
+            # ملاحظة معمارية: تم تحديث queueCtrl['1202'] و armyCtrl.woundedArmy تلقائياً عبر LiveMemoryEngine
+            # عند استقبال استجابة 1005/4، بينما يتكفل إشعار السيرفر (NOTIFY_UNIVERSAL_TASK) بتحديث مهمة الهيبة.
             m, s = divmod(int(totaltime), 60)
             h, m = divmod(m, 60)
             dur_str = f"{h}س و{m}د" if h > 0 else f"{m}د و{s}ث"
@@ -497,7 +465,7 @@ class HospitalTask(BaseTask):
             self.log.info(f"✅ {succ_msg}")
             return TaskResult.ok(succ_msg, healed_count=heal_count, totaltime=totaltime)
 
-        # التعامل مع أخطاء السيرفر المعروفة
+        # التعامل مع أخطاء السيرفر المعروفة (errDef.lua)
         err_descriptions = {
             "1001": "طوابير العلاج ممتلئة بالكامل",
             "1002": "نقص في كمية الطعام (Food) المطلوبة للعلاج",
@@ -505,6 +473,7 @@ class HospitalTask(BaseTask):
             "1004": "نقص في كمية الحديد (Iron) المطلوبة للعلاج",
             "1005": "نقص في كمية الفضة/الألماس المطلوبة للعلاج",
             "4002": "المشفى مشغول في معالجة قوات أخرى حالياً",
+            "4007": "تجاوز عدد الجرحى المتاحين للعلاج (Err_ARMY_CURE_COUNT_OVER)",
         }
         err_msg = err_descriptions.get(err, f"كود خطأ غير معروف ({err})")
         self.log.warning(f"⚠️ تعذر بدء علاج الجرحى: {err_msg}")

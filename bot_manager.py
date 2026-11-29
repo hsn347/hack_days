@@ -42,14 +42,7 @@ import random
 
 from game_client import GameConnection, AccountSession
 from core.session_manager import SessionManager
-from core.castle_level_policy import (
-    ALLOWED_LOW_CASTLE_SKILLS,
-    LOW_CASTLE_MAX_LEVEL,
-    UNLOCK_CASTLE_LEVEL,
-    enforce_low_castle_config,
-    is_low_castle,
-    is_pipeline_task_allowed,
-)
+from core.castle_level_policy import is_pipeline_task_allowed
 from tasks.base_task import BaseTask
 from tasks.port import PortTask
 from tasks.train import TrainTask, BUILDING_TROOP_MAP, TYPE_ALIASES
@@ -1568,51 +1561,9 @@ class BotManager:
         return int(getattr(self, "castle_level", 0) or 0)
 
     def _enforce_castle_level_policy_at_cycle_start(self) -> int:
-        """
-        فحص مستوى القلعة الحقيقي في بداية كل دورة من الذاكرة الحية (0ms / Zero-Query):
-          - إذا كان 1 <= castle_lv <= 35:
-            1) تصفية self.config في الذاكرة لإبقاء المهام المسموحة فقط.
-            2) فحص الإعدادات المخزنة في SQLite وإطفاء أي مهمة مقفلة مفعّلة فعلياً
-               (بدون تلويث القاعدة بالقيم الافتراضية، ومع الحفاظ التام على عزل elf.formation_id).
-          - إذا كان castle_lv >= 36 أو 0 (غير محمّل بعد): لا يُجرى أي تعديل على إعدادات القلعة.
-        """
+        """تحديث مستوى القلعة الحالي للدورة من الذاكرة الحية دون المساس بإعدادات المستخدم."""
         castle_lv = self.get_castle_level()
         self._cycle_castle_level = castle_lv
-
-        if not is_low_castle(castle_lv, synced=True):
-            return castle_lv
-
-        sanitized_mem, _ = enforce_low_castle_config(self.config)
-        self.config = sanitized_mem
-
-        try:
-            from core.database import get_castle_by_id, get_castle, update_castle_config
-
-            cid = getattr(self, "castle_id", None)
-            uid = getattr(self, "user_id", None)
-            rec = get_castle_by_id(cid, uid) if cid else None
-            if not rec and getattr(self, "email", None):
-                rec = get_castle(self.email)
-
-            if rec:
-                target_cid = rec.get("castle_id") or cid
-                raw_cfg = rec.get("config")
-                if isinstance(raw_cfg, str):
-                    try:
-                        raw_cfg = json.loads(raw_cfg) if raw_cfg else {}
-                    except Exception:
-                        raw_cfg = {}
-                if isinstance(raw_cfg, dict) and raw_cfg:
-                    sanitized_db, db_changed = enforce_low_castle_config(raw_cfg)
-                    if db_changed and target_cid:
-                        update_castle_config(target_cid, sanitized_db, user_id=uid)
-                        self._log(
-                            f"🔒 قلعة مستوى {castle_lv} (≤{LOW_CASTLE_MAX_LEVEL}): "
-                            f"تم إطفاء وقفل {len(db_changed)} مهام غير مسموحة حتى مستوى {UNLOCK_CASTLE_LEVEL}+"
-                        )
-        except Exception as ex:
-            log.warning(f"⚠️ تعذر حفظ إطفاء المهام المقفلة في قاعدة البيانات: {ex}")
-
         return castle_lv
 
     def is_connection_alive(self) -> bool:
@@ -2203,26 +2154,28 @@ class BotManager:
         if not bool(res_cfg.get("enabled", True)):
             return self._log_skip(label, "غير مفعلة")
 
-        # فحص مبنى الأكاديمية (113) في الذاكرة الحية بنمط Zero-Request
-        blist = self.conn.init_data.get("cityCtrl", {}).get("blist", []) if self.conn and hasattr(self.conn, "init_data") else []
-        has_academy = any(
-            str(b.get("binfo", {}).get("bid")) == "113"
-            and str(b.get("binfo", {}).get("state")) != "8"
-            and int(b.get("binfo", {}).get("lv", 0)) >= 1
-            for b in blist if isinstance(b, dict)
-        )
-        if not has_academy:
-            return self._log_skip(label, "بدون أكاديمية")
-
         task_cfg = {
             "enabled": True,
             "tree": res_cfg.get("tree", "balanced"),
             "tech_id": res_cfg.get("tech_id", None),
             "check_only": bool(res_cfg.get("check_only", False))
         }
+        research_task = ResearchTask(self.conn, task_cfg)
+
+        ok_pre, pre_reason = research_task.check_prerequisites()
+        if not ok_pre:
+            return self._log_skip(label, pre_reason)
+
+        live_q = research_task.get_live_queue_status()
+        if live_q and live_q.get("is_busy"):
+            rem_str = f"{int(live_q.get('remain_time', 0))}ث"
+            return self._log_skip(label, f"طابور الأبحاث مشغول حالياً (متبقي {rem_str})")
+
+        if not task_cfg["check_only"] and research_task.has_live_tech_data() and not research_task.has_any_feasible_tech_live():
+            return self._log_skip(label, "لا يوجد بحث مستوفٍ للمتطلبات والموارد")
 
         self._log(f"▶️ بدء: {label}")
-        res = await self._run_bound_task(ResearchTask(self.conn, task_cfg))
+        res = await self._run_bound_task(research_task)
         self._log_task_result(label, res)
         return {"success": res.success, "message": res.message, "data": res.data}
 
@@ -2347,14 +2300,87 @@ class BotManager:
             selected_barracks = list(BUILDING_TROOP_MAP.keys())
             parsed_levels = {b: 10 for b in selected_barracks}
 
+        # فحص مسبق بالذاكرة الحية (0ms): استبعاد الثكنات غير المبنية وفحص الجاهز للاستلام أو الشاغر للتدريب
+        city_ctrl = self.conn.init_data.get("cityCtrl", {})
+        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
+        b_states: Dict[str, Tuple[int, int]] = {}
+        if isinstance(blist, list):
+            for b in blist:
+                if isinstance(b, dict):
+                    binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+                    bid_s = str(binfo.get("bid", ""))
+                    if bid_s:
+                        b_states[bid_s] = (int(binfo.get("lv", 0) or 0), int(binfo.get("state", 0) or 0))
+
+        built_selected = [b for b in selected_barracks if b_states.get(BUILDING_TROOP_MAP[b]["bid"], (0, 0))[0] > 0]
+        any_built_barracks = [
+            meta["bid"] for meta in BUILDING_TROOP_MAP.values()
+            if b_states.get(meta["bid"], (0, 0))[0] > 0
+        ]
+        if not built_selected and not any_built_barracks:
+            return self._log_skip(label, "لا توجد ثكنات مبنية في القلعة")
+
+        me = getattr(self.conn, "memory_engine", None)
+        now_srv = float(me.get_server_now()) if (me and hasattr(me, "get_server_now")) else time.time()
+        army_ctrl = self.conn.init_data.get("armyCtrl", {})
+        train_army = army_ctrl.get("trainArmy", {}) if isinstance(army_ctrl, dict) else {}
+        queue_ctrl = self.conn.init_data.get("queueCtrl", {})
+        q_entries: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(queue_ctrl, dict):
+            q_entries = [(str(k), v) for k, v in queue_ctrl.items() if isinstance(v, dict)]
+        elif isinstance(queue_ctrl, list):
+            q_entries = [(str(v.get("qtype") or v.get("queuetype") or ""), v) for v in queue_ctrl if isinstance(v, dict)]
+
+        def _get_q_for_meta(meta_obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            m_bid = meta_obj["bid"]
+            m_qt = meta_obj["queue_type"]
+            for qk, qv in q_entries:
+                q_bid = str((qv.get("data") or {}).get("bid", "")) if isinstance(qv.get("data"), dict) else ""
+                q_type = str(qv.get("qtype") or qv.get("queuetype") or qk)
+                if q_bid == m_bid or q_type == m_qt:
+                    return qv
+            return None
+
+        has_ready_harvest = False
+        for m_obj in BUILDING_TROOP_MAP.values():
+            m_bid = m_obj["bid"]
+            if b_states.get(m_bid, (0, 0))[0] <= 0:
+                continue
+            if isinstance(train_army, dict) and train_army.get(m_bid):
+                has_ready_harvest = True
+                break
+            qv = _get_q_for_meta(m_obj)
+            if isinstance(qv, dict):
+                end_f = float(qv.get("endtime") or (float(qv.get("starttime", 0) or 0) + float(qv.get("totaltime", 0) or 0)))
+                if end_f > 0 and now_srv >= end_f:
+                    has_ready_harvest = True
+                    break
+
+        idle_selected = []
+        for b in built_selected:
+            m_obj = BUILDING_TROOP_MAP[b]
+            b_lv, b_st = b_states.get(m_obj["bid"], (0, 0))
+            if b_lv <= 0 or b_st != 0:
+                continue
+            qv = _get_q_for_meta(m_obj)
+            if isinstance(qv, dict):
+                end_f = float(qv.get("endtime") or (float(qv.get("starttime", 0) or 0) + float(qv.get("totaltime", 0) or 0)))
+                if end_f > now_srv:
+                    continue
+            idle_selected.append(b)
+
+        if not has_ready_harvest and not idle_selected:
+            return self._log_skip(label, "جميع الثكنات المتاحة قيد التدريب أو الترقية")
+
+        effective_barracks = built_selected if built_selected else idle_selected
         task_train_config = {
-            "types": selected_barracks,
-            "levels": parsed_levels,
+            "types": effective_barracks,
+            "levels": {b: parsed_levels.get(b, 10) for b in effective_barracks},
             "count": "max"
         }
 
-        desc_list = [f"{BUILDING_TROOP_MAP[b]['name_ar']} T{parsed_levels.get(b, 10)}" for b in selected_barracks]
-        self._log(f"▶️ بدء: {label} ({', '.join(desc_list)})")
+        desc_list = [f"{BUILDING_TROOP_MAP[b]['name_ar']} T{parsed_levels.get(b, 10)}" for b in effective_barracks]
+        self._log(f"▶️ بدء: {label} ({', '.join(desc_list)})" if desc_list else f"▶️ بدء: {label} (جمع القوات الجاهزة)")
         res_train = await self._run_bound_task(TrainTask(self.conn, task_train_config), call_on_start=True)
         self._log_task_result(label, res_train)
         return {"success": res_train.success, "message": res_train.message, "data": res_train.data}
@@ -2523,9 +2549,6 @@ class BotManager:
             return self._log_skip(label, "غير مفعلة")
 
         target_skills = resolve_target_skills(skills_cfg)
-        castle_lv = self.get_castle_level()
-        if is_low_castle(castle_lv, synced=True):
-            target_skills = [k for k in target_skills if k in ALLOWED_LOW_CASTLE_SKILLS]
         if not target_skills:
             return self._log_skip(label, "لا توجد مهارات محددة")
 
@@ -2642,6 +2665,11 @@ class BotManager:
         if not bool(th_cfg.get("enabled", True)):
             return self._log_skip(label, "غير مفعلة")
 
+        # قفل اللعبة الرسمي (herotactic_research_config.lua: castleLv = 26 / buildingDefHeroTactics.lua)
+        castle_lv = self.get_castle_level()
+        if castle_lv < 26:
+            return self._log_skip(label, f"تفتح عند قلعة لفل 26 (الحالي: {castle_lv})")
+
         target_tactic = th_cfg.get("tactic") or th_cfg.get("mid", "القلعة الفارغة")
         target_mid = parse_tactic_choice(target_tactic)
         t_meta = TACTICS_MAP.get(target_mid, {"name_ar": str(target_tactic), "category": "", "icon": "📜"})
@@ -2687,13 +2715,7 @@ class BotManager:
         if not allow_gold:
             gold_times = 0
 
-        lord_ctrl = self.conn.init_data.get("lordInfoCtrl", {})
-        base_info = lord_ctrl.get("base", {})
-        castle_lv = base_info.get("level", 0)
-        res_display = "، ".join(res_list) if isinstance(res_list, list) else str(res_list)
-        label = "نافورة الأمنيات"
-        self._log(f"▶️ بدء: {label} ({res_display})")
-
+        castle_lv = self.get_castle_level()
         task_cfg = {
             "resources": res_list,
             "use_gold": allow_gold,
@@ -2702,8 +2724,19 @@ class BotManager:
             "max_gold": fountain_cfg.get("max_gold", 200),
             "castle_level": castle_lv,
         }
+        fountain_task = FountainTask(self.conn, task_cfg)
 
-        res = await self._run_bound_task(FountainTask(self.conn, task_cfg))
+        ok_pre, pre_reason = fountain_task.check_prerequisites()
+        if not ok_pre:
+            return self._log_skip(label, pre_reason)
+
+        if fountain_task.has_live_fountain_data() and fountain_task.get_live_free_wishes() <= 0:
+            return self._log_skip(label, "لا توجد أمنيات مجانية متاحة")
+
+        res_display = "، ".join(res_list) if isinstance(res_list, list) else str(res_list)
+        self._log(f"▶️ بدء: {label} ({res_display})")
+
+        res = await self._run_bound_task(fountain_task)
         self._log_task_result(label, res)
         return {"success": res.success, "message": res.message, "data": res.data}
 
@@ -2718,6 +2751,11 @@ class BotManager:
         mw_cfg = self.config.get("material_workshop", {})
         if not bool(mw_cfg.get("enabled", True)):
             return self._log_skip(label, "غير مفعلة")
+
+        # قفل اللعبة الرسمي (heroEquipmentCtrl.lua:532-536 / constant.lua: HERO_EQUIP_UNLOCKED_CASTLV_LV = 16)
+        castle_lv = self.get_castle_level()
+        if castle_lv < 16:
+            return self._log_skip(label, f"تفتح عند قلعة لفل 16 (الحالي: {castle_lv})")
 
         target_mats = mw_cfg.get("materials", "all")
         mids = parse_materials_choice(target_mats)
@@ -2941,6 +2979,61 @@ class BotManager:
         if not hosp_cfg.get("enabled", False):
             return self._log_skip(label, "غير مفعلة")
 
+        # فحص مسبق بالذاكرة الحية (0ms): وجود مبنى مشفى مشيد (bid=206, lv>=1) + طابور 1202 + وجود جرحى
+        city_ctrl = self.conn.init_data.get("cityCtrl", {})
+        blist = city_ctrl.get("blist", []) if isinstance(city_ctrl, dict) else []
+        hosp_lv = 0
+        if isinstance(blist, list):
+            for b in blist:
+                if isinstance(b, dict):
+                    binfo = b.get("binfo") if isinstance(b.get("binfo"), dict) else b
+                    if str(binfo.get("bid")) == "206":
+                        hosp_lv = max(hosp_lv, int(binfo.get("lv", 0) or 0))
+        if hosp_lv <= 0:
+            return self._log_skip(label, "لا يوجد مشفى مشيد في القلعة")
+
+        me = getattr(self.conn, "memory_engine", None)
+        now_srv = float(me.get_server_now()) if (me and hasattr(me, "get_server_now")) else time.time()
+        queue_ctrl = self.conn.init_data.get("queueCtrl", {})
+        hosp_q = None
+        if isinstance(queue_ctrl, dict):
+            hosp_q = queue_ctrl.get("1202")
+            if not isinstance(hosp_q, dict):
+                for qk, qv in queue_ctrl.items():
+                    if isinstance(qv, dict) and str(qv.get("qtype") or qv.get("queuetype") or qk) == "1202":
+                        hosp_q = qv
+                        break
+        elif isinstance(queue_ctrl, list):
+            for qv in queue_ctrl:
+                if isinstance(qv, dict) and str(qv.get("qtype") or qv.get("queuetype") or "") == "1202":
+                    hosp_q = qv
+                    break
+        if isinstance(hosp_q, dict):
+            end_f = float(hosp_q.get("endtime") or (float(hosp_q.get("starttime", 0) or 0) + float(hosp_q.get("totaltime", 0) or 0)))
+            if end_f > now_srv:
+                rem_m = max(1, int(end_f - now_srv) // 60)
+                return self._log_skip(label, f"قيد العلاج ({rem_m}د)")
+
+        army_ctrl = self.conn.init_data.get("armyCtrl", {})
+        wounded = army_ctrl.get("woundedArmy", {}) if isinstance(army_ctrl, dict) else {}
+        has_wounded = isinstance(wounded, dict) and any(str(k).isdigit() and str(v).isdigit() and int(v) > 0 for k, v in wounded.items())
+        if not has_wounded:
+            return self._log_skip(label, "لا يوجد جرحى")
+
+        mode = str(hosp_cfg.get("mode", "prestige")).lower().strip()
+        if mode != "all":
+            merit_ctrl = self.conn.init_data.get("meritoriousTaskCtrl", {})
+            t_data = merit_ctrl.get("taskData", {}) if isinstance(merit_ctrl, dict) else {}
+            t_obj = (t_data.get("4112009") or t_data.get(4112009)) if isinstance(t_data, dict) else None
+            if isinstance(t_obj, dict):
+                st = int(t_obj.get("status", 0) or 0)
+                c_num = int(t_obj.get("cNum", t_obj.get("c_num", 0)) or 0)
+                l_num = int(t_obj.get("lNum", t_obj.get("l_num", 0)) or 0)
+                if st in (3, 4, 5) or (l_num > 0 and c_num >= l_num):
+                    return self._log_skip(label, "مهمة الهيبة مكتملة مسبقاً")
+            elif isinstance(merit_ctrl, dict) and not (merit_ctrl.get("tasks") or merit_ctrl.get("daily_task")):
+                return self._log_skip(label, "مهمة الهيبة (#4112009) غير متاحة اليوم")
+
         self._log(f"▶️ بدء: {label}")
         res = await self._run_bound_task(HospitalTask(self.conn, hosp_cfg))
         self._log_task_result(label, res)
@@ -2987,6 +3080,18 @@ class BotManager:
 
         if not bool(auction_cfg.get("enabled", False)):
             return self._log_skip(label, "غير مفعلة")
+
+        # المزاد (2031) يتطلب مبنى السوق (BUILDID.MARKET = 112) وفق errDef.lua:696 (Err_SALES_ROOM_NO_MARKET=480009)
+        blist = (self.conn.init_data.get("cityCtrl") or {}).get("blist") or []
+        has_market = any(
+            isinstance(b, dict)
+            and str((b.get("binfo") if isinstance(b.get("binfo"), dict) else b).get("bid", "")) == "112"
+            and int((b.get("binfo") if isinstance(b.get("binfo"), dict) else b).get("lv", 0) or 0) >= 1
+            and int((b.get("binfo") if isinstance(b.get("binfo"), dict) else b).get("state", 0) or 0) != 8
+            for b in blist
+        ) if isinstance(blist, list) else False
+        if not has_market:
+            return self._log_skip(label, "مبنى السوق (112) غير مشيد")
 
         is_active, act_desc = await self.is_event_active("9001034")
         if not is_active:
@@ -3035,13 +3140,6 @@ class BotManager:
         elf_cfg = self.config.get("elf", {})
         if not isinstance(elf_cfg, dict) or not bool(elf_cfg.get("enabled", False)):
             self._log_skip("نخبة العفريت", "غير مفعلة")
-            return False
-
-        # قفل مهمة العفريت للقلاع مستوى 35 وما أقل مع الحفاظ على عزل elf عن march_manager (القاعدة 7)
-        castle_lv = self.get_castle_level()
-        if is_low_castle(castle_lv, synced=True):
-            self.disable_elf_task()
-            self._log_skip("نخبة العفريت", f"مقفلة للقلعة {castle_lv}/{UNLOCK_CASTLE_LEVEL}+")
             return False
 
         # 🛑 فحص بوابة جاهزية الذاكرة الصارمة لبوت العفريت ذي الأولوية

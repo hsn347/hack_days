@@ -576,7 +576,7 @@ with db.get_connection() as conn:
     conn.execute('''
         UPDATE castle_states 
         SET state='idle', conn_state='idle', conn_message='تم إيقاف البوت بواسطة المشرف'
-        WHERE conn_state NOT IN ('sealed_banned', 'banned') AND state NOT IN ('banned')
+        WHERE COALESCE(lower(conn_state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending') AND COALESCE(lower(state), '') NOT IN ('sealed', 'sealed_banned', 'banned', 'error', 'pending')
     ''')
     conn.commit()
 print('DB Reset Done')

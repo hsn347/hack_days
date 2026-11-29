@@ -1735,9 +1735,6 @@ def update_castle_config(
                 current_config = {}
 
         merged_config = _sanitize_castle_config(_deep_merge_dict(current_config, config_dict))
-        from core.castle_level_policy import is_low_castle, enforce_low_castle_config
-        if is_low_castle(row_dict.get("castle_level"), bool(row_dict.get("castle_level_synced", 0))):
-            merged_config, _ = enforce_low_castle_config(merged_config)
         config_json = json.dumps(merged_config, ensure_ascii=False)
         new_version = current_version + 1
         now_iso = datetime.now(timezone.utc).isoformat()

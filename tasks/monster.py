@@ -730,7 +730,7 @@ class MonsterTask(BaseTask):
         if alliance_id == 0:
             return False, "مهاجمة نخبة المتمردين تتطلب الانضمام إلى تحالف لفتح مسيرة الحشد (Rally). القلعة ليست في تحالف حالياً."
 
-        # 2. فحص قاعة الحرب (bid 115)
+        # 2. فحص قاعة الحرب الرسمية (BUILDID.HALL_OF_WAR = 122 في buildDef.lua:197)
         blist = self.conn.init_data.get('cityCtrl', {}).get('blist', [])
         if not isinstance(blist, list):
             blist = []
@@ -740,11 +740,11 @@ class MonsterTask(BaseTask):
                 b_info = b.get('binfo', b)
                 if isinstance(b_info, dict):
                     bid = str(b_info.get('bid', ''))
-                    if bid == '115':
-                        hall_of_war_lv = max(hall_of_war_lv, int(b_info.get('lv', 1)))
+                    if bid == '122' and int(b_info.get('state', 0) or 0) != 8:
+                        hall_of_war_lv = max(hall_of_war_lv, int(b_info.get('lv', 0) or 0))
 
         if hall_of_war_lv == 0:
-            return False, "مهاجمة نخبة المتمردين تتطلب بناء 'قاعة الحرب' (مبنى 115) لتفعيل الحشود. المبنى غير مشيد في القلعة."
+            return False, "مهاجمة نخبة المتمردين تتطلب بناء 'قاعة الحرب' (مبنى 122) لتفعيل الحشود. المبنى غير مشيد في القلعة."
 
         return True, ""
 

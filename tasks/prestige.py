@@ -687,41 +687,55 @@ class PrestigeTask(BaseTask):
 
     def get_busy_training_barracks(self) -> Set[str]:
         """
-        فحص المنشآت التي تجري فيها عملية تدريب فعلياً حالياً من queueCtrl بالذاكرة الحية (RAM / Zero-Request).
+        فحص المنشآت التي تجري فيها عملية تدريب أو ترقية فعلياً حالياً من الذاكرة الحية (RAM / Zero-Request).
         ترجع مجموعة بأسماء الأنواع المشغولة ('infantry', 'cavalry', 'archers', 'chariots', 'traps').
         """
         BID_TO_TYPE = {
-            "118": "infantry",  # ثكنة المشاة
-            "116": "cavalry",   # ثكنة الفرسان / الخيالة
-            "117": "archers",   # ثكنة الرماة
-            "119": "chariots",  # مصنع العربات
-            "120": "traps",     # حصن الحرب / الفخاخ
+            "118": "infantry",  # ثكنة المشاة (queue 1203)
+            "116": "cavalry",   # ثكنة الفرسان / الخيالة (queue 1204)
+            "117": "archers",   # ثكنة الرماة (queue 1205)
+            "119": "chariots",  # مصنع العربات (queue 1206)
+            "120": "traps",     # حصن الحرب / الفخاخ (queue 1207)
         }
         QTYPE_TO_TYPE = {
-            "1206": "infantry",
+            "1203": "infantry",
             "1204": "cavalry",
             "1205": "archers",
-            "1203": "chariots",
+            "1206": "chariots",
             "1207": "traps",    # طابور حصن الحرب
         }
-        now_ts = int(time.time())
+        now_ts = self.get_server_now()
         queue_ctrl = self.conn.init_data.get("queueCtrl", {})
         busy_types: Set[str] = set()
 
+        entries: List[Tuple[str, Dict[str, Any]]] = []
         if isinstance(queue_ctrl, dict):
-            for qkey, qdata in queue_ctrl.items():
-                if not isinstance(qdata, dict):
-                    continue
-                qtype_str = str(qdata.get("qtype") or qdata.get("queuetype") or qkey)
-                bid_str = str(qdata.get("data", {}).get("bid", ""))
+            entries = [(str(k), v) for k, v in queue_ctrl.items() if isinstance(v, dict)]
+        elif isinstance(queue_ctrl, list):
+            entries = [
+                (str(v.get("qtype") or v.get("queuetype") or ""), v)
+                for v in queue_ctrl
+                if isinstance(v, dict)
+            ]
 
-                t_type = BID_TO_TYPE.get(bid_str) or QTYPE_TO_TYPE.get(qtype_str)
-                if t_type:
-                    start_t = int(qdata.get("starttime", 0))
-                    total_t = int(qdata.get("totaltime", 0))
-                    # المنشأة مشغولة إذا كان وقت الانتهاء لم يحل بعد
-                    if start_t + total_t > now_ts:
-                        busy_types.add(t_type)
+        for qkey, qdata in entries:
+            qtype_str = str(qdata.get("qtype") or qdata.get("queuetype") or qkey)
+            q_inner = qdata.get("data") if isinstance(qdata.get("data"), dict) else {}
+            bid_str = str(q_inner.get("bid", ""))
+
+            t_type = BID_TO_TYPE.get(bid_str) or QTYPE_TO_TYPE.get(qtype_str)
+            if t_type:
+                start_t = float(qdata.get("starttime", 0) or 0)
+                total_t = float(qdata.get("totaltime", 0) or 0)
+                end_t = float(qdata.get("endtime") or (start_t + total_t))
+                if end_t > now_ts:
+                    busy_types.add(t_type)
+
+        # المنشأة التي قيد البناء/الترقية حالياً (state != 0) لا تقبل التدريب وفق CoolingOperateList
+        for bid_str, t_type in BID_TO_TYPE.items():
+            b_lv, b_state = self.get_building_info(bid_str)
+            if b_lv > 0 and b_state != 0:
+                busy_types.add(t_type)
 
         return busy_types
 
@@ -729,9 +743,18 @@ class PrestigeTask(BaseTask):
         """
         تدريب الجنود وتصنيع الفخاخ لمهام الهيبة مع الفحص المسبق الذكي (Zero-Request):
           1. فحص اكتمال مهام تدريب الجنود والفخاخ في الهيبة مسبقاً (4112010 - 4112014) لتوفير الموارد.
-          2. فحص طوابير التدريب الجارية في الثكنات وحصن الحرب من queueCtrl وتجنب المشغولة.
+          2. استبعاد المنشآت غير المبنية في القلعة (0ms) وفحص طوابير التدريب/الترقية الجارية في queueCtrl.
           3. تدريب الجنود الشاغرين (250 مستوى 1) وتصنيع فخاخ الحصن (250 وحدة) للهيبة فقط.
         """
+        TYPE_TO_BID = {
+            "infantry": "118",
+            "cavalry": "116",
+            "archers": "117",
+            "chariots": "119",
+            "traps": "120",
+        }
+        BID_TO_TYPE = {v: k for k, v in TYPE_TO_BID.items()}
+
         # 1. فحص اكتمال مهام تدريب الجنود والفخاخ بالهيبة في الذاكرة الحية
         t_status = self.get_prestige_train_status()
         if t_status["all_done"]:
@@ -756,24 +779,43 @@ class PrestigeTask(BaseTask):
         needed_names = ", ".join(TRAIN_TYPE_NAMES_AR.get(t, t) for t in needed_types)
         self.log.info(f"📋 حالة مهام تدريب الهيبة: مكتمل [{done_names}] | متبقي بحاجة لتدريب [{needed_names}]")
 
-        # 2. فحص طوابير التدريب الجارية حالياً في الذاكرة الحية (الثكنات وحصن الحرب)
+        # 2. استبعاد المنشآت غير المبنية في القلعة (lv <= 0) وفحص الطوابير المشغولة بالذاكرة الحية (0ms)
+        unbuilt_types: Set[str] = set()
+        for t in needed_types:
+            b_lv, _ = self.get_building_info(TYPE_TO_BID.get(t, ""))
+            if b_lv <= 0:
+                unbuilt_types.add(t)
+
         busy_types = self.get_busy_training_barracks()
-        available_types = [t for t in needed_types if t not in busy_types]
+        available_types = [t for t in needed_types if t not in unbuilt_types and t not in busy_types]
 
         if not available_types:
-            busy_str = ", ".join(TRAIN_TYPE_NAMES_AR.get(t, t) for t in busy_types) if busy_types else "الكل"
-            self.log.info(
-                f"⏳ [طوابير مشغولة] جميع المنشآت المطلوبة قيد التدريب حالياً ({busy_str}) "
-                f"— يتم التخطي لتفادي التعارض مع التدريب الجاري."
-            )
+            active_busy = [t for t in needed_types if t in busy_types]
+            if active_busy:
+                busy_str = ", ".join(TRAIN_TYPE_NAMES_AR.get(t, t) for t in active_busy)
+                self.log.info(
+                    f"⏳ [طوابير مشغولة] جميع المنشآت المبنية المطلوبة قيد التدريب/الترقية حالياً ({busy_str}) "
+                    f"— يتم التخطي لتفادي التعارض مع التدريب الجاري."
+                )
+                return {
+                    "success": True,
+                    "skipped": True,
+                    "busy": list(busy_types | unbuilt_types),
+                    "trained": [],
+                    "trained_count": 0,
+                    "busy_count": len(active_busy),
+                    "message": f"المنشآت المطلوبة مشغولة بالتدريب حالياً ({busy_str})"
+                }
+            unbuilt_str = ", ".join(TRAIN_TYPE_NAMES_AR.get(t, t) for t in unbuilt_types) or "الكل"
+            self.log.info(f"⏭️ [ذاكرة حية] المنشآت المطلوبة لتدريب الهيبة غير مشيدة بعد ({unbuilt_str}) — تم التخطي.")
             return {
                 "success": True,
                 "skipped": True,
-                "busy": True,
+                "busy": list(unbuilt_types),
                 "trained": [],
                 "trained_count": 0,
-                "busy_count": len(busy_types),
-                "message": f"المنشآت المطلوبة مشغولة بالتدريب حالياً ({busy_str})"
+                "busy_count": 0,
+                "message": f"المنشآت المطلوبة غير مشيدة بعد ({unbuilt_str})"
             }
 
         avail_str = ", ".join(TRAIN_TYPE_NAMES_AR.get(t, t) for t in available_types)
@@ -783,7 +825,7 @@ class PrestigeTask(BaseTask):
         train_traps = "traps" in available_types
 
         trained_all: List[str] = []
-        busy_all: List[str] = list(busy_types)
+        busy_all: List[str] = list(busy_types | unbuilt_types)
         success_all = True
         messages: List[str] = []
 
@@ -791,7 +833,7 @@ class PrestigeTask(BaseTask):
         if troop_types:
             try:
                 train_cfg = {
-                    "types": troop_types,  # تدريب الأنواع الشاغرة والمطلوبة فقط
+                    "types": troop_types,  # تدريب الأنواع الشاغرة والمبنية فقط
                     "level": 1,            # مستوى 1 لجميع الأنواع
                     "count": 250,          # 250 وحدة لكل نوع
                 }
@@ -800,11 +842,22 @@ class PrestigeTask(BaseTask):
                 await train_task.on_start()
                 res = await train_task.run()
                 self.log.info(f"🏁 اكتمل تدريب الجنود: {res.message if res else 'تم التنفيذ'}")
-                data = res.data if (res and res.data) else {}
-                trained_troops = data.get("trained", [])
-                busy_troops = data.get("busy", [])
-                trained_all.extend(trained_troops)
-                busy_all.extend(busy_troops)
+                raw_res_data = res.data if (res and isinstance(res.data, dict)) else {}
+                data = raw_res_data.get("data") if isinstance(raw_res_data.get("data"), dict) else raw_res_data
+                for item in data.get("trained", []):
+                    if isinstance(item, dict):
+                        t_canon = BID_TO_TYPE.get(str(item.get("bid", ""))) or str(item.get("type", ""))
+                        if t_canon:
+                            trained_all.append(t_canon)
+                    elif item:
+                        trained_all.append(str(item))
+                for item in data.get("busy", []):
+                    if isinstance(item, dict):
+                        b_canon = BID_TO_TYPE.get(str(item.get("bid", ""))) or str(item.get("type", ""))
+                        if b_canon:
+                            busy_all.append(b_canon)
+                    elif item:
+                        busy_all.append(str(item))
                 if res and res.success:
                     messages.append(res.message or "تم تدريب الجنود")
                 else:
@@ -843,13 +896,15 @@ class PrestigeTask(BaseTask):
                 self.log.warning(f"⚠️ خطأ في مهمة تصنيع الفخاخ: {e}")
                 messages.append(str(e))
 
+        dedup_busy = list(dict.fromkeys(str(x) for x in busy_all if x))
+        dedup_trained = list(dict.fromkeys(str(x) for x in trained_all if x))
         return {
             "success": success_all,
             "message": " | ".join(messages) if messages else "تم التنفيذ",
-            "trained": trained_all,
-            "trained_count": len(trained_all),
-            "busy": list(set(busy_all)),
-            "busy_count": len(set(busy_all)),
+            "trained": dedup_trained,
+            "trained_count": len(dedup_trained),
+            "busy": dedup_busy,
+            "busy_count": len(dedup_busy),
         }
 
     # ════════════════════════════════════════════════════════════════
@@ -860,6 +915,14 @@ class PrestigeTask(BaseTask):
         """
         تدريب فخاخ حصن الحرب بالحد الأقصى التلقائي (auto).
         """
+        fortress_lv, fortress_state = self.get_building_info("120")
+        if fortress_lv <= 0:
+            self.log.info("⏭️ [حصن الحرب] مبنى حصن الحرب (bid: 120) غير مشيد في القلعة — تم التخطي.")
+            return {"success": True, "skipped": True, "message": "حصن الحرب غير مشيد"}
+        if fortress_state != 0 or "traps" in self.get_busy_training_barracks():
+            self.log.info("⏳ [حصن الحرب] حصن الحرب مشغول بالتدريب أو الترقية حالياً — تم التخطي.")
+            return {"success": True, "skipped": True, "message": "حصن الحرب مشغول"}
+
         self.log.info("🏰 ───【 الخطوة 4: حصن الحرب — تدريب الفخاخ تلقائياً 】───")
         try:
             fortress_cfg = {
@@ -946,19 +1009,18 @@ class PrestigeTask(BaseTask):
                 "message": f"مكتملة مسبقاً ({q_info['c_num']}/{q_info['l_num']})"
             }
 
-        # فحص إضافي عبر CMD 1067 / subcmd 1 و badgeExchangeCtrl
-        cur_num = 0
-        try:
-            r1 = await self.conn.query("1067", "1", {}, timeout=5)
-            if r1 and str(r1.get("err", "0")) == "0":
-                cur_num = int(r1.get("curExchangeNum", 0))
-        except Exception as e:
-            self.log.debug(f"استعلام 1067/1 لم يكتمل: {e}")
-
-        if cur_num == 0:
-            bctrl = self.conn.init_data.get("badgeExchangeCtrl", {})
-            if isinstance(bctrl, dict):
-                cur_num = int(bctrl.get("curExchangeNum", 0))
+        # الاعتماد على الذاكرة الحية badgeExchangeCtrl أولاً (Zero-Query)، والرجوع إلى 1067/1 فقط إذا غابت من الذاكرة
+        bctrl = self.conn.init_data.get("badgeExchangeCtrl")
+        if isinstance(bctrl, dict) and "curExchangeNum" in bctrl:
+            cur_num = int(bctrl.get("curExchangeNum", 0) or 0)
+        else:
+            cur_num = 0
+            try:
+                r1 = await self.conn.query("1067", "1", {"badgeType": 1}, timeout=5)
+                if r1 and str(r1.get("err", "0")) == "0":
+                    cur_num = int(r1.get("curExchangeNum", 0) or 0)
+            except Exception as e:
+                self.log.debug(f"استعلام 1067/1 لم يكتمل: {e}")
 
         # التحقق من أن تكلفة التبديل لا تتجاوز 300,000 (التبديل الأول فقط = 300k، ما بعده يتجاوز 300k)
         if cur_num >= 1:

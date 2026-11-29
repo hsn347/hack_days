@@ -1,38 +1,6 @@
-# -*- coding: utf-8 -*-
 """
 tasks/tactics_hall.py — مهمة قاعة الاستراتيجيات، سحب كتب التكتيكات وتطوير الأبحاث تلقائياً
 ══════════════════════════════════════════════════════════════════════════════════════
-
-بروتوكول قاعة الاستراتيجيات (Hero Tactical Hall / Tactics Hall):
-  - سحب كتب التكتيكات المجانية: cmd: "2058", subcmd: "1", data: {"nSubType": 1, "nType": 5}
-  - التحقق من التوفر المجاني:     heroEnlistCtrl.heroEnlistData['5'] (leftTimes > 0 و canusetime <= now)
-  - بدء البحث التكتيكي:         cmd: "3137", subcmd: "1", data: {"mid": tactic_mid}
-  - استلام البحث المكتمل:       cmd: "3137", subcmd: "2"
-  - مسار البحث الجاري:           queueCtrl['1257']
-
-قائمة الأبحاث الـ 17 المتاحة:
-  ⚔️ الحرب (War):
-    - القلعة الفارغة (91010000)
-    - قمة الاتقان (91010015)
-    - الرماية الفردية (91010012)
-    - الضرر الجانبي (91010014)
-    - الرمح الثاقب (91010013)
-    - سرعة البرق (91010016)
-
-  🏗️ التطوير (Development):
-    - البحث الكامل (91010001)
-    - التعزيز الكامل (91010002)
-    - المساعي الاكاديمية (91010011)
-    - السيل الدافق (91010003)
-
-  🛡️ الدعم (Support):
-    - جنود الحرب (91010004)
-    - التدريب المكثف للفرسان (91010009)
-    - التدريب الجدي للمشاة (91010006)
-    - تدريب مكثف للرماة والنشاب (91010007)
-    - القعر العميق (91010005)
-    - القنبلة الدخانية (91010010)
-    - التدريب المكثف للعربات (91010008)
 
 الاستخدام كملف مستقل:
     python tasks/tactics_hall.py --email "samartilleli@yopmail.com" --tactic "القلعة الفارغة"
@@ -167,7 +135,7 @@ class TacticsHallTask(BaseTask):
           2. أو فحص طابور البحث التكتيكي 1257 في queueCtrl إذا كان قد انقضى وقته (endTime <= now).
         """
         init_data = getattr(self.conn, "init_data", {}) or {}
-        now_ts = int(time.time())
+        now_ts = int(self.get_server_now())
 
         # 1. فحص قائمة الجوائز الجاهزة mList (الأصل الرسمي في بروتوكول اللعبة)
         hall_ctrl = init_data.get("heroTacticalHallAgCtrl") or init_data.get("heroTacticalHallCtrl", {})
@@ -199,7 +167,7 @@ class TacticsHallTask(BaseTask):
         - إذا كانت متوفرة مجاناً: تنفيذ الطلب واستلام المكافأة.
         - إذا لم تتوفر (نفدت المحاولات أو قيد التهدئة): يتم التجاهل فوراً دون إرسال أي طلب لمنع صرف الذهب.
         """
-        now_ts = int(time.time())
+        now_ts = int(self.get_server_now())
         enlist_ctrl = self.conn.init_data.get('heroEnlistCtrl', {})
         if not isinstance(enlist_ctrl, dict):
             return {"collected": False, "reason": "no_enlist_ctrl"}
@@ -265,10 +233,17 @@ class TacticsHallTask(BaseTask):
             return {"collected": False, "reason": f"error_{err_code}"}
 
     async def run(self) -> TaskResult:
+        # قفل اللعبة الرسمي (herotactic_research_config.lua: castleLv = 26 / buildingDefHeroTactics.lua)
+        castle_lv = self.get_castle_level()
+        if castle_lv < 26:
+            msg = f"قاعة الاستراتيجيات تفتح عند مستوى القلعة 26 (الحالي: {castle_lv}) — تم التخطي."
+            self.log.info(f"⏭️ {msg}")
+            return TaskResult.ok(msg, status="locked", retry_after=86400)
+
         t_info = TACTICS_MAP.get(self.target_mid, {"name_ar": f"بحث #{self.target_mid}", "category": "", "icon": "📜"})
         self.log.debug(f"🏛️ بدء مهمة قاعة الاستراتيجيات | البحث المستهدف: {t_info['icon']} [{t_info['name_ar']}] ({t_info['category']})...")
 
-        now_ts = int(time.time())
+        now_ts = int(self.get_server_now())
         actions_performed: List[str] = []
 
         # ── الخطوة 1: فحص وجمع كتب التكتيكات المجانية (cmd: 2058 / nType: 5) ──
@@ -337,7 +312,13 @@ class TacticsHallTask(BaseTask):
                 }
             )
 
-        # ── الخطوة 4: لا يوجد بحث جاري (المسار فارغ) — بدء البحث المطلوب من المستخدم ──
+        # ── الخطوة 4: فحص الحد اليومي للبحث (study=3 في herotactic_research_config.lua) قبل إرسال 3137/1 ──
+        hall_ctrl = self.conn.init_data.get("heroTacticalHallAgCtrl") or self.conn.init_data.get("heroTacticalHallCtrl", {})
+        if isinstance(hall_ctrl, dict) and int(hall_ctrl.get("makeTimes", 0) or 0) >= 3:
+            msg = "تم استهلاك الحد اليومي لأبحاث قاعة الاستراتيجيات (3/3) — تم التخطي لمنع رفض السيرفر."
+            self.log.info(f"⏭️ {msg}")
+            return TaskResult.ok(msg, status="no_attempts_left", retry_after=3600, data={"actions": actions_performed, "free_draw": free_draw_result})
+
         self.log.info(f"🚀 مسار الأبحاث فارغ وجاهز! جاري بدء تطوير: {t_info['icon']} [{t_info['name_ar']}]...")
 
         payload = {"mid": self.target_mid}

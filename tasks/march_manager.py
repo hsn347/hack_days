@@ -49,7 +49,6 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from tasks.base_task import BaseTask, TaskResult
-from core.castle_level_policy import is_march_priority_allowed
 from game_client import GameConnection
 from tasks.stronghold import StrongholdTask
 from tasks.gather import GatherTask
@@ -1637,21 +1636,11 @@ class MarchManagerTask(BaseTask):
             "gather": self.execute_priority_gather,
         }
 
-        live_castle_lv = self.extract_castle_level_from_init(getattr(self.conn, "init_data", None))
-
         for p_key in self.priority_order:
             # فحص انتهاء الوقت الكلي للمهمة
             if self.is_time_expired():
                 self.log.warning("⏱️ انتهت المهلة الزمنية للمهمة (20 دقيقة) — إيقاف متابعة باقي الأولويات.")
                 break
-
-            combat_cfg = self.config.get("combat")
-            combat_choice = str(combat_cfg.get("choice", "invaders") or "invaders") if isinstance(combat_cfg, dict) else "invaders"
-            allowed, lock_reason = is_march_priority_allowed(p_key, live_castle_lv, combat_choice=combat_choice)
-            if not allowed:
-                self.log.info(f"⏭️ تخطي: {p_key} ({lock_reason})")
-                pipeline_results[p_key] = {"status": "skipped", "reason": "castle_level_locked", "detail": lock_reason}
-                continue
 
             handler = handlers.get(p_key)
             if not handler:

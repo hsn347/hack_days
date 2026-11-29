@@ -100,12 +100,20 @@ TECH_TREES: Dict[str, Dict[str, Any]] = {
     }
 }
 
+# ثوابت سورس اللعبة الرسمي (buildDef.lua / build113.lua / buildingDefCollege.lua / queueTypeDef.lua)
+COLLEGE_BID: int = 113
+MIRACLE_BID: int = 301
+MIN_UNLOCK_CASTLE_LV: int = 2
+TECH_UPGRADE_QUEUE_ID: str = "1212"
+WAR_TECH_QUEUE_ID: str = "1250"
+
 # خريطة أسماء الموارد
 RESOURCE_NAMES = {
     "1002": "🌾 طعام",
     "1003": "🪵 خشب",
     "1004": "⛏️ حديد",
-    "1005": "🪙 فضة"
+    "1005": "🪙 فضة",
+    "1027": "💎 بلور",
 }
 
 
@@ -213,36 +221,47 @@ class ResearchTask(BaseTask):
                         levels[bid] = lv
         return levels
 
+    def check_prerequisites(self) -> Tuple[bool, str]:
+        """
+        بوابة التحقق المسبق الرسمية من الذاكرة الحية (0ms / Zero-Query) وفق سورس Lua:
+          1. اكتمال تحميل مباني المدينة في cityCtrl.blist.
+          2. مستوى القلعة >= 2 (build113.lua: preCond = {101, 2} / buildingDefCollege.lua: unlockLvl = 2).
+          3. مبنى الأكاديمية (bid = 113) مشيّد فعلياً (lv >= 1) وفي الحالة العادية (state == 0)،
+             لأن cityBuildingInfo.lua:1000 يحجب OpResearch أثناء البناء أو الترقية أو الهدم.
+        """
+        if not self.has_castle_level_data():
+            return False, "لم تكتمل بيانات مباني المدينة في الذاكرة الحية بعد"
+
+        castle_lv = self.get_castle_level()
+        if castle_lv < MIN_UNLOCK_CASTLE_LV:
+            return False, f"معهد العلوم يفتح عند مستوى القلعة {MIN_UNLOCK_CASTLE_LV} (الحالي: {castle_lv})"
+
+        college_lv, college_state = self.get_building_info(COLLEGE_BID)
+        if college_lv < 1 or college_state == 8:
+            return False, "بدون أكاديمية"
+        if college_state == 1:
+            return False, "مبنى الأكاديمية قيد التشييد الأولي"
+        if college_state == 2:
+            return False, "مبنى الأكاديمية قيد الترقية حالياً"
+        if college_state == 3:
+            return False, "مبنى الأكاديمية قيد الهدم"
+
+        return True, ""
+
     def get_resources_from_memory(self) -> Dict[str, float]:
         """
-        استخراج الموارد المتاحة من الذاكرة الحية (reslist + saferes)
-        بنمط Zero-Request خالص بدون إرسال أي طلب شبكي.
+        استخراج الموارد المتاحة من الذاكرة الحية (cityCtrl.reslist) بصفر طلبات شبكية (0ms):
+        وفق cityCtrl.lua:531-541 و 699-707، يمثّل reslist الرصيد الإجمالي الفعلي شاملاً saferes
+        (لذا لا يُجمع saferes مرة ثانية لمنع مضاعفة الرصيد الوهمية ورفض 101701).
         """
-        res: Dict[str, float] = {"1002": 0.0, "1003": 0.0, "1004": 0.0, "1005": 0.0}
-        if not self.conn or not hasattr(self.conn, "init_data") or not isinstance(self.conn.init_data, dict):
+        res: Dict[str, float] = {"1002": 0.0, "1003": 0.0, "1004": 0.0, "1005": 0.0, "1027": 0.0}
+        reslist = self.resources
+        if not isinstance(reslist, dict):
             return res
-
-        city_ctrl = self.conn.init_data.get("cityCtrl", {})
-        if not isinstance(city_ctrl, dict):
-            return res
-
-        reslist = city_ctrl.get("reslist", {})
-        saferes = city_ctrl.get("saferes", {})
 
         for r_k in res:
-            v_reg = 0.0
-            v_safe = 0.0
-            if isinstance(reslist, dict) and r_k in reslist:
-                try:
-                    v_reg = float(reslist[r_k])
-                except (ValueError, TypeError):
-                    v_reg = 0.0
-            if isinstance(saferes, dict) and r_k in saferes:
-                try:
-                    v_safe = float(saferes[r_k])
-                except (ValueError, TypeError):
-                    v_safe = 0.0
-            res[r_k] = v_reg + v_safe
+            if r_k in reslist:
+                res[r_k] = max(0.0, self._safe_float(reslist.get(r_k), 0.0))
         return res
 
     def get_backpack_items_from_memory(self) -> Dict[str, int]:
@@ -297,6 +316,15 @@ class ResearchTask(BaseTask):
         lv_info = t_data.get(s_lv)
         if not lv_info:
             return False, f"تجاوز أقصى مستوى مسجل للبحث ({len(t_data)})"
+
+        # 0. فحص خاص لأبحاث حرب الممالك (110xxx): تتطلب مبنى المعجزة (301) بحالة عادية وطابور 1250 فارغاً
+        if s_id.startswith("110"):
+            miracle_lv, miracle_state = self.get_building_info(MIRACLE_BID)
+            if miracle_lv < 1 or miracle_state != 0:
+                return False, "مبنى المعجزة (301) غير جاهز أو قيد الترقية حالياً"
+            q1250 = self._get_live_queue_item_status(WAR_TECH_QUEUE_ID)
+            if q1250 and q1250.get("is_busy"):
+                return False, "طابور أبحاث حرب الممالك (1250) مشغول حالياً"
 
         # 1. فحص مبنى الأكاديمية والمباني المشترطة
         build_reqs = lv_info.get("build_reqs", {})
@@ -357,167 +385,194 @@ class ResearchTask(BaseTask):
             name_ar = name_en or f"بحث #{s_id}"
         return f"[{s_id}] {name_ar}"
 
+    def _find_live_queue_entry(self, queue_id: str) -> Optional[Dict[str, Any]]:
+        """استخراج عنصر طابور محدد (مثل 1212 أو 1250) من queueCtrl بالذاكرة الحية (يدعم dict و list)."""
+        init = self.init_data
+        if "queueCtrl" not in init:
+            return None
+        q_ctrl = init.get("queueCtrl")
+        target = str(queue_id).strip()
+        if isinstance(q_ctrl, dict):
+            q_obj = q_ctrl.get(target)
+            if q_obj is None and target.isdigit():
+                q_obj = q_ctrl.get(int(target))
+            return q_obj if isinstance(q_obj, dict) else None
+        if isinstance(q_ctrl, list):
+            for q_obj in q_ctrl:
+                if isinstance(q_obj, dict):
+                    qt = str(q_obj.get("qtype") or q_obj.get("queuetype") or q_obj.get("type") or "").strip()
+                    if qt == target:
+                        return q_obj
+        return None
+
+    def _parse_extra_tech_data(self, extra_data: Any) -> Tuple[Optional[str], int, Dict[str, Any]]:
+        """استخراج (tech_id, target_level, cost_info) من حقل data/extraData لطابور البحث."""
+        if not isinstance(extra_data, dict):
+            return None, 1, {}
+        tech_keys = [k for k in extra_data.keys() if str(k).isdigit()]
+        if not tech_keys:
+            return None, 1, {}
+        cur_tid = str(tech_keys[0])
+        item_info = extra_data.get(tech_keys[0])
+        if isinstance(item_info, list):
+            target_level = self._safe_int(item_info[1], 1) if len(item_info) > 1 else 1
+            cost_info = item_info[2] if len(item_info) > 2 and isinstance(item_info[2], dict) else {}
+        else:
+            target_level = self._safe_int(item_info, 1)
+            cost_info = {}
+        return cur_tid, max(1, target_level), cost_info
+
+    def _get_live_queue_item_status(self, queue_id: str = TECH_UPGRADE_QUEUE_ID) -> Optional[Dict[str, Any]]:
+        """
+        فحص حالة طابور بحث محدد (1212 أو 1250) من الذاكرة الحية حصراً (0ms / Zero-Query):
+        يعيد None فقط إذا لم يكن متحكم queueCtrl محمّلاً في init_data بعد.
+        """
+        if "queueCtrl" not in self.init_data or not isinstance(self.init_data.get("queueCtrl"), (dict, list)):
+            return None
+
+        q_obj = self._find_live_queue_entry(queue_id)
+        if not isinstance(q_obj, dict):
+            return {"is_busy": False, "remain_time": 0, "raw": {}}
+
+        now_srv = float(self.get_server_now())
+        end_ts = self._safe_float(q_obj.get("endtime") or q_obj.get("finishTime"), 0.0)
+        start_ts = self._safe_float(q_obj.get("starttime") or q_obj.get("beginTime"), 0.0)
+        total_time = self._safe_float(q_obj.get("totaltime") or q_obj.get("ottime"), 0.0)
+        left_time = self._safe_float(q_obj.get("lefttime"), 0.0)
+
+        if end_ts > 1e11:
+            end_ts /= 1000.0
+        if start_ts > 1e11:
+            start_ts /= 1000.0
+
+        if end_ts > 1e9:
+            remain_time = max(0.0, end_ts - now_srv)
+        elif start_ts > 0 and total_time > 0:
+            remain_time = max(0.0, (start_ts + total_time) - now_srv)
+        else:
+            remain_time = max(0.0, left_time)
+
+        cur_tid, target_level, cost_info = self._parse_extra_tech_data(q_obj.get("data"))
+        if remain_time > 0 and cur_tid:
+            return {
+                "is_busy": True,
+                "remain_time": remain_time,
+                "tech_id": cur_tid,
+                "target_level": target_level,
+                "cost_info": cost_info,
+                "raw": q_obj,
+            }
+        return {"is_busy": False, "remain_time": 0, "raw": {}}
+
+    def get_live_queue_status(self) -> Optional[Dict[str, Any]]:
+        """قراءة فورية لحالة طابور أبحاث الأكاديمية (1212) من الذاكرة الحية (0ms)."""
+        return self._get_live_queue_item_status(TECH_UPGRADE_QUEUE_ID)
+
+    def has_live_tech_data(self) -> bool:
+        """التحقق من وجود متحكم technologyCtrl في الذاكرة الحية (حتى لو كان قاموساً فارغاً {} لقلعة جديدة)."""
+        return "technologyCtrl" in self.init_data and isinstance(self.init_data.get("technologyCtrl"), dict)
+
+    def _parse_learned_tech_dict(self, data: Dict[str, Any]) -> Dict[str, int]:
+        """تحويل قاموس technologyCtrl الخام إلى {tech_id: current_level}."""
+        learned: Dict[str, int] = {}
+        if not isinstance(data, dict):
+            return learned
+        for tid, val in data.items():
+            s_tid = str(tid).strip()
+            if not s_tid.isdigit():
+                continue
+            if isinstance(val, list) and len(val) > 1:
+                learned[s_tid] = self._safe_int(val[1], 0)
+            elif isinstance(val, dict):
+                learned[s_tid] = self._safe_int(val.get("level", val.get("lv", 0)), 0)
+            else:
+                learned[s_tid] = self._safe_int(val, 0)
+        return learned
+
+    def has_any_feasible_tech_live(self) -> bool:
+        """التحقق السريع (0ms) هل يوجد بحث واحد على الأقل مستوفٍ للشروط والموارد الحالية بالذاكرة الحية."""
+        if not self.has_live_tech_data():
+            return True
+        tech_ctrl = self.init_data.get("technologyCtrl", {})
+        learned = self._parse_learned_tech_dict(tech_ctrl if isinstance(tech_ctrl, dict) else {})
+        tree_pref = str(self.config.get("tree", "balanced")).lower().strip()
+        explicit_id = self.config.get("tech_id")
+        rec = self.determine_recommended_tech(
+            learned_techs=learned,
+            tree_pref=tree_pref,
+            explicit_tech_id=explicit_id,
+        )
+        return rec is not None
+
     async def get_queue_status(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
-        الاستعلام عن حالة طابور الأبحاث الحالي بنمط Zero-Request.
-        يفحص أولاً طابور أبحاث الأكاديمية (Queue 1212) في queueCtrl والذاكرة المؤقتة،
-        ولا يرسل طلب 1017/3 إلى السيرفر إلا إذا كانت الذاكرة فارغة أو طُلب التحديث إجبارياً.
+        فحص حالة طابور الأبحاث (1212) من الذاكرة الحية (queueCtrl) أولاً بصفر طلبات شبكية (0ms)،
+        واللجوء إلى الاستعلام الاحتياطي (1017/3) فقط إذا لم يكن queueCtrl موجوداً بالذاكرة الحية.
         """
-        # 1. فحص طابور الأبحاث (1212) في queueCtrl داخل init_data مباشرة بدون أي طلب شبكي
-        if not force_refresh and self.conn and hasattr(self.conn, "init_data"):
-            init_data = self.conn.init_data
-            if isinstance(init_data, dict) and "queueCtrl" in init_data:
-                queue_ctrl = init_data.get("queueCtrl", {})
-                if isinstance(queue_ctrl, dict):
-                    q1212 = queue_ctrl.get("1212") or queue_ctrl.get(1212)
-                    if isinstance(q1212, dict):
-                        start_time = float(q1212.get("starttime", 0))
-                        total_time = float(q1212.get("totaltime", q1212.get("ottime", 0)))
-                        remain_time = max(0.0, (start_time + total_time) - time.time())
-                        extra_data = q1212.get("data", {})
+        if not force_refresh:
+            live_q = self.get_live_queue_status()
+            if live_q is not None:
+                return live_q
 
-                        if remain_time > 0 and isinstance(extra_data, dict):
-                            tech_keys = [k for k in extra_data.keys() if str(k).isdigit()]
-                            if tech_keys:
-                                cur_tid = tech_keys[0]
-                                item_info = extra_data.get(cur_tid)
-                                if isinstance(item_info, list):
-                                    target_level = item_info[1] if len(item_info) > 1 else 1
-                                    cost_info = item_info[2] if len(item_info) > 2 and isinstance(item_info[2], dict) else {}
-                                elif isinstance(item_info, (int, str)):
-                                    try:
-                                        target_level = int(item_info)
-                                    except (ValueError, TypeError):
-                                        target_level = 1
-                                    cost_info = {}
-                                else:
-                                    target_level = 1
-                                    cost_info = {}
-
-                                return {
-                                    "is_busy": True,
-                                    "remain_time": remain_time,
-                                    "tech_id": str(cur_tid),
-                                    "target_level": target_level,
-                                    "cost_info": cost_info,
-                                    "raw": q1212
-                                }
-                    else:
-                        # طابور الأبحاث 1212 غير موجود في queueCtrl، مما يعني أن الطابور فارغ ومتاح
-                        return {"is_busy": False, "remain_time": 0, "raw": {}}
-
-        # 2. فحص الحزم المخزنة مسبقاً (cached_packets) لـ 1017/3
         if not force_refresh and self.conn:
             cached = getattr(self.conn, "cached_packets", {})
             resp_cached = cached.get(("1017", "3")) or cached.get((1017, 3))
-            if isinstance(resp_cached, dict) and resp_cached.get("err") == "0":
+            if isinstance(resp_cached, dict) and str(resp_cached.get("err", "")) == "0":
                 data = resp_cached.get("data", {})
-                remain_time = float(data.get("remainTime", 0))
-                extra_data = data.get("extraData", {})
-                if remain_time > 0 and extra_data:
-                    tech_keys = [k for k in extra_data.keys() if str(k).isdigit()]
-                    if tech_keys:
-                        cur_tid = tech_keys[0]
-                        item_info = extra_data.get(cur_tid)
-                        target_level = item_info[1] if isinstance(item_info, list) and len(item_info) > 1 else 1
-                        cost_info = item_info[2] if isinstance(item_info, list) and len(item_info) > 2 and isinstance(item_info[2], dict) else {}
-                        return {
-                            "is_busy": True,
-                            "remain_time": remain_time,
-                            "tech_id": str(cur_tid),
-                            "target_level": target_level,
-                            "cost_info": cost_info,
-                            "raw": data
-                        }
+                remain_time = self._safe_float(data.get("remainTime"), 0.0)
+                cur_tid, target_level, cost_info = self._parse_extra_tech_data(data.get("extraData"))
+                if remain_time > 0 and cur_tid:
+                    return {
+                        "is_busy": True,
+                        "remain_time": remain_time,
+                        "tech_id": cur_tid,
+                        "target_level": target_level,
+                        "cost_info": cost_info,
+                        "raw": data,
+                    }
                 return {"is_busy": False, "remain_time": 0, "raw": data}
 
-        # 3. الاستعلام الشبكي كخيار أخير عند الحاجة أو عند التحديث الإجباري
-        self.log.warning("🛑🛑🛑🛑🛑🛑")
-        resp = await self.conn.query("1017", "3", {}, timeout=6)
-        if resp.get("err") != "0":
+        self.log.info("🔍 متحكم queueCtrl غير موجود بالذاكرة الحية — جارٍ الاستعلام الاحتياطي لطابور الأبحاث (1017/3)...")
+        resp = await self.safe_query("1017", "3", {}, timeout=6)
+        if not self._is_resp_ok(resp):
             return {"is_busy": False, "remain_time": 0}
 
-        data = resp.get("data", {})
-        remain_time = float(data.get("remainTime", 0))
-        extra_data = data.get("extraData", {})
-
-        if remain_time > 0 and extra_data:
-            tech_keys = [k for k in extra_data.keys() if str(k).isdigit()]
-            if tech_keys:
-                cur_tid = tech_keys[0]
-                item_info = extra_data.get(cur_tid)
-                if isinstance(item_info, list):
-                    target_level = item_info[1] if len(item_info) > 1 else 1
-                    cost_info = item_info[2] if len(item_info) > 2 and isinstance(item_info[2], dict) else {}
-                elif isinstance(item_info, (int, str)):
-                    try:
-                        target_level = int(item_info)
-                    except (ValueError, TypeError):
-                        target_level = 1
-                    cost_info = {}
-                else:
-                    target_level = 1
-                    cost_info = {}
-
-                return {
-                    "is_busy": True,
-                    "remain_time": remain_time,
-                    "tech_id": str(cur_tid),
-                    "target_level": target_level,
-                    "cost_info": cost_info,
-                    "raw": data
-                }
-
+        data = resp.get("data", {}) if isinstance(resp, dict) else {}
+        remain_time = self._safe_float(data.get("remainTime"), 0.0)
+        cur_tid, target_level, cost_info = self._parse_extra_tech_data(data.get("extraData"))
+        if remain_time > 0 and cur_tid:
+            return {
+                "is_busy": True,
+                "remain_time": remain_time,
+                "tech_id": cur_tid,
+                "target_level": target_level,
+                "cost_info": cost_info,
+                "raw": data,
+            }
         return {"is_busy": False, "remain_time": 0, "raw": data}
 
     async def get_learned_technologies(self, force_refresh: bool = False) -> Dict[str, int]:
         """
-        الاستعلام عن كافة الأبحاث المكتسبة ومستوياتها الحالية بنمط Zero-Request.
-        يفحص أولاً technologyCtrl في الذاكرة الحية (init_data)، ولا يرسل 1017/1 إلا إذا كانت الذاكرة فارغة أو طُلب التحديث.
+        قراءة كافة الأبحاث المكتسبة ومستوياتها من الذاكرة الحية (technologyCtrl) بصفر طلبات شبكية (0ms)،
+        بما في ذلك القاموس الفارغ {} للقلاع الجديدة، ولا يُرسل 1017/1 إلا عند غياب المفتاح من الذاكرة الحية.
         """
-        data: Dict[str, Any] = {}
+        if not force_refresh and self.has_live_tech_data():
+            tech_ctrl = self.init_data.get("technologyCtrl", {})
+            return self._parse_learned_tech_dict(tech_ctrl if isinstance(tech_ctrl, dict) else {})
 
-        # 1. القراءة المباشرة من technologyCtrl المخزن بالذاكرة الحية
-        if not force_refresh and self.conn and hasattr(self.conn, "init_data"):
-            init_data = self.conn.init_data
-            if isinstance(init_data, dict):
-                tech_ctrl = init_data.get("technologyCtrl")
-                if isinstance(tech_ctrl, dict) and tech_ctrl:
-                    data = tech_ctrl
-
-        # 2. فحص الحزم المخزنة مسبقاً (cached_packets) لـ 1017/1
-        if not data and not force_refresh and self.conn:
+        if not force_refresh and self.conn:
             cached = getattr(self.conn, "cached_packets", {})
             resp_cached = cached.get(("1017", "1")) or cached.get((1017, 1))
-            if isinstance(resp_cached, dict) and resp_cached.get("err") == "0":
-                data = resp_cached.get("data", {})
+            if isinstance(resp_cached, dict) and str(resp_cached.get("err", "")) == "0":
+                c_data = resp_cached.get("data", {})
+                if isinstance(c_data, dict):
+                    return self._parse_learned_tech_dict(c_data)
 
-        # 3. الاستعلام الشبكي كخيار أخير فقط عند الحاجة أو التحديث الإجباري
-        if not data:
-            self.log.warning("🛑🛑🛑🛑🛑🛑")
-            resp = await self.conn.query("1017", "1", {}, timeout=6)
-            if resp.get("err") == "0":
-                data = resp.get("data", {})
-                # تحديث الذاكرة الحية بالبيانات الجديدة
-                if self.conn and hasattr(self.conn, "init_data") and isinstance(self.conn.init_data, dict):
-                    self.conn.init_data["technologyCtrl"] = data
-            else:
-                return {}
-
-        # تحليل وتنسيق الأبحاث المستخرجة
-        learned: Dict[str, int] = {}
-        for tid, val in data.items():
-            if isinstance(val, list) and len(val) > 1:
-                try:
-                    learned[str(tid)] = int(val[1])
-                except (ValueError, TypeError):
-                    learned[str(tid)] = 1
-            elif isinstance(val, (int, str)):
-                try:
-                    learned[str(tid)] = int(val)
-                except (ValueError, TypeError):
-                    learned[str(tid)] = 1
-        return learned
+        self.log.info("🔍 متحكم technologyCtrl غير موجود بالذاكرة الحية — جارٍ الاستعلام الاحتياطي للأبحاث (1017/1)...")
+        resp = await self.safe_query("1017", "1", {}, timeout=6)
+        if self._is_resp_ok(resp) and isinstance(resp.get("data"), dict):
+            return self._parse_learned_tech_dict(resp["data"])
+        return {}
 
     def determine_recommended_tech(
         self,
@@ -654,6 +709,15 @@ class ResearchTask(BaseTask):
         explicit_id = cfg.get("tech_id")
         check_only = bool(cfg.get("check_only", False))
 
+        for _ in range(15):
+            if self.has_castle_level_data():
+                break
+            await asyncio.sleep(0.3)
+
+        ok_pre, pre_reason = self.check_prerequisites()
+        if not ok_pre:
+            return TaskResult.ok(f"⏭️ تخطي: {pre_reason}", skipped=True)
+
         self.log.info(f"🔬 بدء مهمة أبحاث الأكاديمية (الشجرة: {tree_pref} | بحث مخصص: {explicit_id or 'متوازن تلقائي'})")
 
         # 1. الاستعلام عن طابور البحث من الذاكرة الحية
@@ -705,9 +769,9 @@ class ResearchTask(BaseTask):
             bag_items=bag_items
         )
         if not rec:
-            msg = "⚠️ لم يتم العثور على أي بحث مستوفٍ للمتطلبات وشروط الأكاديمية والموارد حالياً!"
-            self.log.warning(msg)
-            return TaskResult.fail(msg)
+            msg = "ℹ️ لا يوجد بحث مستوفٍ لشروط الأكاديمية والموارد حالياً"
+            self.log.info(msg)
+            return TaskResult.ok(msg, skipped=True)
 
         rec_tid, target_lv, tree_name = rec
         rec_title = self.get_tech_title(rec_tid)

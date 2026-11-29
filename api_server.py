@@ -1275,7 +1275,15 @@ def get_castle_details(castle_id: str, current_user: Dict[str, Any] = Depends(ge
         raise HTTPException(status_code=404, detail="القلعة غير موجودة")
 
     real_st = _get_real_status(castle_id)
-    if real_st == "error" or c.get("conn_state") == "error" or c.get("state") == "error":
+    _st_vals = (
+        str(real_st or "").lower(),
+        str(c.get("conn_state") or "").lower(),
+        str(c.get("state") or "").lower(),
+    )
+    if any(v in ("sealed", "sealed_banned", "banned") for v in _st_vals):
+        c["state"] = "sealed"
+        c["conn_state"] = "sealed"
+    elif "error" in _st_vals:
         c["state"] = "error"
         c["conn_state"] = "error"
     else:
@@ -1885,372 +1893,6 @@ def admin_cancel_gradual_start(admin: Dict[str, Any] = Depends(require_super_adm
 def admin_stop_all_bots(admin: Dict[str, Any] = Depends(require_super_admin)):
     return stop_all_bots()
 
-
-@app.get("/api/admin/live-processes")
-def get_admin_live_processes(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(25, ge=1, le=100),
-    search: Optional[str] = Query(None),
-    status: Optional[str] = Query("all"),
-    admin: Dict[str, Any] = Depends(require_super_admin)
-):
-    """
-    ⚡ مراقبة العمليات الحية وترقيمها (Live Runtime Threads & Processes with Pagination):
-    استعلام فوري ومباشر مع ترقيم صفحات حقيقي، بحث، وتصفية للحالات الست المعتمدة.
-    - الحالات المسموح بها تنحصر حصراً في الحالات الست:
-      1) running (شغالة فعلياً)
-      2) waiting_next_cycle (بانتظار الدورة التالية)
-      3) other_device_login (دخول من جهاز آخر)
-      4) reconnecting (جاري إعادة الاتصال)
-      5) waiting_relogin (بانتظار إعادة تسجيل الدخول)
-      6) starting (جاري بدء التشغيل)
-    - استبعاد القلاع المحذوفة أو المتوقفة يدوياً أو الخيوط غير المرتبطة.
-    - عزل الخيوط العالقة أو المتعطلة في فئة تشخيصية منفصلة (stalled) لا تُحتسب ضمن total_active.
-    """
-    if hasattr(page, "default"):
-        page = page.default
-    if hasattr(page_size, "default"):
-        page_size = page_size.default
-    if hasattr(search, "default"):
-        search = search.default
-    if hasattr(status, "default"):
-        status = status.default
-
-    page = max(1, int(page or 1))
-    page_size = max(1, min(100, int(page_size or 25)))
-
-    active_list: List[Dict[str, Any]] = []
-    stalled_list: List[Dict[str, Any]] = []
-    registered_idents: Set[int] = set()
-
-    # خريطة مساعدة سريعة لإيميلات المستخدمين أصحاب القلاع
-    user_emails_cache: Dict[str, str] = {}
-
-    def _resolve_user_email(uid: str) -> str:
-        if not uid:
-            return ""
-        if uid in user_emails_cache:
-            return user_emails_cache[uid]
-        try:
-            u = db.get_user(uid)
-            em = str(u.get("email", "")) if u else ""
-            user_emails_cache[uid] = em
-            return em
-        except Exception:
-            return ""
-
-    now = time.time()
-
-    with _lock:
-        # 1. فحص جميع القلاع المسجلة في _threads
-        for cid, th in list(_threads.items()):
-            if not th.is_alive():
-                continue
-
-            registered_idents.add(th.ident)
-
-            # استبعاد القلاع المحذوفة من العمليات الحية تماماً
-            if cid in _deleted_castles:
-                continue
-
-            mgr = _bot_managers.get(cid)
-            conn_state = _conn_states.get(cid, "running")
-            email = _castle_emails.get(cid, "")
-            user_id = _castle_users.get(cid, "")
-            stop_ev = _stop_events.get(cid)
-
-            # إذا كانت القلعة في _user_stopped أو تم إرسال إشارة إيقاف
-            if cid in _user_stopped or (stop_ev and stop_ev.is_set()):
-                stalled_item = {
-                    "castle_id": cid,
-                    "email": email or cid,
-                    "user_id": user_id,
-                    "user_email": _resolve_user_email(user_id),
-                    "thread_id": th.ident,
-                    "thread_name": th.name,
-                    "thread_alive": True,
-                    "state": "stalled",
-                    "live_category": "stalled",
-                    "category_label": "خيط عالق / متعطل",
-                    "status_message": "الخيط تلقى إشارة توقف ولم ينتهِ بعد",
-                    "iteration": 0,
-                    "loop_interval_minutes": 60,
-                    "next_run_time": None,
-                    "reconnect_attempt": 0,
-                    "max_reconnect_attempts": 10,
-                    "last_kick_reason": "",
-                    "uptime_seconds": 0,
-                    "is_connection_alive": False,
-                    "is_stopped": True,
-                    "is_stalled": True,
-                    "start_time": now,
-                }
-                stalled_list.append(stalled_item)
-                continue
-
-            if mgr and hasattr(mgr, "get_live_info"):
-                try:
-                    info = mgr.get_live_info()
-                except Exception as ex:
-                    log.warning(f"Error getting live info from mgr for {cid}: {ex}")
-                    info = {}
-                info["castle_id"] = cid
-                info["thread_id"] = th.ident
-                info["thread_name"] = th.name
-                info["thread_alive"] = True
-                if not info.get("email"):
-                    info["email"] = email or cid
-                if not info.get("user_id"):
-                    info["user_id"] = user_id
-                info["user_email"] = _resolve_user_email(info.get("user_id", ""))
-
-                # إذا كان الخيط متعطلاً وفق معايير mgr
-                if info.get("is_stalled"):
-                    stalled_list.append(info)
-                    continue
-
-                # إذا كان متوقفاً
-                if info.get("is_stopped"):
-                    continue
-
-                active_list.append(info)
-            else:
-                # خيط بدون BotManager
-                is_in_reserved = (cid in _reserved)
-                if not is_in_reserved and conn_state != "starting":
-                    stalled_list.append({
-                        "castle_id": cid,
-                        "email": email or cid,
-                        "user_id": user_id,
-                        "user_email": _resolve_user_email(user_id),
-                        "thread_id": th.ident,
-                        "thread_name": th.name,
-                        "thread_alive": True,
-                        "state": "stalled",
-                        "live_category": "stalled",
-                        "category_label": "خيط عالق / متعطل",
-                        "status_message": "Thread بدون BotManager تجاوز مهلة البدء",
-                        "iteration": 0,
-                        "loop_interval_minutes": 60,
-                        "next_run_time": None,
-                        "reconnect_attempt": 0,
-                        "max_reconnect_attempts": 10,
-                        "last_kick_reason": "",
-                        "uptime_seconds": 0,
-                        "is_connection_alive": False,
-                        "is_stopped": False,
-                        "is_stalled": True,
-                        "start_time": now,
-                    })
-                else:
-                    # في مرحلة البدء الشرعية
-                    active_list.append({
-                        "castle_id": cid,
-                        "email": email or cid,
-                        "user_id": user_id,
-                        "user_email": _resolve_user_email(user_id),
-                        "thread_id": th.ident,
-                        "thread_name": th.name,
-                        "thread_alive": True,
-                        "state": "starting",
-                        "live_category": "starting",
-                        "category_label": "جاري بدء التشغيل",
-                        "current_step": "تهيئة الجلسة والاتصال",
-                        "status_message": "جاري التحضير في الذاكرة...",
-                        "iteration": 1,
-                        "loop_interval_minutes": 60,
-                        "next_run_time": None,
-                        "reconnect_attempt": 0,
-                        "max_reconnect_attempts": 10,
-                        "last_kick_reason": "",
-                        "uptime_seconds": 0,
-                        "is_connection_alive": False,
-                        "is_stopped": False,
-                        "is_stalled": False,
-                        "start_time": now,
-                    })
-
-        # 2. فحص أي Thread إضافي باسم bot- في الـ runtime لعزل الخيوط اليتيمة (Orphaned / Stalled Threads)
-        for th in threading.enumerate():
-            if th.name.startswith("bot-") and th.is_alive() and th.ident not in registered_idents:
-                if th.name == "bot-auto-resume":
-                    continue
-                prefix = th.name[4:]
-                registered_idents.add(th.ident)
-                stalled_list.append({
-                    "castle_id": prefix,
-                    "email": prefix,
-                    "user_id": "",
-                    "user_email": "",
-                    "thread_id": th.ident,
-                    "thread_name": th.name,
-                    "thread_alive": True,
-                    "state": "stalled",
-                    "live_category": "stalled",
-                    "category_label": "خيط عالق / متعطل",
-                    "status_message": "خيط غير مسجل في الذاكرة الحية (Orphaned Thread)",
-                    "iteration": 0,
-                    "loop_interval_minutes": 60,
-                    "next_run_time": None,
-                    "reconnect_attempt": 0,
-                    "max_reconnect_attempts": 10,
-                    "last_kick_reason": "",
-                    "uptime_seconds": 0,
-                    "is_connection_alive": False,
-                    "is_stopped": False,
-                    "is_stalled": True,
-                    "start_time": now,
-                })
-
-        # 3. فحص الخيوط المحجورة في _stalled_threads
-        for cid, st_info in list(_stalled_threads.items()):
-            th = st_info.get("thread")
-            if th and th.is_alive() and th.ident not in registered_idents:
-                registered_idents.add(th.ident)
-                stalled_list.append({
-                    "castle_id": cid,
-                    "email": st_info.get("email") or cid,
-                    "user_id": st_info.get("user_id") or "",
-                    "user_email": _resolve_user_email(st_info.get("user_id", "")),
-                    "thread_id": th.ident,
-                    "thread_name": th.name,
-                    "thread_alive": True,
-                    "state": "stalled",
-                    "live_category": "stalled",
-                    "category_label": "خيط عالق / متعطل",
-                    "status_message": f"الخيط تجاوز مهلة الإيقاف ونُقل للحجر عند {st_info.get('stalled_at', '')}",
-                    "iteration": 0,
-                    "loop_interval_minutes": 60,
-                    "next_run_time": None,
-                    "reconnect_attempt": 0,
-                    "max_reconnect_attempts": 10,
-                    "last_kick_reason": "",
-                    "uptime_seconds": 0,
-                    "is_connection_alive": False,
-                    "is_stopped": True,
-                    "is_stalled": True,
-                    "start_time": now,
-                })
-
-    # إحصائيات حية دقيقة
-    total_active = len(active_list)
-    running_cnt = sum(1 for p in active_list if p.get("live_category") == "running")
-    waiting_cnt = sum(1 for p in active_list if p.get("live_category") == "waiting_next_cycle")
-    other_login_cnt = sum(1 for p in active_list if p.get("live_category") == "other_device_login")
-    reconnecting_cnt = sum(1 for p in active_list if p.get("live_category") == "reconnecting")
-    waiting_relogin_cnt = sum(1 for p in active_list if p.get("live_category") == "waiting_relogin")
-    starting_cnt = sum(1 for p in active_list if p.get("live_category") == "starting")
-    stalled_cnt = len(stalled_list)
-
-    summary = {
-        "total_active": total_active,
-        "running": running_cnt,
-        "waiting_next_cycle": waiting_cnt,
-        "other_device_login": other_login_cnt,
-        "reconnecting": reconnecting_cnt,
-        "waiting_relogin": waiting_relogin_cnt,
-        "starting": starting_cnt,
-        "stalled": stalled_cnt,
-        "stalled_count": stalled_cnt,
-        # Title-case aliases for DISPATCH.md specification
-        "Running": running_cnt,
-        "Waiting for Next Cycle": waiting_cnt,
-        "Other Device Login": other_login_cnt,
-        "Reconnecting": reconnecting_cnt,
-        "Waiting for Re-login": waiting_relogin_cnt,
-        "Starting": starting_cnt,
-        # Backward compatibility aliases
-        "waiting": waiting_cnt,
-        "other_login": other_login_cnt,
-    }
-
-    # التصفية والبحث
-    filtered_list = list(active_list)
-
-    # 1. تصفية الحالة
-    if status and str(status).strip().lower() not in ("all", ""):
-        st_norm = str(status).strip().lower()
-        if st_norm in ("waiting", "waiting_next_cycle"):
-            filtered_list = [p for p in filtered_list if p.get("live_category") == "waiting_next_cycle"]
-        elif st_norm in ("other_login", "other_device_login"):
-            filtered_list = [p for p in filtered_list if p.get("live_category") == "other_device_login"]
-        elif st_norm == "stalled":
-            filtered_list = list(stalled_list)
-        else:
-            filtered_list = [p for p in filtered_list if p.get("live_category") == st_norm]
-
-    # 2. البحث النصي
-    if search and str(search).strip():
-        q = str(search).strip().lower()
-        filtered_list = [
-            p for p in filtered_list
-            if (
-                q in str(p.get("email", "")).lower()
-                or q in str(p.get("castle_id", "")).lower()
-                or q in str(p.get("user_email", "")).lower()
-                or q in str(p.get("user_id", "")).lower()
-                or q in str(p.get("status_message", "")).lower()
-                or q in str(p.get("current_step", "")).lower()
-            )
-        ]
-
-    # ترتيب العمليات: العمليات المتأثرة بدخول آخر أولاً، ثم إعادة الاتصال، ثم الشغالة
-    def _sort_priority(p: Dict[str, Any]) -> int:
-        cat = p.get("live_category", "")
-        if cat == "other_device_login":
-            return 0
-        if cat == "waiting_relogin":
-            return 1
-        if cat == "reconnecting":
-            return 2
-        if cat == "running":
-            return 3
-        if cat == "starting":
-            return 4
-        if cat == "waiting_next_cycle":
-            return 5
-        return 6
-
-    filtered_list.sort(key=lambda p: (_sort_priority(p), -p.get("uptime_seconds", 0)))
-
-    # الترقيم الحقيقي (Pagination Slice)
-    total_count = len(filtered_list)
-    total_pages = max(1, (total_count + page_size - 1) // page_size) if total_count > 0 else 1
-    start_idx = (page - 1) * page_size
-    end_idx = start_idx + page_size
-    paginated_processes = filtered_list[start_idx:end_idx]
-    has_more = page < total_pages
-
-    # ── فحص واستخراج الـ IP الحقيقي الفعلي للمقبس والعملية (Runtime Socket IP) لنتائج الصفحة الحالية فقط ──
-    for p in paginated_processes:
-        real_ip = p.get("real_ip")
-        if not real_ip:
-            try:
-                from proxy import get_proxy_ip_for_email
-                em = p.get("email") or ""
-                real_ip = get_proxy_ip_for_email(em)
-            except Exception:
-                real_ip = "direct"
-        p["proxy_ip"] = real_ip
-        p["real_ip"] = real_ip
-
-    return {
-        "status": "success",
-        "source": "live_threads_memory",
-        "timestamp": datetime.now().isoformat(),
-        "summary": summary,
-        "total_active": total_active,
-        "total_count": total_count,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": total_pages,
-        "has_more": has_more,
-        "processes": paginated_processes,
-        "items": paginated_processes,
-        "stalled_processes": stalled_list,
-    }
-
-
 # ── مسارات إدارة وفحص البروكسيات للمشرف ────────────────────────
 @app.get("/api/admin/proxies")
 def get_admin_proxies(admin: Dict[str, Any] = Depends(require_super_admin)):
@@ -2395,7 +2037,15 @@ def get_admin_users_castles(admin: Dict[str, Any] = Depends(require_super_admin)
         cid = c.get("castle_id", "")
         uid = str(c.get("user_id", "")).strip()
         real_st = _get_real_status(cid)
-        if real_st == "error" or c.get("conn_state") == "error" or c.get("state") == "error":
+        _st_vals = (
+            str(real_st or "").lower(),
+            str(c.get("conn_state") or "").lower(),
+            str(c.get("state") or "").lower(),
+        )
+        if any(v in ("sealed", "sealed_banned", "banned") for v in _st_vals):
+            c["state"] = "sealed"
+            c["conn_state"] = "sealed"
+        elif "error" in _st_vals:
             c["state"] = "error"
             c["conn_state"] = "error"
         else:
@@ -2530,7 +2180,15 @@ def get_admin_user_castles(uid: str, admin: Dict[str, Any] = Depends(require_adm
     for c in castles:
         cid = c.get("castle_id", "")
         real_st = _get_real_status(cid)
-        if real_st == "error" or c.get("conn_state") == "error" or c.get("state") == "error":
+        _st_vals = (
+            str(real_st or "").lower(),
+            str(c.get("conn_state") or "").lower(),
+            str(c.get("state") or "").lower(),
+        )
+        if any(v in ("sealed", "sealed_banned", "banned") for v in _st_vals):
+            c["state"] = "sealed"
+            c["conn_state"] = "sealed"
+        elif "error" in _st_vals:
             c["state"] = "error"
             c["conn_state"] = "error"
         else:

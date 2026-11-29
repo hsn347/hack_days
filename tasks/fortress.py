@@ -415,18 +415,49 @@ class FortressTask(BaseTask):
         armyid = family["tiers"][tier]
         return chosen_family, tier, armyid
 
+    def _find_fortress_queue(self) -> Optional[Dict[str, Any]]:
+        """البحث عن طابور حصن الحرب (1207 / bid=120) في queueCtrl (يدعم dict و list)."""
+        queue_ctrl = self.conn.init_data.get("queueCtrl", {})
+        entries: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(queue_ctrl, dict):
+            entries = [(str(k), v) for k, v in queue_ctrl.items() if isinstance(v, dict)]
+        elif isinstance(queue_ctrl, list):
+            entries = [
+                (str(v.get("qtype") or v.get("queuetype") or ""), v)
+                for v in queue_ctrl
+                if isinstance(v, dict)
+            ]
+        for qid, qdata in entries:
+            q_bid = str((qdata.get("data") or {}).get("bid", "")) if isinstance(qdata.get("data"), dict) else ""
+            q_type = str(qdata.get("qtype") or qdata.get("queuetype") or qid)
+            if q_bid == "120" or q_type == "1207":
+                return qdata
+        return None
+
     async def run(self) -> TaskResult:
-        now_ts = int(time.time())
+        now_ts = int(self.get_server_now())
 
         # ════════════════════════════════════════════════════════════════
-        # المرحلة 1: فحص واستلام أي فخاخ جاهزة في حصن الحرب (bid: 120)
+        # المرحلة 1: التحقق المسبق من وجود وحالة مبنى حصن الحرب (bid: 120)
+        # ════════════════════════════════════════════════════════════════
+        fortress_lv, fortress_state = self.get_building_info("120")
+        if fortress_lv <= 0:
+            msg = "⏭️ مبنى حصن الحرب (bid: 120) غير مشيد في القلعة — تم التخطي."
+            self.log.info(msg)
+            return TaskResult.ok(msg, status="no_action")
+        if fortress_state != 0:
+            msg = f"⏭️ حصن الحرب قيد البناء/الترقية حالياً (state={fortress_state}) — تم التخطي."
+            self.log.info(msg)
+            return TaskResult.ok(msg, status="busy")
+
+        # ════════════════════════════════════════════════════════════════
+        # المرحلة 2: فحص واستلام أي فخاخ جاهزة في حصن الحرب (bid: 120)
         # ════════════════════════════════════════════════════════════════
         self.log.info("🔍 فحص حصن الحرب لجمع أي فخاخ مكتمل بناؤها...")
         harvested = False
 
         army_ctrl = self.conn.init_data.get("armyCtrl", {})
         train_army = army_ctrl.get("trainArmy", {}) if isinstance(army_ctrl, dict) else {}
-        queue_ctrl = self.conn.init_data.get("queueCtrl", {}) if isinstance(self.conn.init_data.get("queueCtrl"), dict) else {}
 
         is_ready = False
         ready_details = {}
@@ -436,16 +467,17 @@ class FortressTask(BaseTask):
             ready_details = train_army["120"]
 
         if not is_ready:
-            for qid, qdata in queue_ctrl.items():
-                if isinstance(qdata, dict) and (str(qdata.get("data", {}).get("bid")) == "120" or str(qid) == "1207"):
-                    st = int(qdata.get("starttime", 0))
-                    tt = int(qdata.get("totaltime", 0))
-                    if st + tt > 0 and now_ts >= (st + tt):
-                        is_ready = True
-                        ready_details = {
-                            str(qdata.get("data", {}).get("armyid")): str(qdata.get("data", {}).get("armycount"))
-                        }
-                    break
+            qdata = self._find_fortress_queue()
+            if isinstance(qdata, dict):
+                st = float(qdata.get("starttime", 0) or 0)
+                tt = float(qdata.get("totaltime", 0) or 0)
+                end_f = float(qdata.get("endtime") or (st + tt))
+                if end_f > 0 and now_ts >= end_f:
+                    is_ready = True
+                    q_inner = qdata.get("data") if isinstance(qdata.get("data"), dict) else {}
+                    ready_details = {
+                        str(q_inner.get("armyid", "")): str(q_inner.get("armycount", ""))
+                    }
 
         if is_ready:
             self.log.info(f"📦 وُجدت فخاخ جاهزة للاستلام في حصن الحرب (معلومات: {ready_details})! جاري الجمع...")
@@ -455,39 +487,22 @@ class FortressTask(BaseTask):
                 self.log.info("✅ تم بنجاح جمع واستلام الفخاخ الجاهزة من حصن الحرب! 🏰")
                 harvested = True
                 await asyncio.sleep(1.2)
-                queue_ctrl = self.conn.init_data.get("queueCtrl", {}) if isinstance(self.conn.init_data.get("queueCtrl"), dict) else {}
+                now_ts = int(self.get_server_now())
             else:
                 msg = f"⚠️ تعذر استلام الفخاخ الجاهزة في حصن الحرب (كود: {err}) — تم التخطي لتجنب رفض التدريب."
                 self.log.warning(msg)
                 return TaskResult.ok(msg, status="busy")
 
-        # ════════════════════════════════════════════════════════════════
-        # المرحلة 2: التحقق من حالة حصن الحرب والسور
-        # ════════════════════════════════════════════════════════════════
-        fortress_lv, fortress_state = self.get_building_info("120")
-        if fortress_lv <= 0:
-            msg = "⚠️ مبنى حصن الحرب (bid: 120) غير مشيد في القلعة!"
-            self.log.warning(msg)
-            return TaskResult.ok(msg, status="no_action")
-        if fortress_state != 0:
-            msg = f"⏭️ حصن الحرب قيد البناء/الترقية حالياً (state={fortress_state}) — تم التخطي."
-            self.log.info(msg)
-            return TaskResult.ok(msg, status="busy")
-
         wall_lv, _ = self.get_building_info("102")
         self.log.info(f"🏰 فحص المنشآت: حصن الحرب (مستوى {fortress_lv}) | السور (مستوى {wall_lv})")
 
         # فحص ما إذا كان الحصن قيد البناء/التدريب حالياً
-        active_queue = None
-        for qid, qdata in queue_ctrl.items():
-            if isinstance(qdata, dict) and (str(qdata.get("data", {}).get("bid")) == "120" or str(qid) == "1207"):
-                active_queue = qdata
-                break
+        active_queue = self._find_fortress_queue()
 
         if active_queue:
-            start_t = int(active_queue.get("starttime", 0))
-            total_t = int(active_queue.get("totaltime", 0))
-            end_t = start_t + total_t
+            start_t = float(active_queue.get("starttime", 0) or 0)
+            total_t = float(active_queue.get("totaltime", 0) or 0)
+            end_t = int(float(active_queue.get("endtime") or (start_t + total_t)))
             if now_ts < end_t:
                 rem_s = max(1, end_t - now_ts)
                 rem_m = max(1, rem_s // 60)

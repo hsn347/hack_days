@@ -166,14 +166,15 @@ class CityHarvestTask(BaseTask):
         effective_min = max(1.0, self.min_res)
 
         for farm in farms:
-            bid = int(farm.get("bid", 0))
-            iid = int(farm.get("iid", 0))
-            curres = float(farm.get("curres", 0))
-            lv = int(farm.get("lv", 1))
+            bid = int(farm.get("bid", 0) or 0)
+            iid = int(farm.get("iid", 0) or 0)
+            curres = float(farm.get("curres", 0) or 0)
+            lv = int(farm.get("lv", 0) or 0)
+            state = int(farm.get("state", 0) or 0)
             f_meta = RESOURCE_FARMS.get(bid, {"name": f"مبنى #{bid}", "icon": "📦"})
 
-            # تخطي إلزامي لأي مزرعة فارغة تماماً أو أقل من الحد الأدنى المحدد
-            if curres < effective_min:
+            # تخطي إلزامي للمبنى غير المشيد أو قيد البناء/الترقية (cityBuildingInfo.lua: CoolingOperateList بدون OpCollect) أو الفارغ
+            if lv <= 0 or state != 0 or curres < effective_min:
                 total_skipped_empty += 1
                 continue
 

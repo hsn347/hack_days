@@ -178,6 +178,13 @@ class AuctionTask(BaseTask):
           3. المزايدة إذا كان السعر ضمن السقف.
           4. سحب الذهب إذا تجاوز السعر السقف ووجد رصيد مسترد.
         """
+        # فحص مسبق من الذاكرة الحية (errDef.lua:696 Err_SALES_ROOM_NO_MARKET=480009): المزاد يتطلب مبنى السوق (bid=112)
+        market_lv, market_state = self.get_building_info("112")
+        if market_lv <= 0 or market_state == 8:
+            msg = "مبنى السوق (bid=112) غير مشيد في القلعة — تم تخطي المزاد لمنع كود 480009."
+            self.log.info(f"⏭️ {msg}")
+            return TaskResult.ok(msg, skipped=True, reason="NO_MARKET_BUILDING")
+
         max_gold = int(self.config.get("max_gold", 2000))
         my_uid = self._get_my_uid()
 

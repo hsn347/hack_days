@@ -9,6 +9,7 @@ import { StatusBadge } from '../components/ui/StatusBadge'
 import { useCastle } from '../hooks/useCastles'
 import { useAuth } from '../hooks/useAuth'
 import { useAppStore } from '../store/appStore'
+import { getCastleCustomAvatarUrl, getCastleLevelImage } from '../lib/castleAssets'
 
 export function CastleDetailPage() {
   const { t } = useTranslation()
@@ -32,8 +33,9 @@ export function CastleDetailPage() {
   const info = castle.castle_info
   const bot  = castle.bot_status
   const [imgError, setImgError] = React.useState(false)
-  const avatarStr = String(info?.avatar || '')
-  const hasCustomAvatar = Boolean(avatarStr && (avatarStr.startsWith('/') || avatarStr.includes('customAvatar') || avatarStr.startsWith('http')))
+  const avatarUrl = getCastleCustomAvatarUrl(castle.id, info)
+  const hasCustomAvatar = Boolean(avatarUrl)
+  const castleImageUrl = getCastleLevelImage(info?.castle_level, info?.castle_level_synced)
   const displayLordName = info?.lord_name || castle.email?.split('@')[0] || '🏰'
 
   return (
@@ -52,19 +54,27 @@ export function CastleDetailPage() {
         <div className="p-5 glass-card">
           <div className="flex flex-wrap justify-between items-start gap-4">
             <div className="flex items-start gap-4">
-              <div className="flex flex-shrink-0 justify-center items-center bg-primary-900/60 dark:bg-primary-900/60 border border-primary-700/40 rounded-2xl w-14 h-14 overflow-hidden font-bold text-primary-400 text-xl">
-                {hasCustomAvatar && !imgError ? (
+              {hasCustomAvatar && !imgError ? (
+                <div className="flex flex-shrink-0 justify-center items-center bg-primary-900/60 dark:bg-primary-900/60 border border-primary-700/40 rounded-2xl w-14 h-14 overflow-hidden font-bold text-primary-400 text-xl">
                   <img
-                    src={avatarStr.startsWith('http') ? avatarStr : `/api/castles/${castle.id}/avatar`}
-                    alt={info?.lord_name || 'Castle'}
+                    key={avatarUrl}
+                    src={avatarUrl}
+                    alt={displayLordName}
                     className="rounded-2xl w-full h-full object-cover select-none"
                     onError={() => setImgError(true)}
                     loading="lazy"
                   />
-                ) : (
-                  info?.castle_level || '🏰'
-                )}
-              </div>
+                </div>
+              ) : (
+                <div className="flex flex-shrink-0 justify-center items-center self-center w-20 h-20">
+                  <img
+                    src={castleImageUrl}
+                    alt={displayLordName}
+                    className="w-full h-full object-contain scale-110 select-none pointer-events-none"
+                    loading="lazy"
+                  />
+                </div>
+              )}
               <div>
                 <div className="flex flex-wrap items-center gap-3">
                   <h1 className="font-bold text-gray-900 dark:text-white text-xl">{info.lord_name}</h1>

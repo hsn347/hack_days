@@ -84,35 +84,40 @@ SUPPORTED_RESOURCES: Dict[str, Dict[str, Any]] = {
         "id": 1006,
         "name": "الحديد",
         "icon": "⛏️",
-        "counter_key": "ironMultipleTimes",
-        "pay_counter_key": "payIronMultipleTimes",
+        "counter_key": "steelMultipleTimes",
+        "pay_counter_key": "paySteelMultipleTimes",
         "aliases": ["iron", "steel", "حديد"]
     },
     "coal": {
         "id": 1024,
         "name": "الفحم",
         "icon": "🪨",
-        "counter_key": "mithrilMultipleTimes",
-        "pay_counter_key": "payMithrilMultipleTimes",
+        "counter_key": "ironMultipleTimes",
+        "pay_counter_key": "payIronMultipleTimes",
         "aliases": ["coal", "safe_iron", "فحم"]
     },
     "diamond": {
         "id": 1025,
         "name": "الألماس",
         "icon": "💎",
-        "counter_key": "steelMultipleTimes",
-        "pay_counter_key": "paySteelMultipleTimes",
+        "counter_key": "mithrilMultipleTimes",
+        "pay_counter_key": "payMithrilMultipleTimes",
         "aliases": ["diamond", "mithril", "الماس", "ألماس"]
     }
 }
 
-# مستويات فتح الموارد في القلعة لضمان عدم طلب مورد غير متاح في المزارع
+# ثوابت سورس اللعبة الرسمي (buildDef.lua / build114.lua / resinfo.lua / gameConstantVarDef.lua)
+WISHING_WELL_BID: int = 114
+MIN_UNLOCK_CASTLE_LV: int = 7
+TREASUREHUNT_COST_GOLD_MAX: int = 100
+
+# مستويات فتح الموارد في القلعة وفق resinfo.lua و treviFountainAuxiliary.lua
 RESOURCE_MIN_CASTLE_LEVEL: Dict[str, int] = {
-    "food": 1,
-    "wood": 1,
-    "iron": 10,
-    "coal": 15,
-    "diamond": 23,
+    "food": 1,     # 1022 FOOD_SAFE -> lockLevel = 1
+    "wood": 1,     # 1023 WOOD_SAFE -> lockLevel = 1
+    "iron": 10,    # 1006 STEEL -> lockLevel = 10 (CASTLE_LV10_LIMITED)
+    "coal": 10,    # 1024 IRON_SAFE -> lockLevel = 10 (CASTLE_LV10_LIMITED)
+    "diamond": 15, # 1025 MITHRIL_SAFE -> lockLevel = 15 (CASTLE_LV15_LIMITED)
 }
 
 # خريطة المعرفات الرقمية وأسماء الموارد
@@ -211,53 +216,96 @@ class FountainTask(BaseTask):
             self.gold_resources = list(self.target_resources)
             self.gold_quotas = {k: (self.gold_times_per_res if self.gold_times_per_res > 0 else None) for k in self.gold_resources}
 
-        # تصفية الموارد حسب مستوى القلعة لحماية المزارع والحسابات الصغيرة
-        self._filter_resources_by_castle_level(self._get_castle_level())
+        self._raw_target_resources: List[str] = list(self.target_resources)
+        self._raw_gold_resources: List[str] = list(self.gold_resources)
+
+        # تصفية أولية صامتة حسب مستوى القلعة المتاح حالياً
+        self._filter_resources_by_castle_level(self._get_castle_level(), log_excluded=False)
 
     def _get_castle_level(self) -> int:
-        """استخراج مستوى القلعة (bid 101) من بيانات الاتصال أو الإعدادات."""
-        cfg_lv = self.config.get("castle_level")
-        if cfg_lv:
-            try:
-                lv = int(cfg_lv)
-                if lv > 0:
-                    return lv
-            except (ValueError, TypeError):
-                pass
+        """استخراج المستوى الحقيقي للقلعة (bid 101) من الذاكرة الحية حصراً دون خلطه بمستوى اللورد."""
+        live_lv = self.extract_castle_level_from_init(self.init_data)
+        if live_lv >= 1:
+            return live_lv
+        cfg_lv = self._safe_int(self.config.get("castle_level"), 0)
+        return cfg_lv if cfg_lv >= 1 else 1
 
-        try:
-            blist = self.conn.init_data.get("cityCtrl", {}).get("blist", [])
-            for b in blist:
-                binfo = b.get("binfo", {})
-                if str(binfo.get("bid", "")) == "101":
-                    return int(binfo.get("lv", 1))
-        except Exception:
-            pass
+    def check_prerequisites(self) -> Tuple[bool, str]:
+        """
+        بوابة التحقق المسبق الرسمية من الذاكرة الحية (0ms / Zero-Query) وفق سورس Lua:
+          1. اكتمال تحميل مباني المدينة في cityCtrl.blist.
+          2. مستوى القلعة >= 7 (build114.lua: preCond = {101, 7} / buildingDefWishingWell.lua: unlockLvl = 7).
+          3. مبنى نافورة الأمنيات (bid = 114) مشيّد فعلياً (lv >= 1) وليس قيد التشييد الأولي (state != 1).
+        """
+        if not self.has_castle_level_data():
+            return False, "لم تكتمل بيانات مباني المدينة في الذاكرة الحية بعد"
 
-        try:
-            pctrl = self.conn.init_data.get("playerCtrl", {})
-            if "level" in pctrl:
-                return int(pctrl["level"])
-        except Exception:
-            pass
+        castle_lv = self.get_castle_level()
+        if castle_lv < MIN_UNLOCK_CASTLE_LV:
+            return False, f"نافورة الأمنيات تفتح عند مستوى القلعة {MIN_UNLOCK_CASTLE_LV} (الحالي: {castle_lv})"
 
-        try:
-            base = self.conn.init_data.get("lordInfoCtrl", {}).get("base", {})
-            if "level" in base:
-                return int(base["level"])
-        except Exception:
-            pass
+        well_lv, well_state = self.get_building_info(WISHING_WELL_BID)
+        if well_state == 1:
+            return False, "مبنى نافورة الأمنيات قيد التشييد الأولي"
+        if well_lv < 1:
+            return False, "مبنى نافورة الأمنيات غير مشيّد بعد"
 
-        return 40
+        return True, ""
 
-    def _filter_resources_by_castle_level(self, castle_lv: int) -> None:
+    def _read_live_fountain_data(self) -> Optional[Dict[str, Any]]:
+        """قراءة بيانات treviFountainCtrl من الذاكرة الحية (0ms / Zero-Query)."""
+        tf = self.get_ctrl("treviFountainCtrl")
+        if not isinstance(tf, dict) or not tf:
+            return None
+        if isinstance(tf.get("originData"), dict) and tf["originData"]:
+            tf = tf["originData"]
+        if "multipleTimes" in tf or "foodMultipleTimes" in tf:
+            return tf
+        return None
+
+    def has_live_fountain_data(self) -> bool:
+        """التحقق هل بيانات نافورة الأمنيات محمّلة في الذاكرة الحية."""
+        return self._read_live_fountain_data() is not None
+
+    def get_live_free_wishes(self) -> int:
+        """قراءة عدد الأمنيات المجانية المتاحة حالياً من الذاكرة الحية (0ms)."""
+        tf = self._read_live_fountain_data()
+        if not tf:
+            return 0
+        return max(0, self._safe_int(tf.get("multipleTimes"), 0) + self._safe_int(tf.get("pornMultipleTimes"), 0))
+
+    def _parse_fountain_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """تحويل قاموس بيانات النافورة الخام إلى ملخص الحالة الموحد طبقاً لـ treviFountainAuxiliary.lua."""
+        free_times = max(0, self._safe_int(data.get("multipleTimes"), 0) + self._safe_int(data.get("pornMultipleTimes"), 0))
+        resource_stats: Dict[str, Dict[str, Any]] = {}
+        for key, meta in SUPPORTED_RESOURCES.items():
+            total_times = self._safe_int(data.get(meta["counter_key"]), 0)
+            pay_times = self._safe_int(data.get(meta["pay_counter_key"]), 0)
+            next_gold_cost = min(TREASUREHUNT_COST_GOLD_MAX, (pay_times + 1) * 2)
+            resource_stats[key] = {
+                "key": key,
+                "id": meta["id"],
+                "name": meta["name"],
+                "icon": meta["icon"],
+                "total_times": total_times,
+                "pay_times": pay_times,
+                "next_gold_cost": next_gold_cost,
+            }
+        return {
+            "free_wishes": free_times,
+            "raw_data": data,
+            "resources": resource_stats,
+        }
+
+    def _filter_resources_by_castle_level(self, castle_lv: int, log_excluded: bool = False) -> None:
         """استبعاد الموارد غير المفتوحة لمستوى القلعة لمنع طلبات غير صحيحة أو سحب ذهب غير مقصود."""
+        base_targets = getattr(self, "_raw_target_resources", self.target_resources)
         filtered_targets = []
-        for r in self.target_resources:
+        for r in base_targets:
             min_lv = RESOURCE_MIN_CASTLE_LEVEL.get(r, 1)
             if castle_lv >= min_lv:
                 filtered_targets.append(r)
-            else:
+            elif log_excluded:
                 self.log.info(f"🔒 استبعاد {SUPPORTED_RESOURCES[r]['name']} من المجاني (يتطلب قلعة لفل {min_lv}، الحالي: {castle_lv})")
 
         if not filtered_targets:
@@ -266,26 +314,32 @@ class FountainTask(BaseTask):
         self.target_resources = filtered_targets
 
         if self.use_gold:
+            base_gold = getattr(self, "_raw_gold_resources", self.gold_resources)
             filtered_gold = []
-            for r in self.gold_resources:
+            for r in base_gold:
                 min_lv = RESOURCE_MIN_CASTLE_LEVEL.get(r, 1)
                 if castle_lv >= min_lv:
                     filtered_gold.append(r)
-                else:
+                elif log_excluded:
                     self.log.info(f"🔒 استبعاد {SUPPORTED_RESOURCES[r]['name']} من الشراء بالذهب (يتطلب قلعة لفل {min_lv}، الحالي: {castle_lv})")
             self.gold_resources = filtered_gold
 
     # ──────────────────────────────────────────────────────────────────
-    #  الاستعلام الذكي عن حالة النافورة (1018 / 1)
+    #  قراءة حالة النافورة من الذاكرة الحية (أو احتياطياً 1018 / 1)
     # ──────────────────────────────────────────────────────────────────
 
     async def get_fountain_status(self) -> Optional[Dict[str, Any]]:
         """
-        إرسال طلب الاستعلام الأولي 1018 / 1 واستخراج بيانات النافورة.
+        قراءة حالة النافورة من الذاكرة الحية (treviFountainCtrl) أولاً بصفر طلبات شبكية (0ms)،
+        واللجوء إلى الاستعلام الاحتياطي (1018/1) فقط إذا لم تكن البيانات موجودة في الذاكرة الحية.
         """
-        self.log.info("🔍 جارٍ الاستعلام عن بيانات النافورة الملكية (CMD 1018 / 1)...")
+        live_tf = self._read_live_fountain_data()
+        if live_tf is not None:
+            return self._parse_fountain_data(live_tf)
+
+        self.log.info("🔍 بيانات treviFountainCtrl غير موجودة بالذاكرة الحية — جارٍ الاستعلام الاحتياطي (CMD 1018 / 1)...")
         try:
-            rsp = await self.conn.query("1018", "1", {})
+            rsp = await self.safe_query("1018", "1", {})
             if not rsp:
                 self.log.warning("⚠️ لم يتم استلام رد على استعلام النافورة!")
                 return None
@@ -296,30 +350,9 @@ class FountainTask(BaseTask):
                 return None
 
             data = rsp.get("data", {})
-            free_times = int(data.get("multipleTimes", 0)) + int(data.get("pornMultipleTimes", 0))
-
-            resource_stats = {}
-            for key, meta in SUPPORTED_RESOURCES.items():
-                total_times = int(data.get(meta["counter_key"], 0))
-                pay_times = int(data.get(meta["pay_counter_key"], 0))
-                # حساب تكلفة الذهب القادمة إذا نفد المجاني: (payTimes + 1) * 2
-                next_gold_cost = (pay_times + 1) * 2
-
-                resource_stats[key] = {
-                    "key": key,
-                    "id": meta["id"],
-                    "name": meta["name"],
-                    "icon": meta["icon"],
-                    "total_times": total_times,
-                    "pay_times": pay_times,
-                    "next_gold_cost": next_gold_cost
-                }
-
-            return {
-                "free_wishes": free_times,
-                "raw_data": data,
-                "resources": resource_stats
-            }
+            if not isinstance(data, dict):
+                return None
+            return self._parse_fountain_data(data)
 
         except Exception as e:
             self.log.error(f"❌ استثناء أثناء الاستعلام عن النافورة: {e}")
@@ -409,15 +442,20 @@ class FountainTask(BaseTask):
         """
         تنفيذ الاستعلام والشراء المجاني وشراء الذهب (إذا كان مفعلاً).
         """
-        # انتظار وصول بيانات init_data الخاصة بالحساب والذهب ومباني المدينة
+        # انتظار وصول بيانات مباني المدينة (cityCtrl.blist) بالذاكرة الحية عند بداية الاتصال
         for _ in range(15):
-            if ("lordInfoCtrl" in self.conn.init_data or "cityCtrl" in self.conn.init_data) and len(self.conn.init_data) > 10:
+            if self.has_castle_level_data():
                 break
             await asyncio.sleep(0.3)
 
-        # إعادة تصفية الموارد بدقة بعد تحميل بيانات المباني والمدينة للتأكد من فتح الموارد
+        # بوابة التحقق المسبق الرسمية (مستوى القلعة >= 7 + تشييد مبنى نافورة الأمنيات 114)
+        ok_pre, pre_reason = self.check_prerequisites()
+        if not ok_pre:
+            return TaskResult.ok(f"⏭️ تخطي: {pre_reason}", skipped=True, free_wishes=0, gold_spent=0)
+
+        # إعادة تصفية الموارد بدقة بعد التحقق من المستوى الحقيقي للقلعة (bid 101)
         castle_lv = self._get_castle_level()
-        self._filter_resources_by_castle_level(castle_lv)
+        self._filter_resources_by_castle_level(castle_lv, log_excluded=True)
 
         status = await self.get_fountain_status()
         if not status:
@@ -525,9 +563,9 @@ class FountainTask(BaseTask):
                     continue
 
                 while paid_done_for_res < res_limit:
-                    # الاستعلام عن التكلفة القادمة
+                    # الاستعلام عن التكلفة القادمة (سقف 100 ذهب وفق TREASUREHUNT_COST_GOLD_MAX)
                     cur_pay_times = resources_dict[res_key]["pay_times"]
-                    next_cost = (cur_pay_times + 1) * 2
+                    next_cost = min(TREASUREHUNT_COST_GOLD_MAX, (cur_pay_times + 1) * 2)
 
                     # التحقق من سقف الذهب الإجمالي
                     if total_gold_spent + next_cost > self.max_gold:

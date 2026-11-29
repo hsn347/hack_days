@@ -16,6 +16,7 @@ import { Castle, BotState, FIXED_PRESET_CONFIG } from '../../types'
 import { useBotControl, useRealBotStatus, useUpdateCastleConfig } from '../../hooks/useCastles'
 import { useAuth } from '../../hooks/useAuth'
 import { localizeApiError, localizeCastleSealReason } from '../../lib/localize'
+import { getCastleCustomAvatarUrl, getCastleLevelImage } from '../../lib/castleAssets'
 
 export interface CastleCardProps {
   castle: Castle
@@ -100,10 +101,14 @@ export function CastleCard({
   const isGenericName = !info?.lord_name || ['لورد الإمبراطورية', 'القلعة الملكية', 'قلعة جديدة', 'غير معروف', 'قلعة'].includes(info.lord_name)
   const displayLordName = isGenericName ? emailPrefix : info.lord_name
 
-  const avatarPath = String(info?.avatar || '')
-  const isCustomAvatar = Boolean(avatarPath && (avatarPath.startsWith('/') || avatarPath.includes('customAvatar') || avatarPath.startsWith('http')))
-  const avatarUrl = isCustomAvatar ? (avatarPath.startsWith('http') ? avatarPath : `/api/castles/${castle.id}/avatar`) : ''
+  const avatarUrl = getCastleCustomAvatarUrl(castle.id, info)
+  const isCustomAvatar = Boolean(avatarUrl)
+  const castleImageUrl = getCastleLevelImage(info?.castle_level, info?.castle_level_synced)
   const [imgError, setImgError] = useState(false)
+
+  useEffect(() => {
+    setImgError(false)
+  }, [avatarUrl])
 
   const isDeploying      = effectiveStatus === 'deploying'
   const isStoppingActive = isStopping || effectiveStatus === 'stopping'
@@ -283,24 +288,24 @@ export function CastleCard({
           )}
 
           {/* Castle Level / Lord Avatar Badge */}
-          <div className="relative flex-shrink-0">
-            <div
-              className={clsx(
-                'flex justify-center items-center rounded-2xl w-11 sm:w-12 h-11 sm:h-12 overflow-hidden font-black text-base transition-all duration-300 castle-avatar',
-                isDeploying
-                  ? 'avatar-deploying bg-gradient-to-br from-amber-500/25 via-amber-600/35 to-orange-500/25 border-2 border-amber-400/60 text-amber-800 dark:text-amber-300'
-                  : isError || isSealed
-                  ? 'avatar-error bg-gradient-to-br from-rose-500/25 via-rose-600/35 to-red-500/25 border-2 border-rose-400/60 text-rose-300 shadow-[0_0_15px_rgba(244,63,94,0.3)]'
-                  : isRunningNow
-                  ? 'avatar-running bg-gradient-to-br from-emerald-500/25 via-emerald-600/35 to-teal-500/25 border-2 border-emerald-400/60 text-emerald-300 shadow-[0_0_20px_rgba(16,185,129,0.4)]'
-                  : isWaitingCycle
-                  ? 'avatar-waiting bg-gradient-to-br from-sky-500/25 via-sky-600/35 to-blue-500/25 border-2 border-sky-400/60 text-sky-300 shadow-[0_0_20px_rgba(56,189,248,0.3)]'
-                  : isDisconnected
-                  ? 'avatar-disconnected bg-gradient-to-br from-amber-500/25 via-amber-600/35 to-orange-500/25 border-2 border-amber-400/60 text-amber-300'
-                  : 'avatar-idle bg-white/[0.05] border border-white/15 text-white/80'
-              )}
-            >
-              {isCustomAvatar && !imgError ? (
+          <div className={clsx('relative flex-shrink-0', (!isCustomAvatar || imgError) && 'self-center')}>
+            {isCustomAvatar && !imgError ? (
+              <div
+                className={clsx(
+                  'flex justify-center items-center rounded-2xl w-11 sm:w-12 h-11 sm:h-12 overflow-hidden font-black text-base transition-all duration-300 castle-avatar',
+                  isDeploying
+                    ? 'avatar-deploying bg-gradient-to-br from-amber-500/25 via-amber-600/35 to-orange-500/25 border-2 border-amber-400/60 text-amber-800 dark:text-amber-300'
+                    : isError || isSealed
+                    ? 'avatar-error bg-gradient-to-br from-rose-500/25 via-rose-600/35 to-red-500/25 border-2 border-rose-400/60 text-rose-300 shadow-[0_0_15px_rgba(244,63,94,0.3)]'
+                    : isRunningNow
+                    ? 'avatar-running bg-gradient-to-br from-emerald-500/25 via-emerald-600/35 to-teal-500/25 border-2 border-emerald-400/60 text-emerald-300 shadow-[0_0_20px_rgba(16,185,129,0.4)]'
+                    : isWaitingCycle
+                    ? 'avatar-waiting bg-gradient-to-br from-sky-500/25 via-sky-600/35 to-blue-500/25 border-2 border-sky-400/60 text-sky-300 shadow-[0_0_20px_rgba(56,189,248,0.3)]'
+                    : isDisconnected
+                    ? 'avatar-disconnected bg-gradient-to-br from-amber-500/25 via-amber-600/35 to-orange-500/25 border-2 border-amber-400/60 text-amber-300'
+                    : 'avatar-idle bg-white/[0.05] border border-white/15 text-white/80'
+                )}
+              >
                 <img
                   src={avatarUrl}
                   alt={displayLordName}
@@ -308,10 +313,17 @@ export function CastleCard({
                   onError={() => setImgError(true)}
                   loading="lazy"
                 />
-              ) : (
-                displayLordName[0]?.toUpperCase() || '🏰'
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className="flex justify-center items-center w-14 sm:w-16 h-14 sm:h-16">
+                <img
+                  src={castleImageUrl}
+                  alt={displayLordName}
+                  className="w-full h-full object-contain scale-[1.18] sm:scale-125 pointer-events-none select-none"
+                  loading="lazy"
+                />
+              </div>
+            )}
           </div>
 
           {/* Main Titles and Meta Badges */}
@@ -459,17 +471,7 @@ export function CastleCard({
               {/* Castle Level (shown once verified from live memory) */}
               {info.castle_level_synced && info.castle_level > 0 && (
                 <span
-                  title={
-                    info.castle_level <= 35
-                      ? t('tasks.castle36Tooltip', 'تعمل عند وصول القلعة لمستوى 36+')
-                      : undefined
-                  }
-                  className={clsx(
-                    'flex items-center gap-1 px-1.5 sm:px-2 py-0.5 border rounded-md font-semibold text-[10px] sm:text-[11px] castle-stat-level',
-                    info.castle_level <= 35
-                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-300 is-low-level'
-                      : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
-                  )}
+                  className="flex items-center gap-1 bg-emerald-500/10 px-1.5 sm:px-2 py-0.5 border border-emerald-500/25 rounded-md font-semibold text-[10px] text-emerald-300 sm:text-[11px] castle-stat-level"
                 >
                   <span className="leading-none">🏰</span>
                   <span>{info.castle_level}</span>

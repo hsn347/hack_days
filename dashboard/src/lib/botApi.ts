@@ -734,14 +734,18 @@ export function formatUserFromApi(raw: any): User {
 export interface LiveProcessInfo {
   castle_id: string
   email: string
+  castle_name?: string
+  lord_name?: string
+  server_id?: number | null
   user_id: string
   user_email?: string
+  owner_name?: string
   thread_id: number | null
   thread_name: string
   thread_alive: boolean
   state: string
   live_category: 'running' | 'waiting_next_cycle' | 'other_device_login' | 'reconnecting' | 'waiting_relogin' | 'starting' | 'waiting' | 'other_login' | 'stalled' | string
-  category_label: string
+  category_label?: string
   current_step?: string
   status_message: string
   iteration: number
@@ -769,12 +773,12 @@ export interface LiveProcessesResponse {
   status: string
   source: string
   timestamp: string
-  total_active: number
-  total_count: number
-  page: number
-  page_size: number
-  total_pages: number
-  has_more: boolean
+  total_active?: number
+  total_count?: number
+  page?: number
+  page_size?: number
+  total_pages?: number
+  has_more?: boolean
   summary: {
     total_active: number
     running: number
@@ -796,10 +800,11 @@ export interface GradualStartupStatus {
   remaining: number
 }
 
-export async function getAdminLiveProcesses(): Promise<LiveProcessesResponse> {
+export async function getAdminLiveProcesses(options?: RequestOptions): Promise<LiveProcessesResponse> {
   const authHeaders = await getAuthHeader()
   const res = await fetch(`${getApiBaseUrl()}/api/admin/live-bots`, {
     headers: authHeaders,
+    signal: options?.signal,
   })
   if (!res.ok) throw new Error('فشل جلب العمليات الحية من السيرفر')
   return res.json()
