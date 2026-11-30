@@ -1427,7 +1427,12 @@ export function TaskTabContent({
             pointerEvents: 'none',
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-              <span style={{ fontSize: '20px', lineHeight: 1 }}>🐉</span>
+              <img
+                src="/images/combat/abra_bust.png"
+                alt=""
+                style={{ width: '24px', height: '24px', objectFit: 'contain' }}
+                onError={e => { (e.target as HTMLImageElement).style.display = 'none' }}
+              />
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                 <span style={{ color: isLevelLocked ? '#6b7280' : '#f0fdf4', fontWeight: 600, fontSize: '12.5px' }}>{t('tasks.abraBoss')}</span>
                 {isLevelLocked && <LevelLockBadge label={lockReason!} title={lockTooltip} />}

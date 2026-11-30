@@ -276,7 +276,28 @@ class ShieldTask(BaseTask):
 
         # 4. شراء وتفعيل الدرع بالذهب من المتجر (1034/2) إذا كان الشراء مسموحاً
         if allow_gold:
-            self.log.info(f"🪙 الدرع المجاني غير متوفر. جاري شراء وتفعيل {shield_info['name']} بالذهب ({shield_info['gold_price']} ذهب)...")
+            gold_price = int(shield_info["gold_price"])
+            init_data = getattr(self.conn, "init_data", {}) or {}
+            lord_base = (init_data.get("lordInfoCtrl") or {}).get("base") if isinstance(init_data, dict) else None
+            raw_gold = lord_base.get("gold") if isinstance(lord_base, dict) else None
+            if raw_gold is not None:
+                try:
+                    current_gold = int(float(raw_gold))
+                except (TypeError, ValueError):
+                    current_gold = None
+                if current_gold is not None and current_gold < gold_price:
+                    fail_msg = (
+                        f"رصيد الذهب غير كافٍ لشراء {shield_info['name']} "
+                        f"(المتوفر: {current_gold:,} ذهب | المطلوب: {gold_price:,} ذهب) — منع كود 3"
+                    )
+                    self.log.warning(f"⚠️ {fail_msg}")
+                    return TaskResult.fail(
+                        fail_msg,
+                        status="insufficient_gold",
+                        retry_after=3600
+                    )
+
+            self.log.info(f"🪙 الدرع المجاني غير متوفر. جاري شراء وتفعيل {shield_info['name']} بالذهب ({gold_price} ذهب)...")
             payload = {
                 "shopItemID": shield_info["shop_item_id"],
                 "num": 1,
@@ -284,14 +305,23 @@ class ShieldTask(BaseTask):
                 "useSign": use_sign
             }
 
-            # إرسال طلب الشراء والاستخدام الفوري (1034/2)
-            self.conn.send_nowait('1034', '2', payload)
-            await asyncio.sleep(1.5)
+            # إرسال طلب الشراء والاستخدام الفوري (1034/2) والتحقق الفعلي من نجاح التفعيل
+            r_buy = await self.conn.query('1034', '2', payload, timeout=10)
+            buy_err = str(r_buy.get("err", "-1")) if isinstance(r_buy, dict) else "timeout"
+            if buy_err != "0":
+                fail_msg = f"فشل شراء وتفعيل {shield_info['name']} بالذهب (كود السيرفر: {buy_err})"
+                self.log.warning(f"⚠️ {fail_msg}")
+                return TaskResult.fail(
+                    fail_msg,
+                    status="insufficient_gold" if buy_err == "3" else "buy_failed",
+                    err=buy_err,
+                    retry_after=3600 if buy_err == "3" else 300
+                )
 
             # تسجيل الدرع وتحديث مؤقت الحماية في الجلسة وبيانات التهيئة
             self._record_shield_activation(shield_info)
 
-            success_msg = f"تم شراء وتفعيل {shield_info['name']} بنجاح بالذهب ({shield_info['gold_price']} ذهب)"
+            success_msg = f"تم شراء وتفعيل {shield_info['name']} بنجاح بالذهب ({gold_price} ذهب)"
             self.log.info(f"✅ {success_msg} 🎉")
 
             retry_sec = max(300, shield_info["seconds"] - 300)
@@ -299,10 +329,10 @@ class ShieldTask(BaseTask):
                 success_msg,
                 status="activated_gold",
                 duration=shield_info["duration_key"],
-                gold_spent=shield_info["gold_price"],
+                gold_spent=gold_price,
                 method="gold_shop",
                 retry_after=retry_sec
-            )
+            )   
         else:
             fail_msg = f"لا يوجد {shield_info['name']} مجاني في الحقيبة والشراء بالذهب معطل"
             self.log.warning(f"⚠️ {fail_msg}")

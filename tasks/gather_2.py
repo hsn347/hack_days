@@ -960,6 +960,10 @@ class GatherTask_2(BaseTask):
                         self.log.info(f"   ℹ️ لم يتوفر حقل لفل {target_lv} — تم العثور على بديل لفل {cur_try_lv}")
                     break
 
+                # فاصل أمان بشري بين محاولات النزول التدريجي لمستوى الحقل (2011/3) لمنع التتابع الآلي السريع
+                if cur_try_lv > min_fallback_lv:
+                    await asyncio.sleep(round(random.uniform(1.2, 2.2), 2))
+
             if not found_target:
                 break
 

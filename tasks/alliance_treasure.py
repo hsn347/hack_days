@@ -783,7 +783,7 @@ class AllianceTreasureTask(BaseTask):
                 self.CMD_ALLIANCE_TREASURE,
                 self.REQ_RECEIVE,
                 {"receiveType": 2, "ownUid": own_uid, "index": idx},
-                timeout=8,
+                timeout=12,
             )
             err_hr = str(r_recv.get("err", "-1")) if isinstance(r_recv, dict) else "timeout"
             if err_hr == "0":
@@ -940,7 +940,7 @@ class AllianceTreasureTask(BaseTask):
                         self.CMD_ALLIANCE_TREASURE,
                         self.REQ_RECEIVE,
                         {"receiveType": 1, "ownUid": d_own_uid, "index": d_idx},
-                        timeout=8,
+                        timeout=12,
                     )
                     err_r = str(r_recv.get("err", "-1")) if isinstance(r_recv, dict) else "timeout"
                     if err_r == "0":

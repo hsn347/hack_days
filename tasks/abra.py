@@ -108,6 +108,7 @@ class AbraTask(BaseTask):
         self._heroes        : List[Dict[str, Any]] = []
         self._busy_heroes   : Set[int] = set()
         self._learned_max_march_troops: Optional[int] = None
+        self._verified_target_id: Optional[str] = None
 
     async def on_start(self):
         """تهيئة بيانات الخريطة وموقع القلعة وقائمة الأبطال."""
@@ -216,31 +217,122 @@ class AbraTask(BaseTask):
         """بناء المعرف الشبكي للوحش على الخريطة: x+1-y+1-25-0-classId."""
         return f"{x + 1}-{y + 1}-{ABRA_MAP_TYPE}-0-{class_id}"
 
+    @staticmethod
+    def _extract_abra_from_sync_packets(
+        sync_packets: List[Dict[str, Any]],
+        x: int,
+        y: int,
+        candidate_ids: Dict[str, int],
+        expected_kid: int = 0,
+    ) -> Tuple[bool, Optional[Tuple[str, int]]]:
+        """
+        فحص إشعارات 1009/201 (NOTIFY_MAP_SYNC / msgType == 1) الواصلة فور 1006/1000.
+        يعيد: (هل_وصلت_بلاطات_الخريطة, (target_id, class_id) أو None).
+        """
+        received_piece_map = False
+        prefix_plus = f"{x + 1}-{y + 1}-{ABRA_MAP_TYPE}-"
+        prefix_exact = f"{x}-{y}-{ABRA_MAP_TYPE}-"
+        kid_str = str(expected_kid) if expected_kid and int(expected_kid) > 0 else ""
+
+        for pkt in sync_packets:
+            if not isinstance(pkt, dict):
+                continue
+            p_data = pkt.get("data")
+            if isinstance(p_data, dict):
+                notify_list = p_data.get("notifyData", [])
+            elif isinstance(p_data, list):
+                notify_list = p_data
+            else:
+                notify_list = []
+
+            if not isinstance(notify_list, list):
+                continue
+
+            for msg in notify_list:
+                if not isinstance(msg, dict) or msg.get("msgType") != 1:
+                    continue
+                m_data = msg.get("data")
+                if not isinstance(m_data, dict):
+                    continue
+                for kid_k, p_dict in m_data.items():
+                    if not isinstance(p_dict, dict) or not p_dict:
+                        continue
+                    if kid_str and str(kid_k) != kid_str:
+                        continue
+                    received_piece_map = True
+                    for _piece_id, objs in p_dict.items():
+                        if not isinstance(objs, list):
+                            continue
+                        for obj in objs:
+                            if not isinstance(obj, dict):
+                                continue
+                            oid = str(obj.get("id") or "")
+                            if not oid:
+                                continue
+                            if oid in candidate_ids:
+                                return True, (oid, candidate_ids[oid])
+                            if oid.startswith(prefix_plus) or oid.startswith(prefix_exact):
+                                parts = oid.split("-")
+                                parsed_cid = int(parts[-1]) if parts and parts[-1].isdigit() else ABRA_CLASS_ID_NORMAL
+                                return True, (oid, parsed_cid)
+
+        return received_piece_map, None
+
     async def get_monster_hp(self, x: int, y: int) -> Tuple[Optional[int], int]:
         """
         استعلام السيرفر لجلب نقاط دم الوحش الحالي عند الإحداثيات المحددة.
+        يطابق سلوك اللعبة الرسمي: مزامنة قطعة الخريطة (1006/1000) مرة واحدة مع قراءة
+        كائنات البلاطات من إشعار 1009/201 (msgType == 1) قبل إرسال 1006/15 لمنع رفض 8002.
         يعيد: (نقاط_الدم, class_id_الفعلية).
         """
-        # إزالة التكرار في معرفات الوحش لمنع إرسال طلبات مكررة لنفس الكائن
         seen_cids = set()
         cids_to_try = [cid for cid in (self.class_id, ABRA_CLASS_ID_NORMAL, ABRA_CLASS_ID_SPECIAL) if not (cid in seen_cids or seen_cids.add(cid))]
+        candidate_ids = {self._build_target_id(x, y, cid): cid for cid in cids_to_try}
 
-        for cid in cids_to_try:
-            target_id = self._build_target_id(x, y, cid)
-            try:
-                # 1. إرسال مزامنة قطعة الخريطة أولاً لمطابقة تصرف اللعبة
-                await self.conn.query('1006', '1000', {
-                    "centerX": x,
-                    "centerY": y,
-                    "centerKid": self._map_id
-                }, timeout=3)
-            except Exception:
-                pass
-            
-            await asyncio.sleep(round(random.uniform(0.65, 0.95), 2))
+        # 1. مزامنة قطعة الخريطة مرة واحدة فقط والتقاط إشعار 1009/201 الحي (بدون قراءة كاش قديم)
+        sync_packets: List[Dict[str, Any]] = []
 
+        def _capture_sync(cmd, sub, content):
+            if str(cmd) == '1009' and str(sub) == '201' and isinstance(content, dict):
+                sync_packets.append(content)
+
+        has_listener = hasattr(self.conn, 'add_packet_listener') and hasattr(self.conn, 'remove_packet_listener')
+        if has_listener:
+            self.conn.add_packet_listener(_capture_sync)
+        try:
+            await self.conn.query('1006', '1000', {
+                "centerX": x,
+                "centerY": y,
+                "centerKid": self._map_id
+            }, timeout=3)
+            await asyncio.sleep(round(random.uniform(0.65, 0.90), 2))
+        except Exception:
+            pass
+        finally:
+            if has_listener:
+                self.conn.remove_packet_listener(_capture_sync)
+
+        received_piece_map, live_match = self._extract_abra_from_sync_packets(
+            sync_packets, x, y, candidate_ids, expected_kid=self._map_id
+        )
+
+        # 2. تحديد قائمة الأهداف المؤكدة لاستعلام 1006/15
+        if live_match is not None:
+            targets_to_query = [live_match]
+        elif received_piece_map:
+            # السيرفر أرسل بلاطات (x, y) الحية عبر 1009/201 ولم يوجد وحش Abra عليها — 0 طلبات 1006/15
+            was_verified = self._verified_target_id is not None
+            self._verified_target_id = None
+            return (0 if was_verified else None), self.class_id
+        elif self._verified_target_id:
+            # في الضربات اللاحقة على نفس (x, y) قد لا يعيد السيرفر دفع msgType == 1 — نستخدم المعرّف المؤكد فقط
+            targets_to_query = [(self._verified_target_id, self.class_id)]
+        else:
+            # مسار احتياطي آمن فقط إذا لم تصل حزمة 1009/201 بسبب تأخر شبكة حتى لا يفوت وحش حي
+            targets_to_query = [(self._build_target_id(x, y, cid), cid) for cid in cids_to_try]
+
+        for target_id, cid in targets_to_query:
             try:
-                # 2. استعلام تفاصيل كائن الخريطة 1006/15
                 r_tile = await self.conn.query('1006', '15', {
                     "x": x,
                     "y": y,
@@ -251,8 +343,15 @@ class AbraTask(BaseTask):
                 if not r_tile:
                     continue
 
+                if str(r_tile.get('err', '0')) == '8002':
+                    if self._verified_target_id == target_id:
+                        self._verified_target_id = None
+                        return 0, cid
+                    continue
+
                 hp = self._extract_hp_from_tile_response(r_tile)
                 if hp is not None:
+                    self._verified_target_id = target_id
                     return hp, cid
             except Exception as e:
                 self.log.debug(f"خطأ أثناء استعلام تفاصيل الوحش {target_id}: {e}")
@@ -683,7 +782,15 @@ class AbraTask(BaseTask):
         # weekday: 0 = الإثنين (Monday), 2 = الأربعاء (Wednesday)
         is_event_day = bool(self.config.get("force", False)) or (now_utc.weekday() in (0, 2))
 
-        # 3. فحص تواجد الوحش فعلياً ونقاط دمه
+        # 3. فحص عدد الهجمات المنجزة اليوم من الذاكرة الحية (Zero-Request) قبل أي استعلام خريطة
+        attacks_done = await self.get_daily_attack_count()
+        max_daily_attacks = self.get_max_daily_attacks()
+        if attacks_done >= max_daily_attacks:
+            msg = f"🛑 [الحالة 5: اكتمال الهجمات] تم استهلاك جميع الهجمات المسموح بها اليوم ضد الوحش Abra ({attacks_done}/{max_daily_attacks})."
+            self.log.info(msg)
+            return TaskResult.ok(msg, status="attacks_completed", attacks_completed=True)
+
+        # 4. فحص تواجد الوحش فعلياً ونقاط دمه
         initial_hp, actual_cid = await self.get_monster_hp(self.target_x, self.target_y)
         if initial_hp is None:
             if not is_event_day:
@@ -699,21 +806,14 @@ class AbraTask(BaseTask):
             self.log.info(msg)
             return TaskResult.ok(msg, status="defeated", defeated=True)
 
-        # 4. فحص شرط الضربة القاضية مبدئياً
+        # 5. فحص شرط الضربة القاضية مبدئياً
         if not self.killing_blow and initial_hp <= self.stop_threshold:
             msg = f"🛑 [الحالة 5: أمان الضربة القاضية] دم الوحش ({initial_hp:,}) أقل من أو يساوي الحد الآمن ({self.stop_threshold:,}) لحفظ الضربة لقلعة أخرى."
             self.log.info(msg)
             return TaskResult.ok(msg, status="safe_hp_stop", stopped_early=True, current_hp=initial_hp)
 
-        # 5. استعلام عدد الهجمات المنجزة اليوم (شاملاً buyAtkCount)
-        attacks_done = await self.get_daily_attack_count()
-        max_daily_attacks = self.get_max_daily_attacks()
-        if attacks_done >= max_daily_attacks:
-            msg = f"🛑 [الحالة 5: اكتمال الهجمات] تم استهلاك جميع الهجمات المسموح بها اليوم ضد الوحش Abra ({attacks_done}/{max_daily_attacks})."
-            self.log.info(msg)
-            return TaskResult.ok(msg, status="attacks_completed", attacks_completed=True)
-
-        target_id = self._build_target_id(self.target_x, self.target_y, actual_cid)
+        self.class_id = actual_cid
+        target_id = self._verified_target_id or self._build_target_id(self.target_x, self.target_y, actual_cid)
         self.log.info(
             f"🐉 بدء مهمة الهجوم على الوحش Abra عند ({self.target_x}, {self.target_y}) "
             f"| دم الوحش: {initial_hp:,} | الهجمات المنفذة سابقاً: {attacks_done}/{max_daily_attacks} "

@@ -158,6 +158,28 @@ class TorchChestTask(BaseTask):
             self.log.debug(f"ℹ️ تم شراء جميع صناديق الشعلة المتاحة للفعالية مسبقاً ({buy_num}/{limit_num}).")
             return 0
 
+        # فحص رصيد الذهب الحي (lordInfoCtrl.base.gold) لمنع رفض السيرفر بكود 3 (Err_GOLD_NOT_REACH)
+        init_data = getattr(self.conn, "init_data", {}) or {}
+        lord_base = (init_data.get("lordInfoCtrl") or {}).get("base") if isinstance(init_data, dict) else None
+        raw_gold = lord_base.get("gold") if isinstance(lord_base, dict) else None
+        if raw_gold is not None and price > 0:
+            try:
+                current_gold = int(float(raw_gold))
+            except (TypeError, ValueError):
+                current_gold = None
+            if current_gold is not None:
+                affordable = current_gold // price
+                if affordable <= 0:
+                    self.log.info(
+                        f"⏭️ تخطي شراء صناديق الشعلة: رصيد الذهب ({current_gold:,}) أقل من سعر الصندوق ({price:,}) — منع كود 3."
+                    )
+                    return 0
+                if affordable < remaining:
+                    self.log.info(
+                        f"ℹ️ تقليص كمية الشراء من {remaining} إلى {affordable} صندوق بما يغطيه رصيد الذهب الحالي ({current_gold:,})."
+                    )
+                    remaining = affordable
+
         self.log.info(f"🪙 جاري شراء {remaining} صندوق شعلة بالذهب (سعر الحبة: {price} ذهب، المتبقي: {remaining}/{limit_num})...")
 
         # تجربة الشراء المجمع بالكمية كاملة دفعة واحدة
@@ -177,6 +199,9 @@ class TorchChestTask(BaseTask):
 
         # في حال عدم دعم الشراء المجمع من قبل السيرفر، يتم الشراء بالتتابع (1 تلو الآخر)
         err_code = str(r_buy.get("err", "unknown")) if r_buy else "timeout"
+        if err_code == "3":
+            self.log.warning("⚠️ توقف شراء صناديق الشعلة: رصيد الذهب غير كافٍ (كود: 3).")
+            return 0
         self.log.info(f"ℹ️ الشراء المجمع أعاد كود ({err_code}) — الانتقال للشراء الفردي بالتتابع...")
 
         bought = 0

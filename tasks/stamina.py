@@ -111,23 +111,33 @@ class StaminaTask(BaseTask):
                 if count_to_use <= 0:
                     continue
 
-                self.log.info(f"🚀 جاري استخدام {count_to_use} من {info['name']}...")
-                payload = {
-                    "itemID": item_id,
-                    "count": count_to_use
-                }
+                # الحد الأقصى للاستخدام في الطلب الواحد هو useMax = 999 (item.lua / itemLogic.lua:29-31) لمنع كود 2004
+                max_use_per_req = 999
+                remaining_to_use = count_to_use
+                used_for_item = 0
 
-                r_use = await self.conn.query('1004', '2', payload, timeout=8)
-                if r_use and str(r_use.get('err', '0')) == '0':
-                    stamina_add = count_to_use * info['value']
-                    total_stamina_gained += stamina_add
-                    used_items_summary[item_id] = count_to_use
-                    self.log.info(f"✅ تم استخدام {count_to_use} من {info['name']} بنجاح (+{stamina_add} طاقة) 🎉")
-                else:
-                    err_code = str(r_use.get('err', 'unknown')) if r_use else 'timeout'
-                    self.log.warning(f"⚠️ فشل استخدام {info['name']} (كود السيرفر: {err_code})")
+                while remaining_to_use > 0 and not self.is_stopped():
+                    batch_count = min(remaining_to_use, max_use_per_req)
+                    self.log.info(f"🚀 جاري استخدام {batch_count} من {info['name']} (المتبقي: {remaining_to_use})...")
+                    payload = {
+                        "itemID": item_id,
+                        "count": batch_count
+                    }
 
-                await asyncio.sleep(round(random.uniform(1.4, 2.4), 2))  # فاصل زمني آمن لحماية الحساب
+                    r_use = await self.conn.query('1004', '2', payload, timeout=8)
+                    if r_use and str(r_use.get('err', '0')) == '0':
+                        stamina_add = batch_count * info['value']
+                        total_stamina_gained += stamina_add
+                        used_for_item += batch_count
+                        used_items_summary[item_id] = used_for_item
+                        remaining_to_use -= batch_count
+                        self.log.info(f"✅ تم استخدام {batch_count} من {info['name']} بنجاح (+{stamina_add} طاقة) 🎉")
+                    else:
+                        err_code = str(r_use.get('err', 'unknown')) if r_use else 'timeout'
+                        self.log.warning(f"⚠️ فشل استخدام {info['name']} (كود السيرفر: {err_code})")
+                        break
+
+                    await asyncio.sleep(round(random.uniform(1.4, 2.4), 2))  # فاصل زمني آمن لحماية الحساب
 
         # 3. شراء الطاقة بالذهب (2060/1) بالتكرار الدقيق بعدد المرات المطلوب
         max_price = int(cfg.get('max_price', cfg.get('price_limit', 0)))

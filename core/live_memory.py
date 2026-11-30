@@ -885,6 +885,9 @@ class LiveMemoryEngine:
         "1000209": ("_handle_notify_hero_voyage", ("heroVoyageAgCtrl",), True),
         "HERO_VOYAGE": ("_handle_notify_hero_voyage", ("heroVoyageAgCtrl",), True),
         "NOTIFY_HERO_VOYAGE": ("_handle_notify_hero_voyage", ("heroVoyageAgCtrl",), True),
+        "1028": ("_handle_notify_rune", ("runeForgeAgCtrl",), True),
+        "RUNE": ("_handle_notify_rune", ("runeForgeAgCtrl",), True),
+        "NOTIFY_RUNE": ("_handle_notify_rune", ("runeForgeAgCtrl",), True),
         "1029": ("_handle_notify_boe_dynamic_bag", ("boeBagCtrl",), True),
         "BOE_DYNAMIC_BAG": ("_handle_notify_boe_dynamic_bag", ("boeBagCtrl",), True),
         "NOTIFY_BOE_DYNAMIC_BAG": ("_handle_notify_boe_dynamic_bag", ("boeBagCtrl",), True),
@@ -1115,6 +1118,22 @@ class LiveMemoryEngine:
                     for sc in synced_tech_ctrls:
                         if sc not in merged_controllers:
                             merged_controllers.append(sc)
+                        controller_status = "merged"
+
+                # 2.10 Sync cityCtrl.blist[].curres = 0 after CMD 1001/8 (REQ_COLLECT_RES)
+                # Official cityCtrl.lua:936-943 resets bcell.info.curres client-side (server does not send NOTIFY_CITY for zeroing).
+                if cmd == "1001" and subcmd == "8" and str(packet.get("err", "-1")) == "0":
+                    if self._sync_city_collect_res_from_response(packet, req_data=req_data):
+                        if "cityCtrl" not in merged_controllers:
+                            merged_controllers.append("cityCtrl")
+                        controller_status = "merged"
+
+                # 2.11 Sync runeForgeAgCtrl from CMD 2065/2 (SUBCMD_RUNE_FORGE) matching forgingCtrl.lua:99-112
+                if cmd == "2065" and subcmd == "2" and str(packet.get("err", "-1")) == "0":
+                    p_data = packet.get("data")
+                    if isinstance(p_data, dict) and self._sync_rune_forge_from_response(p_data):
+                        if "runeForgeAgCtrl" not in merged_controllers:
+                            merged_controllers.append("runeForgeAgCtrl")
                         controller_status = "merged"
             except Exception as exc:
                 controller_status = "failed"
@@ -4186,6 +4205,94 @@ class LiveMemoryEngine:
             return touched
 
         return touched
+
+    def _sync_city_collect_res_from_response(
+        self,
+        packet: Dict[str, Any],
+        req_data: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Resets `curres` to 0 on the matching (bid, iid) resource building in `cityCtrl.blist`
+        after a successful CMD 1001/8 (`REQ_COLLECT_RES`), matching `cityCtrl.lua:936-943`.
+        """
+        city_ctrl = self.init_data.get("cityCtrl")
+        if not isinstance(city_ctrl, dict):
+            return False
+        blist = city_ctrl.get("blist")
+        if not isinstance(blist, list):
+            return False
+
+        p_data = packet.get("data") if isinstance(packet, dict) else None
+        sources = [s for s in (req_data, p_data, packet) if isinstance(s, dict)]
+
+        def _pick_id(key: str) -> Optional[str]:
+            for src in sources:
+                val = src.get(key)
+                if val is not None and not isinstance(val, bool) and str(val).strip() != "":
+                    try:
+                        return str(int(float(val)))
+                    except (TypeError, ValueError):
+                        return str(val).strip()
+            return None
+
+        target_bid = _pick_id("bid")
+        target_iid = _pick_id("iid")
+        if target_bid is None or target_iid is None:
+            return False
+
+        def _norm_id(val: Any) -> Optional[str]:
+            if val is None or isinstance(val, bool) or str(val).strip() == "":
+                return None
+            try:
+                return str(int(float(val)))
+            except (TypeError, ValueError):
+                return str(val).strip()
+
+        for b_item in blist:
+            if not isinstance(b_item, dict):
+                continue
+            target_dict = b_item.get("binfo") if isinstance(b_item.get("binfo"), dict) else b_item
+            b_bid = _norm_id(target_dict.get("bid") if "bid" in target_dict else b_item.get("bid"))
+            b_iid = _norm_id(target_dict.get("iid") if "iid" in target_dict else b_item.get("iid"))
+            if b_bid == target_bid and b_iid == target_iid:
+                target_dict["curres"] = "0" if isinstance(target_dict.get("curres"), str) else 0
+                return True
+
+        return False
+
+    def _handle_notify_rune(self, notify_data: Any) -> None:
+        """Synchronizes NOTIFY_RUNE (1028) matching Lua forgingCtrl:notifyUpdate (forgingCtrl.lua:60-69)."""
+        items = self._normalize_notify_items(notify_data, "notifyType")
+        if not items:
+            return
+        rf_ctrl = self.init_data.get("runeForgeAgCtrl")
+        if not isinstance(rf_ctrl, dict):
+            rf_ctrl = {}
+            self.init_data["runeForgeAgCtrl"] = rf_ctrl
+        for item in items:
+            if not isinstance(item, dict) or item.get("notifyType") != "forge":
+                continue
+            ndata = item.get("data")
+            if not isinstance(ndata, dict):
+                continue
+            for k in ("useTimes", "cdTime", "rewardType"):
+                if k in ndata and ndata[k] is not None:
+                    rf_ctrl[k] = ndata[k]
+
+    def _sync_rune_forge_from_response(self, data: Dict[str, Any]) -> bool:
+        """Synchronizes runeForgeAgCtrl from CMD 2065/2 response matching Lua forgingCtrl:runeForgeRsp (forgingCtrl.lua:103-112)."""
+        if not isinstance(data, dict) or not data:
+            return False
+        rf_ctrl = self.init_data.get("runeForgeAgCtrl")
+        if not isinstance(rf_ctrl, dict):
+            rf_ctrl = {}
+            self.init_data["runeForgeAgCtrl"] = rf_ctrl
+        updated = False
+        for k in ("quality", "cdTime", "useTimes", "totalTimes", "luckyValues", "luckyLevel"):
+            if k in data and data[k] is not None:
+                rf_ctrl[k] = data[k]
+                updated = True
+        return updated
 
     # ──────────────────────────────────────────────────────────────────────────
     # Memory Readiness Gate

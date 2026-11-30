@@ -191,7 +191,8 @@ class AllianceTask(BaseTask):
 
     def _read_live_city_resources(self) -> Optional[Dict[int, int]]:
         """
-        قراءة أرصدة موارد المدينة القابلة للصرف (reslist + saferes) من الذاكرة الحية.
+        قراءة أرصدة موارد المدينة من cityCtrl.reslist فقط وفق cityCtrl:getResCount (cityCtrl.lua:531-541)
+        لأن saferes جزء مشمول أصلاً داخل reslist وجمعهما يضاعف الرصيد ويسبب كود 2 (Err_RESOUCH_NOT_REACH).
         يعيد None إذا لم تكن بيانات الموارد متوفرة في cityCtrl بعد.
         """
         init_data = getattr(self.conn, "init_data", None) if hasattr(self, "conn") and self.conn else None
@@ -201,22 +202,16 @@ class AllianceTask(BaseTask):
         if not isinstance(city_ctrl, dict):
             return None
         reslist = city_ctrl.get("reslist")
-        saferes = city_ctrl.get("saferes")
-        if not isinstance(reslist, dict) and not isinstance(saferes, dict):
+        if not isinstance(reslist, dict):
             return None
 
         totals: Dict[int, int] = {}
         for res_id in (1002, 1003, 1005):
             k = str(res_id)
             val = 0
-            if isinstance(reslist, dict) and reslist.get(k) is not None:
+            if reslist.get(k) is not None:
                 try:
-                    val += max(0, int(float(reslist[k])))
-                except (ValueError, TypeError):
-                    pass
-            if isinstance(saferes, dict) and saferes.get(k) is not None:
-                try:
-                    val += max(0, int(float(saferes[k])))
+                    val = max(0, int(float(reslist[k])))
                 except (ValueError, TypeError):
                     pass
             totals[res_id] = val

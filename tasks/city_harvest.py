@@ -141,7 +141,7 @@ class CityHarvestTask(BaseTask):
             "iid": int(iid)
         }
         try:
-            resp = await self.conn.query("1001", "8", payload, timeout=6)
+            resp = await self.conn.query("1001", "8", payload, timeout=10)
             return resp is not None and str(resp.get("err", "-1")) == "0"
         except Exception as e:
             self.log.warning(f"⚠️ خطأ أثناء حصد المزرعة {bid}/{iid}: {e}")

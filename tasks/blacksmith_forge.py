@@ -45,9 +45,33 @@ class BlacksmithForgeTask(BaseTask):
 
     FREE_FORGE_TOTAL_TIMES = 3          # عدد السحبات المجانية اليومية (FREE_FORGING_TIME في اللعبة)
     FREE_FORGE_COOLDOWN_SECONDS = 300   # فترة التهدئة الفاصلة بين السحبات (300 ثانية = 5 دقائق)
+    RUNE_BAG_TYPE = "100"               # gBackpackDef.RUNE في boeBagCtrl
+    RUNE_BAG_MAX_CAPACITY = 1000        # RUNE_BAG_MAX = "1000" في config_client/constant.lua:482
 
     def __init__(self, conn, config: Optional[Dict[str, Any]] = None):
         super().__init__(conn, config or {})
+
+    def _get_rune_bag_count(self) -> Optional[int]:
+        """قراءة العدد الحي لأحجار الرون في boeBagCtrl['100'] وفق dyItemMgr:getCount() (صفر طلبات شبكية)."""
+        mem_eng = getattr(self.conn, "memory_engine", None) if self.conn else None
+        if mem_eng is not None and hasattr(mem_eng, "get_dynamic_bag_count"):
+            cnt = mem_eng.get_dynamic_bag_count(self.RUNE_BAG_TYPE)
+            if cnt is not None:
+                return cnt
+        init_data = getattr(self.conn, "init_data", None)
+        if not isinstance(init_data, dict):
+            return None
+        boe_bag = init_data.get("boeBagCtrl")
+        if not isinstance(boe_bag, dict):
+            return None
+        entries = boe_bag.get(self.RUNE_BAG_TYPE)
+        if entries is None:
+            entries = boe_bag.get(int(self.RUNE_BAG_TYPE))
+        if isinstance(entries, list):
+            return sum(1 for item in entries if isinstance(item, dict))
+        if isinstance(entries, dict):
+            return sum(1 for item in entries.values() if isinstance(item, dict))
+        return 0
 
     def get_free_status(self) -> Dict[str, Any]:
         """فحص حالة الصقل المجاني في معمل الحدادة بناءً على بيانات runeForgeAgCtrl.
@@ -60,7 +84,20 @@ class BlacksmithForgeTask(BaseTask):
               - retry_after (int): الثواني المتبقية قبل إمكانية الصقل المجاني القادم.
               - message (str): رسالة توضيحية بالعربية.
         """
-        now_ts = int(time.time())
+        now_ts = int(self.get_server_now())
+
+        # 0. فحص سعة حقيبة الرون وفق forgingView.lua:279 (getCount() + 1 > RUNE_BAG_MAX=1000) لمنع كود 2001 كلياً
+        rune_bag_cnt = self._get_rune_bag_count()
+        if rune_bag_cnt is not None and (rune_bag_cnt + 1) > self.RUNE_BAG_MAX_CAPACITY:
+            return {
+                "ready": False,
+                "left_times": 0,
+                "use_times": 0,
+                "reason": "rune_bag_full",
+                "retry_after": 3600,
+                "message": f"حقيبة الرون ممتلئة ({rune_bag_cnt}/{self.RUNE_BAG_MAX_CAPACITY}) — تم التخطي لمنع رفض السيرفر (2001)"
+            }
+
         init_data = getattr(self.conn, "init_data", {})
         rf_data = init_data.get("runeForgeAgCtrl")
         if not isinstance(rf_data, dict) or not rf_data:
@@ -88,9 +125,9 @@ class BlacksmithForgeTask(BaseTask):
                 "message": f"تم استهلاك جميع محاولات الحدادة المجانية لليوم ({self.FREE_FORGE_TOTAL_TIMES}/{self.FREE_FORGE_TOTAL_TIMES})"
             }
 
-        # 2. فحص فترة التهدئة الفاصلة (300 ثانية بين كل سحبة)
-        if cd_time > 0 and (now_ts - cd_time) < self.FREE_FORGE_COOLDOWN_SECONDS:
-            remain_cd = self.FREE_FORGE_COOLDOWN_SECONDS - (now_ts - cd_time)
+        # 2. فحص فترة التهدئة الفاصلة (300 ثانية بين كل سحبة — وفق forgingView.lua:629: cdTime > freeCdTimes)
+        if cd_time > 0 and (now_ts - cd_time) <= self.FREE_FORGE_COOLDOWN_SECONDS:
+            remain_cd = max(1, (self.FREE_FORGE_COOLDOWN_SECONDS + 1) - (now_ts - cd_time))
             rem_min = remain_cd // 60
             rem_sec = remain_cd % 60
             return {
@@ -166,18 +203,7 @@ class BlacksmithForgeTask(BaseTask):
         new_cd = int(res_data.get("cdTime", int(time.time())))
         new_left = max(0, self.FREE_FORGE_TOTAL_TIMES - new_use)
 
-        # تحديث كاش بيانات القلعة في الذاكرة لمنع تكرار المحاولة في نفس الدورة
-        if hasattr(self.conn, "init_data") and isinstance(self.conn.init_data, dict):
-            rf_cache = self.conn.init_data.setdefault("runeForgeAgCtrl", {})
-            if isinstance(rf_cache, dict):
-                rf_cache.update({
-                    "useTimes": new_use,
-                    "cdTime": new_cd,
-                    "totalTimes": res_data.get("totalTimes", rf_cache.get("totalTimes", 0)),
-                    "luckyValues": res_data.get("luckyValues", rf_cache.get("luckyValues", 0)),
-                    "luckyLevel": res_data.get("luckyLevel", rf_cache.get("luckyLevel", 0)),
-                    "quality": res_data.get("quality", rf_cache.get("quality", 0)),
-                })
+        # تتولى LiveMemoryEngine تحديث runeForgeAgCtrl تلقائياً عند استجابة 2065/2 وإشعار NOTIFY_RUNE (1028)
 
         success_msg = (
             f"🎉 تم صقل معمل الحدادة مجاناً بنجاح! "

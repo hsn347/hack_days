@@ -405,22 +405,57 @@ class TransportTask(BaseTask):
                 self.log.warning("🛑 لا يوجد مبنى السوق (bid=112) في القلعة — إيقاف النقل لمنع كود 8018.")
                 return TaskResult.fail("لا يوجد مبنى السوق في القلعة (كود 8018)", data={"sent": 0, "reason": "NO_MARKET"})
 
-        # ب) التحقق من التحالف المشترك إذا توفرت البيانات لمنع كود 8019
-        alliance_ctrl = init_data.get('allianceCtrl', {}) if isinstance(init_data, dict) else {}
+        # ب) التحقق من التحالف المشترك من الذاكرة الحية لمنع كود 8019 (Err_MAP_QUEUE_RESOURCE_HELP_NEED_SAME_ALLIANCE)
+        alliance_loaded = isinstance(init_data, dict) and ('allianceCtrl' in init_data)
+        alliance_ctrl = init_data.get('allianceCtrl') if alliance_loaded else None
         my_aid = None
-        if isinstance(alliance_ctrl, dict) and alliance_ctrl:
-            my_aid = (
-                alliance_ctrl.get('allianceInfo', {}).get('aid')
-                if isinstance(alliance_ctrl.get('allianceInfo'), dict)
-                else alliance_ctrl.get('aid')
+        member_uids: set = set()
+        if isinstance(alliance_ctrl, dict):
+            a_info = alliance_ctrl.get('allianceInfo') if isinstance(alliance_ctrl.get('allianceInfo'), dict) else {}
+            a_prop = a_info.get('property') if isinstance(a_info.get('property'), dict) else {}
+            m_info = (
+                (alliance_ctrl.get('memberinfo') or {}).get('minfo')
+                if isinstance(alliance_ctrl.get('memberinfo'), dict)
+                else None
             )
-            if my_aid is not None and str(my_aid) in ("", "0"):
-                self.log.warning("🛑 الحساب غير منضم إلى تحالف — إيقاف النقل لمنع كود 8019/8079.")
-                return TaskResult.fail("الحساب غير منضم إلى تحالف", data={"sent": 0, "reason": "NO_ALLIANCE"})
-        target_aid = castle_info.get('aid') or castle_info.get('allianceId')
-        if my_aid and target_aid and str(my_aid) != str(target_aid):
-            self.log.warning(f"🛑 القلعة الهدف في تحالف مختلف ({target_aid} != {my_aid}) — إيقاف النقل لمنع كود 8019.")
+            if not isinstance(m_info, dict):
+                m_info = (
+                    (alliance_ctrl.get('ownermemberinfo') or {}).get('minfo')
+                    if isinstance(alliance_ctrl.get('ownermemberinfo'), dict)
+                    else {}
+                )
+            for cand_aid in (
+                a_prop.get('aid'),
+                m_info.get('aid') if isinstance(m_info, dict) else None,
+                a_info.get('aid'),
+                alliance_ctrl.get('aid'),
+            ):
+                if cand_aid is not None and str(cand_aid).strip() not in ("", "0"):
+                    my_aid = str(cand_aid).strip()
+                    break
+            raw_members = a_info.get('memberlist')
+            if isinstance(raw_members, list) and raw_members:
+                member_uids = {str(u).strip() for u in raw_members if u is not None and str(u).strip() not in ("", "0")}
+
+        if alliance_loaded and not my_aid:
+            self.log.warning("🛑 الحساب غير منضم إلى تحالف — إيقاف النقل لمنع كود 8019/8079.")
+            return TaskResult.fail("الحساب غير منضم إلى تحالف", data={"sent": 0, "reason": "NO_ALLIANCE"})
+
+        has_target_aid = ('aid' in castle_info) or ('allianceId' in castle_info)
+        raw_target_aid = castle_info.get('aid') if 'aid' in castle_info else castle_info.get('allianceId')
+        if my_aid and has_target_aid and str(raw_target_aid or "0").strip() != my_aid:
+            self.log.warning(f"🛑 القلعة الهدف في تحالف مختلف ({raw_target_aid} != {my_aid}) — إيقاف النقل لمنع كود 8019.")
             return TaskResult.fail("القلعة الهدف ليست في نفس التحالف", data={"sent": 0, "reason": "DIFFERENT_ALLIANCE"})
+
+        if my_aid and member_uids:
+            target_uid = castle_info.get('uid') or castle_info.get('playerID')
+            if not target_uid and isinstance(target_id, str) and target_id.startswith("p-"):
+                tail = target_id.split("-")[-1].strip()
+                if tail.isdigit():
+                    target_uid = tail
+            if target_uid is not None and str(target_uid).strip() not in ("", "0") and str(target_uid).strip() not in member_uids:
+                self.log.warning(f"🛑 القلعة الهدف (UID={target_uid}) ليست ضمن أعضاء تحالفنا ({my_aid}) — إيقاف النقل لمنع كود 8019.")
+                return TaskResult.fail("القلعة الهدف ليست ضمن أعضاء نفس التحالف", data={"sent": 0, "reason": "DIFFERENT_ALLIANCE"})
 
         # ج) تصفية الموارد المسموحة وفق مستوى قلعة المرسل والهدف (marketView.lua:55-60 -> منع 8020)
         sender_lv = self.get_castle_level()
