@@ -19,14 +19,11 @@
       "churn_3_2@test.com": "socks5://znwfyyet:fo3inh6jysi0@193.160.80.242:6510",
       "churn_3_1@test.com": "socks5://znwfyyet:fo3inh6jysi0@31.98.15.17:5194",
       "test_verification@example.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
-      "hmzawyha44@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@208.66.76.99:6023",
-      "burcudemr@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
       "huseyinozdmr561@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578",
       "ilkertrkmen001@hotmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578",
       "tolgahanzanlier181@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
       "fadeag422@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
       "xotabek304@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
-      "jdjxlkdmdmjdkdm@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@208.66.76.99:6023",
       "jzarco.all@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
       "abosealamere15@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578"
     }
@@ -54,17 +51,14 @@
     "churn_3_2@test.com": "socks5://znwfyyet:fo3inh6jysi0@193.160.80.242:6510",
     "churn_3_1@test.com": "socks5://znwfyyet:fo3inh6jysi0@31.98.15.17:5194",
     "test_verification@example.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
-    "hmzawyha44@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@208.66.76.99:6023",
-    "burcudemr@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
     "huseyinozdmr561@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578",
     "ilkertrkmen001@hotmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578",
     "tolgahanzanlier181@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
     "fadeag422@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
     "xotabek304@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
-    "jdjxlkdmdmjdkdm@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@208.66.76.99:6023",
     "jzarco.all@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@108.165.1.73:6204",
     "abosealamere15@gmail.com": "socks5://znwfyyet:fo3inh6jysi0@69.91.142.86:7578"
   },
   "active_mode": "direct",
-  "updated_at": 1795988400.9758062
+  "updated_at": 1796117254.7502787
 }

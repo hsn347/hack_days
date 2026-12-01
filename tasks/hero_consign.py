@@ -191,21 +191,50 @@ def get_task_duration(task_id: int) -> int:
 
 def get_task_quality(task_id: int) -> int:
     """
-    تعيد رتبة أولوية المهمة بناءً على معرّفها (taskID) من سورس كود اللعبة:
-      quality=4 → برتقالي (أولوية 4 — الأعلى)
-      quality=3 → بنفسجي  (أولوية 3)
-      quality=2 → أزرق    (أولوية 2)
-      غير معروف → أولوية 1 (الأدنى — احتياط لأي لون مستقبلي)
+    تعيد رتبة فئة المهمة (aTaskCfg.quality) بناءً على معرّفها (taskID):
+      quality=4 → مهام 6 ساعات (440001..440042)
+      quality=3 → مهام 5 ساعات (430001..430062)
+      quality=2 → مهام 4 ساعات (420001..420041)
     المصدر: hero_consign_task.lua — config_server
     """
     tid = int(task_id)
     if tid >= 440000:
-        return 4  # 🟠 برتقالي
+        return 4
     elif tid >= 430000:
-        return 3  # 🟣 بنفسجي
+        return 3
     elif tid >= 420000:
-        return 2  # 🔵 أزرق
-    return 1      # ❓ لون غير معروف — أدنى أولوية احتياطاً
+        return 2
+    return 1
+
+
+def get_task_reward_quality(task_id: int) -> int:
+    """
+    تعيد رتبة لون الجائزة الفعلي المرسوم على شاشة اللاعب (rewardEventItem.lua:149 & 273-278):
+      ملاحظة جوهرية من سورس اللعبة:
+        - الشعارات (8060xxxx) تتبع gHeroJunqiQuality: 3=أزرق، 4=بنفسجي، 5=برتقالي
+        - الصناديق (709005/709006) تتبع itemDesRead.lua:39-42: itemQuality=4 يرسم commom_color_orange.png (برتقالي!)
+          و itemQuality=5 يرسم commom_color_yellow.png (ذهبي/برتقالي أعلى!)
+      7 → 🟠 صندوق الشعارات الأسطورية الاختياري (709006): 440042، 430062
+      6 → 🟠 شعار أسطوري برتقالي مضمون (80605xxx):       440021..440040، 430041..430060
+      5 → 🟠 صندوق الشعارات الاختياري البرتقالي (709005): 440041، 430061، 420041
+      4 → 🟣 شعار ملحمي بنفسجي (80604xxx):               440001..440020، 430021..430040، 420021..420040
+      3 → 🔵 شعار أزرق (80603xxx):                       430001..430020، 420001..420020
+      1 → غير معروف (أدنى أولوية احتياطاً)
+    """
+    tid = int(task_id)
+    if tid in (440042, 430062):
+        return 7  # 🟠 صندوق أسطوري اختياري (commom_color_yellow.png)
+    if (440021 <= tid <= 440040) or (430041 <= tid <= 430060):
+        return 6  # 🟠 شعار برتقالي مضمون (commom_color_orange.png)
+    if tid in (440041, 430061, 420041):
+        return 5  # 🟠 صندوق اختياري بخلفية برتقالية (commom_color_orange.png)
+    if (440001 <= tid <= 440020) or (430021 <= tid <= 430040) or (420021 <= tid <= 420040):
+        return 4  # 🟣 بنفسجي (commom_color_purple.png)
+    if (430001 <= tid <= 430020) or (420001 <= tid <= 420020):
+        return 3  # 🔵 أزرق (commom_color_blue.png)
+    if tid >= 450000:
+        return 8  # 🔴 احتياط لأي فئة حمراء مستقبلية
+    return 1
 
 
 def _is_resp_ok(resp: Any) -> bool:
@@ -234,59 +263,126 @@ def hero_satisfies_req(hero, req):
     return True
 
 
-def solve_task(available_heroes, cond_id):
+def _hero_conservation_tier(hero: Dict[str, Any]) -> int:
     """
-    اختيار أصغر فريق أبطال يستوفي جميع شروط المهمة المحددة (بحد أقصى spot).
-    نفس منطق العميل الأصلي: نفضل الأبطال الأقل رتبة لحفظ الأبطال الأقوياء.
+    شريحة الحفظ التصاعدية للأبطال لمنع استهلاك أبطال المهام العليا (البرتقالية/البنفسجية) في مهام أدنى:
+      0: أزرق أو أقل (quality <= 3)
+      1: بنفسجي 1★ (quality == 4, star < 2)
+      2: بنفسجي 2★+ (quality == 4, star >= 2 — مطلوب لشروط 7..12)
+      3: برتقالي <3★ (quality == 5, star < 3)
+      4: برتقالي 3★+ (quality == 5, star >= 3 — مطلوب للشرط 13)
+      5: أحمر <3★ (quality >= 6, star < 3)
+      6: أحمر 3★+ (quality >= 6, star >= 3 — مطلوب للشروط 13..15)
     """
-    if cond_id not in TASK_CONDITIONS:
+    q = int(hero.get('quality', 0) or 0)
+    s = int(hero.get('star', 1) or 1)
+    if q <= 3:
+        return 0
+    if q == 4:
+        return 1 if s < 2 else 2
+    if q == 5:
+        return 3 if s < 3 else 4
+    return 5 if s < 3 else 6
+
+
+def _solve_within_pool(
+    candidates: List[Tuple[Dict[str, Any], List[bool]]],
+    spot: int,
+    targets: List[int],
+    n_reqs: int,
+) -> Optional[List[int]]:
+    """حل سريع ومقلم مسبقاً ضمن شريحة محددة من المرشحين دون تجميد حلقة الأحداث."""
+    mask_counts: Dict[Tuple[bool, ...], int] = {}
+    pruned: List[Tuple[Dict[str, Any], List[bool]]] = []
+    for h, mask in candidates:
+        key = tuple(mask)
+        cnt = mask_counts.get(key, 0)
+        if cnt < spot:
+            mask_counts[key] = cnt + 1
+            pruned.append((h, mask))
+
+    n_cand = len(pruned)
+    if n_cand == 0:
         return None
+    for i in range(n_reqs):
+        if sum(1 for _, mask in pruned if mask[i]) < targets[i]:
+            return None
 
-    spot, rids = TASK_CONDITIONS[cond_id]
-    reqs = [REQUIREMENTS[r] for r in rids if r in REQUIREMENTS]
-    if not reqs:
-        return None
+    suffix_rem = [[0] * n_reqs for _ in range(n_cand + 1)]
+    for idx in range(n_cand - 1, -1, -1):
+        mask = pruned[idx][1]
+        nxt = suffix_rem[idx + 1]
+        cur = suffix_rem[idx]
+        for i in range(n_reqs):
+            cur[i] = nxt[i] + (1 if mask[i] else 0)
 
-    # تصفية الأبطال المرشحين (الذين يحققون شرطاً واحداً على الأقل)
-    candidates = []
-    for h in available_heroes:
-        mask = [hero_satisfies_req(h, r) for r in reqs]
-        if any(mask):
-            candidates.append((h, mask))
+    best_team: Optional[List[int]] = None
 
-    # ترتيب تصاعدي حسب الجودة والنجوم والمستوى لاستهلاك الأقل قيمة أولاً
-    candidates.sort(key=lambda x: (x[0]['quality'], x[0]['star'], x[0]['lv']))
-
-    n_reqs = len(reqs)
-    targets = [r[0] for r in reqs]
-    best_team = None
-
-    def backtrack(idx, team, counts):
+    def backtrack(idx: int, team: List[int], counts: List[int]) -> bool:
         nonlocal best_team
         if all(counts[i] >= targets[i] for i in range(n_reqs)):
             best_team = list(team)
             return True
-        if len(team) >= spot or idx >= len(candidates):
+        rem_slots = spot - len(team)
+        if rem_slots <= 0 or idx >= n_cand:
             return False
 
-        remaining_slots = spot - len(team)
-        deficits = [max(0, targets[i] - counts[i]) for i in range(n_reqs)]
-        if max(deficits) > remaining_slots:
-            return False
+        rem_avail = suffix_rem[idx]
+        for i in range(n_reqs):
+            deficit = targets[i] - counts[i]
+            if deficit > rem_slots or deficit > rem_avail[i]:
+                return False
 
-        hero, mask = candidates[idx]
-        new_counts = [counts[i] + (1 if mask[i] else 0) for i in range(n_reqs)]
-        team.append(hero['id'])
-        if backtrack(idx + 1, team, new_counts):
-            return True
-        team.pop()
+        hero, mask = pruned[idx]
+        if any(mask[i] and counts[i] < targets[i] for i in range(n_reqs)):
+            new_counts = [counts[i] + (1 if mask[i] else 0) for i in range(n_reqs)]
+            team.append(hero['id'])
+            if backtrack(idx + 1, team, new_counts):
+                return True
+            team.pop()
 
-        if backtrack(idx + 1, team, counts):
-            return True
-        return False
+        return backtrack(idx + 1, team, counts)
 
     backtrack(0, [], [0] * n_reqs)
     return best_team
+
+
+def solve_task(available_heroes, cond_id):
+    """
+    اختيار فريق أبطال يستوفي جميع شروط المهمة المحددة (بحد أقصى spot)
+    مع تدرج صارم في شرائح الندرة لعدم استنزاف الأبطال البرتقاليين أو الحمر في مهام أدنى.
+    """
+    try:
+        cid = int(cond_id)
+    except (TypeError, ValueError):
+        return None
+    if cid not in TASK_CONDITIONS:
+        return None
+
+    spot, rids = TASK_CONDITIONS[cid]
+    reqs = [REQUIREMENTS[r] for r in rids if r in REQUIREMENTS]
+    if not reqs:
+        return None
+
+    all_candidates = []
+    for h in available_heroes:
+        mask = [hero_satisfies_req(h, r) for r in reqs]
+        if any(mask):
+            all_candidates.append((h, mask, _hero_conservation_tier(h)))
+
+    if not all_candidates:
+        return None
+
+    all_candidates.sort(key=lambda x: (x[2], x[0]['quality'], x[0]['star'], x[0]['lv'], x[0]['id']))
+    n_reqs = len(reqs)
+    targets = [r[0] for r in reqs]
+
+    for max_tier in sorted({x[2] for x in all_candidates}):
+        sub = [(x[0], x[1]) for x in all_candidates if x[2] <= max_tier]
+        sol = _solve_within_pool(sub, spot, targets, n_reqs)
+        if sol is not None:
+            return sol
+    return None
 
 
 class HeroConsignTask(BaseTask):
@@ -786,6 +882,15 @@ class HeroConsignTask(BaseTask):
         if remaining > 0:
             dispatched_hero_ids: set = set()
             seen_dispatch_sigs: set = set()
+            logged_unsolvable_slots: set = set()
+            reward_color_labels = {
+                8: "🔴 أحمر",
+                7: "🟠 برتقالي",
+                6: "🟠 برتقالي",
+                5: "🟠 برتقالي",
+                4: "🟣 بنفسجي",
+                3: "🔵 أزرق",
+            }
 
             def _pick_next_solvable(cur_voyage: Dict[str, Any]) -> Optional[Tuple[int, Dict[str, Any], List[int]]]:
                 slots = self._normalize_consign_slots(cur_voyage.get('consignTasks'))
@@ -810,14 +915,29 @@ class HeroConsignTask(BaseTask):
                 for s_idx, s_task in slots:
                     s_status = int(s_task.get('status', self.CONSIGN_STATUS_NONE) or self.CONSIGN_STATUS_NONE)
                     s_tid = int(s_task.get('id', 0) or 0)
-                    s_cid = s_task.get('condition')
+                    raw_cid = s_task.get('condition')
+                    s_cid = int(raw_cid) if raw_cid is not None and str(raw_cid).isdigit() else 0
                     if s_status == self.CONSIGN_STATUS_NONE and (s_idx, s_tid, s_cid) not in seen_dispatch_sigs:
                         sol = solve_task(avail_heroes, s_cid)
                         if sol:
                             candidates.append((s_idx, s_task, sol))
+                        elif get_task_reward_quality(s_tid) >= 5 and s_idx not in logged_unsolvable_slots:
+                            logged_unsolvable_slots.add(s_idx)
+                            spot_n, r_ids = TASK_CONDITIONS.get(s_cid, (0, []))
+                            reqs_txt = " + ".join(
+                                f"({describe_req(REQUIREMENTS[r])})" for r in r_ids if r in REQUIREMENTS
+                            ) or f"شرط #{s_cid}"
+                            c_lbl = reward_color_labels.get(get_task_reward_quality(s_tid), "برتقالي")
+                            self.log.info(
+                                f"    ⏭️ تخطي المهمة #{s_idx} [{c_lbl} - {spot_n} خانات]: شروط الأبطال غير مستوفاة ← {reqs_txt}"
+                            )
                 candidates.sort(
-                    key=lambda x: get_task_quality(x[1].get('id', 0) if isinstance(x[1], dict) else 0),
-                    reverse=True
+                    key=lambda x: (
+                        get_task_reward_quality(x[1].get('id', 0) if isinstance(x[1], dict) else 0),
+                        get_task_quality(x[1].get('id', 0) if isinstance(x[1], dict) else 0),
+                        -int(x[0]),
+                    ),
+                    reverse=True,
                 )
                 return candidates[0] if candidates else None
 
@@ -850,7 +970,8 @@ class HeroConsignTask(BaseTask):
                         break
                     idx_1, t, sol = picked
                     s_tid = int(t.get('id', 0) or 0)
-                    s_cid = t.get('condition')
+                    raw_cid = t.get('condition')
+                    s_cid = int(raw_cid) if raw_cid is not None and str(raw_cid).isdigit() else 0
                     seen_dispatch_sigs.add((idx_1, s_tid, s_cid))
 
                     pre_consign_cnt = int(voyage.get('consignCount', 0) or 0)
@@ -887,7 +1008,9 @@ class HeroConsignTask(BaseTask):
                             voyage['consignCount'] = r_data['consignCount']
                         elif int(voyage.get('consignCount', 0) or 0) <= pre_consign_cnt:
                             voyage['consignCount'] = pre_consign_cnt + 1
-                        self.log.info(f"    ✓ تم بدء مهمة التكليف #{idx_1} بنجاح بالأبطال {sol}")
+                        c_lbl = reward_color_labels.get(get_task_reward_quality(s_tid), "غير معروف")
+                        dur_h = get_task_duration(s_tid) // 3600
+                        self.log.info(f"    ✓ تم بدء مهمة التكليف #{idx_1} [{c_lbl} - {dur_h}س] بنجاح بالأبطال {sol}")
                     else:
                         err_msg = _get_resp_err(resp)
                         self.log.warning(f"    ✗ فشل تنفيذ المهمة #{idx_1}: {err_msg}")
