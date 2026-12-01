@@ -123,17 +123,55 @@ _BM_ALIAS_MAP: Dict[str, Tuple[str, str]] = {
 }
 
 
+_LIVE_MEMORY_FILE = os.path.join(_ROOT_DIR, "core", "live_memory.py")
+_LIVE_MEMORY_PRESERVED_SINGLETONS = (
+    "_AT_CLOSED_LOCK",
+    "_AT_CLOSED_HELP_CHESTS",
+    "_AT_INFLIGHT_HELP_TARGETS",
+)
+_LME_SKIP_CLS_ATTRS = frozenset({"__dict__", "__weakref__", "__module__"})
+
+
 def _resolve_task_stem(raw: str) -> str:
     s = (raw or "").strip().replace("\\", "/")
+    if s.endswith(".py"):
+        s = s[:-3]
+    if s in ("live_memory", "core/live_memory", "core.live_memory"):
+        return "live_memory"
     if s.startswith("tasks/"):
         s = s[len("tasks/"):]
     elif s.startswith("tasks."):
         s = s[len("tasks."):]
-    if s.endswith(".py"):
-        s = s[:-3]
     if s.lower() == "all":
         return "all"
     return s
+
+
+def _prepare_live_memory_code() -> Tuple[Any, Dict[str, Any]]:
+    """يفحص صياغة core/live_memory.py وينفذ اختباراً معزولاً (Dry-Run & Smoke Test) قبل لمس الذاكرة الحية."""
+    with open(_LIVE_MEMORY_FILE, "r", encoding="utf-8") as fp:
+        src = fp.read()
+    code_obj = compile(src, _LIVE_MEMORY_FILE, "exec")
+    staging_ns: Dict[str, Any] = {
+        "__name__": "core.live_memory",
+        "__file__": _LIVE_MEMORY_FILE,
+        "__package__": "core",
+    }
+    exec(code_obj, staging_ns)
+    staged_cls = staging_ns.get("LiveMemoryEngine")
+    if not isinstance(staged_cls, type):
+        raise RuntimeError("الكلاس LiveMemoryEngine غير موجود في core/live_memory.py")
+    smoke_eng = staged_cls(owner_uid="999999")
+    smoke_eng.ingest_packet({
+        "cmd": "1009",
+        "data": {
+            "notifyID": "202",
+            "notifyData": [{"msgType": 4, "data": [{"id": "999999-1", "uid": "999999", "status": 2}]}],
+        },
+    })
+    if len(smoke_eng.get_own_local_queues()) != 1 or not isinstance(smoke_eng.is_memory_ready(), tuple):
+        raise RuntimeError("فشل الاختبار التمهيدي المعزول (Smoke Test) لكلاس LiveMemoryEngine")
+    return code_obj, staging_ns
 
 
 def _collect_all_task_stems(include_exclude_manager: bool = False) -> List[str]:
@@ -163,20 +201,32 @@ def _order_stems_topologically(stems: Set[str]) -> List[str]:
 
 def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
     """
-    إعادة تحميل ساخنة (Hot-Reload) لملف مهمة واحد أو عدة ملفات مهام (أو الكل)
-    مع تتبع الاعتماديات وفحص الصياغة المسبق والتراجع الذري الآمن عند أي خطأ،
+    إعادة تحميل ساخنة (Hot-Reload) لـ core/live_memory.py وملفات المهام (tasks/*.py)
+    مع تتبع الاعتماديات والفحص المعزول المسبق والتراجع الذري الآمن عند أي خطأ،
     دون إيقاف أي قلعة أو قطع أي اتصال TCP حي.
     """
     t0 = time.perf_counter()
     raw_targets = [t for t in (targets or []) if str(t).strip()]
     normalized = [_resolve_task_stem(str(t)) for t in raw_targets]
+    reload_live_mem = "live_memory" in normalized
     reload_all = (not normalized) or ("all" in normalized)
+
+    if reload_live_mem and not os.path.isfile(_LIVE_MEMORY_FILE):
+        return {
+            "ok": False,
+            "status": "error",
+            "stage": "validation",
+            "rolled_back": False,
+            "error": "ملف الذاكرة الحية غير موجود على السيرفر: core/live_memory.py",
+        }
 
     requested_stems: Set[str] = set()
     if reload_all:
         requested_stems.update(_collect_all_task_stems(include_exclude_manager=False))
     else:
         for stem in normalized:
+            if stem == "live_memory":
+                continue
             if not stem or "/" in stem or ".." in stem or stem in ("__init__", "exclude_manager"):
                 return {
                     "ok": False,
@@ -211,7 +261,22 @@ def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
     reload_order = _order_stems_topologically(expanded_stems)
     auto_expanded = [s for s in reload_order if s not in requested_stems]
 
-    # 1. فحص الصياغة المسبق لجميع الملفات قبل لمس الذاكرة الحية
+    # 1. فحص الصياغة والاختبار المعزول المسبق لجميع الملفات قبل لمس الذاكرة الحية
+    lm_code_obj = None
+    lm_staging_ns = None
+    if reload_live_mem:
+        try:
+            lm_code_obj, lm_staging_ns = _prepare_live_memory_code()
+        except Exception as lm_err:
+            return {
+                "ok": False,
+                "status": "error",
+                "stage": "syntax_or_smoke_check",
+                "rolled_back": False,
+                "failed_module": "core.live_memory",
+                "error": f"فشل فحص core/live_memory.py قبل التفعيل: {lm_err}",
+            }
+
     for stem in reload_order:
         file_path = os.path.join(_TASKS_DIR, f"{stem}.py")
         try:
@@ -230,10 +295,21 @@ def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
 
     # 2. التنفيذ المحمي بقفل مع نسخة احتياطية كاملة للتراجع الذري (Rollback)
     with _HOT_RELOAD_LOCK:
-        full_names = [f"tasks.{s}" for s in reload_order]
-        full_names_set = set(full_names)
-        old_modules = {fn: sys.modules.get(fn) for fn in full_names}
+        task_full_names = [f"tasks.{s}" for s in reload_order]
+        full_names = (["core.live_memory"] if reload_live_mem else []) + task_full_names
+        full_names_set = set(task_full_names)
+        old_modules = {fn: sys.modules.get(fn) for fn in task_full_names}
         old_tasks_pkg = sys.modules.get("tasks")
+
+        live_mod = sys.modules.get("core.live_memory")
+        target_lme_cls = getattr(live_mod, "LiveMemoryEngine", None) if live_mod is not None else None
+        old_lm_dict = dict(live_mod.__dict__) if (reload_live_mem and live_mod is not None) else None
+        old_lme_cls_dict = (
+            {k: v for k, v in target_lme_cls.__dict__.items() if k not in _LME_SKIP_CLS_ATTRS}
+            if (reload_live_mem and isinstance(target_lme_cls, type))
+            else None
+        )
+        old_rebound_symbols: List[Tuple[Dict[str, Any], str, Any]] = []
 
         # حفظ لقطة من كل مراجع bot_manager المرتبطة بالوحدات المستهدفة
         old_globals: Dict[str, Any] = {}
@@ -246,6 +322,56 @@ def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
 
         try:
             importlib.invalidate_caches()
+            updated_refs: List[str] = []
+
+            if reload_live_mem and lm_code_obj is not None:
+                if live_mod is None:
+                    live_mod = importlib.import_module("core.live_memory")
+                elif isinstance(target_lme_cls, type) and old_lm_dict is not None:
+                    preserved = {
+                        k: live_mod.__dict__[k]
+                        for k in _LIVE_MEMORY_PRESERVED_SINGLETONS
+                        if k in live_mod.__dict__
+                    }
+                    exec(lm_code_obj, live_mod.__dict__)
+                    new_lme_cls = live_mod.__dict__["LiveMemoryEngine"]
+                    for k, v in preserved.items():
+                        live_mod.__dict__[k] = v
+
+                    new_cls_dict = {
+                        k: v for k, v in new_lme_cls.__dict__.items() if k not in _LME_SKIP_CLS_ATTRS
+                    }
+                    for k, v in new_cls_dict.items():
+                        setattr(target_lme_cls, k, v)
+                    for k in list((old_lme_cls_dict or {}).keys()):
+                        if k not in new_cls_dict:
+                            try:
+                                delattr(target_lme_cls, k)
+                            except AttributeError:
+                                pass
+                    live_mod.__dict__["LiveMemoryEngine"] = target_lme_cls
+
+                    if lm_staging_ns is not None:
+                        for old_k in list(old_lm_dict.keys()):
+                            if not old_k.startswith("__") and old_k not in lm_staging_ns and old_k not in preserved:
+                                live_mod.__dict__.pop(old_k, None)
+
+                    mod_type = type(sys)
+                    for m_name, m_obj in list(sys.modules.items()):
+                        if m_obj is None or m_obj is live_mod or not hasattr(m_obj, "__dict__"):
+                            continue
+                        if not (m_name == "game_client" or m_name.startswith("tasks.") or m_name.startswith("core.")):
+                            continue
+                        md = m_obj.__dict__
+                        for sym_name, sym_val in list(md.items()):
+                            if sym_name == "logger" or isinstance(sym_val, mod_type):
+                                continue
+                            if sym_name in live_mod.__dict__ and sym_name in old_lm_dict:
+                                if sym_val is old_lm_dict[sym_name] and sym_val is not live_mod.__dict__[sym_name]:
+                                    old_rebound_symbols.append((md, sym_name, sym_val))
+                                    md[sym_name] = live_mod.__dict__[sym_name]
+                                    updated_refs.append(f"{m_name}.{sym_name}")
+
             for stem in reload_order:
                 full_name = f"tasks.{stem}"
                 if full_name in sys.modules:
@@ -257,13 +383,12 @@ def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
                 if stem == "base_task" and _ORIG_CIRCUIT_BREAKER_ERR is not None:
                     mod.ConnectionCircuitBreakerError = _ORIG_CIRCUIT_BREAKER_ERR
 
-            if "tasks" in sys.modules:
+            if reload_order and "tasks" in sys.modules:
                 tasks_pkg = importlib.reload(sys.modules["tasks"])
                 if _ORIG_CIRCUIT_BREAKER_ERR is not None and hasattr(tasks_pkg, "ConnectionCircuitBreakerError"):
                     tasks_pkg.ConnectionCircuitBreakerError = _ORIG_CIRCUIT_BREAKER_ERR
 
             # إعادة ربط المراجع في bot_manager.py
-            updated_refs: List[str] = []
             for g_name, old_val in old_globals.items():
                 if g_name in _BM_ALIAS_MAP:
                     m_name, orig_attr = _BM_ALIAS_MAP[g_name]
@@ -289,6 +414,20 @@ def reload_task_modules(targets: Optional[List[str]] = None) -> Dict[str, Any]:
             }
         except Exception as err:
             # تراجع ذري كامل لإبقاء السيرفر سليماً 100%
+            for md, sym_name, prev_val in reversed(old_rebound_symbols):
+                md[sym_name] = prev_val
+            if reload_live_mem and live_mod is not None and old_lm_dict is not None:
+                live_mod.__dict__.clear()
+                live_mod.__dict__.update(old_lm_dict)
+                if isinstance(target_lme_cls, type) and old_lme_cls_dict is not None:
+                    for k in list(target_lme_cls.__dict__.keys()):
+                        if k not in _LME_SKIP_CLS_ATTRS and k not in old_lme_cls_dict:
+                            try:
+                                delattr(target_lme_cls, k)
+                            except AttributeError:
+                                pass
+                    for k, v in old_lme_cls_dict.items():
+                        setattr(target_lme_cls, k, v)
             for fn, prev_mod in old_modules.items():
                 if prev_mod is not None:
                     sys.modules[fn] = prev_mod

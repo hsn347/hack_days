@@ -272,6 +272,66 @@ class TrainTask(BaseTask):
                 return qdata
         return None
 
+    def _get_ready_train_army(self, bid: str) -> Optional[Dict[str, Any]]:
+        """قراءة القوات المكتملة الجاهزة للاستلام في armyCtrl.trainArmy (مطابق لـ armyCtrl:getTrainArmy)."""
+        army_ctrl = self.conn.init_data.get("armyCtrl")
+        if not isinstance(army_ctrl, dict):
+            return None
+        train_army = army_ctrl.get("trainArmy")
+        if not isinstance(train_army, dict):
+            return None
+        bid_str = str(bid)
+        for k, v in train_army.items():
+            if str(k).strip() == bid_str and isinstance(v, dict) and v:
+                return v
+        return None
+
+    def _get_barracks_queue_state(
+        self, bid: str, queue_type: str, now_ts: int, finish_buffer_s: int = 5
+    ) -> Tuple[str, Optional[int], Optional[Dict[str, Any]]]:
+        """
+        فحص حالة طابور التدريب للثكنة من queueCtrl (Read-Only):
+          - "idle": لا يوجد طابور نشط للثكنة.
+          - "active": الثكنة مشغولة حالياً (أو لم يمضِ هامش الأمان 5ث بعد الانتهاء، أو الطابع الزمني ناقص).
+          - "expired": الطابور منتهٍ بطابع Unix epoch صالح وتجاوز هامش الأمان.
+        """
+        qdata = self._find_barracks_queue(bid, queue_type)
+        if not isinstance(qdata, dict):
+            return "idle", None, None
+
+        try:
+            end_raw = float(qdata.get("endtime") or 0)
+        except (TypeError, ValueError):
+            end_raw = 0.0
+        try:
+            st = float(qdata.get("starttime") or 0)
+        except (TypeError, ValueError):
+            st = 0.0
+        try:
+            tt = float(qdata.get("totaltime") or 0)
+        except (TypeError, ValueError):
+            tt = 0.0
+        try:
+            lt = float(qdata.get("lefttime") or 0)
+        except (TypeError, ValueError):
+            lt = 0.0
+
+        end_ts: Optional[int] = None
+        if end_raw > 1_000_000_000:
+            end_ts = int(end_raw)
+        elif st > 1_000_000_000 and tt > 0:
+            end_ts = int(st + tt)
+
+        if end_ts is None:
+            # طابور موجود بدون طابع زمني صالح (مثل starttime=0 مع totaltime>0): يُعامل كمشغول قطعياً
+            est_end = now_ts + max(60, int(lt or tt or 60))
+            return "active", est_end, qdata
+
+        if now_ts < end_ts + finish_buffer_s:
+            return "active", end_ts, qdata
+
+        return "expired", end_ts, qdata
+
     def _calculate_auto_army_count(self, bid: str, armyid: int) -> dict:
         """
         محاكاة دقيقة 100% لخوارزمية اللعبة الأصلية المستخرجة من كود اللعبة:
@@ -399,8 +459,8 @@ class TrainTask(BaseTask):
                 "isget": False
             }
 
-            resp = await self.conn.query("1005", "2", payload, timeout=6)
-            err = str(resp.get("err", "0")) if resp else "timeout"
+            resp = await self.conn.query("1005", "2", payload, timeout=12)
+            err = str(resp.get("err", "-1")) if isinstance(resp, dict) else "timeout"
             last_err = err
 
             if err == "0":
@@ -417,9 +477,10 @@ class TrainTask(BaseTask):
                 step = max(5, int(curr_count * 0.15))
                 curr_count = max(1, curr_count - step)
 
-            elif err == "timeout":
-                self.log.warning("⚠️ بطء مؤقت في استجابة السيرفر (timeout)، محاولة تخفيض العدد...")
-                curr_count = max(1, curr_count - 10)
+            elif err in ("timeout", "16001"):
+                # إيقاف فوري بدون إعادة إرسال لمنع 4002 و 16001 (Err_CMD_OPTING)
+                self.log.warning(f"⚠️ تباطؤ استجابة السيرفر ({err}) — إيقاف إرسال أوامر تدريب إضافية في هذه الدورة لمنع 4002/16001.")
+                return False, 0, f"ABORT_CONN_BUSY:{err}"
             else:
                 return False, 0, f"كود سيرفر: {err}"
 
@@ -428,17 +489,16 @@ class TrainTask(BaseTask):
 
         return False, 0, f"تجاوز السعة القصوى المتاحة (كود: {last_err})"
 
-    async def _harvest_all_ready_barracks(self, now_ts: int) -> List[Dict[str, Any]]:
+    async def _harvest_all_ready_barracks(self, now_ts: int) -> Tuple[List[Dict[str, Any]], set]:
         """
         فحص شامل وإلزامي لكافة الثكنات العسكرية (116, 117, 118, 119):
-        إذا وُجدت أي قوات مكتمل تدريبها وجاهزة للاستلام، يتم استلامها وجمعها فوراً
-        حتى لو لم تكن الثكنة مطلوبة في مهمة التدريب الحالية.
+        يُطابق soldiersCampView.lua:405-408 و armyCtrl.lua:691-730:
+          - لا يُرسل 1005/5 أبداً إذا كان طابور الثكنة ما زال نشطاً (active) في queueCtrl.
+          - يُرسل 1005/5 عند وجود قوات مؤكدة في armyCtrl.trainArmy[bid] أو طابور منتهٍ بطابع زمني صالح + هامش أمان.
+          - يعيد مجموعة unconfirmed_busy_bids لأي ثكنة فشل استلامها أو عاد 1005/5 فيها باستجابة فارغة (no-op) لمنع كود 4002.
         """
-        harvested = []
-        army_ctrl = self.conn.init_data.get("armyCtrl", {})
-        train_army = army_ctrl.get("trainArmy", {}) if isinstance(army_ctrl, dict) else {}
-        if not isinstance(train_army, dict):
-            train_army = {}
+        harvested: List[Dict[str, Any]] = []
+        unconfirmed_busy_bids: set = set()
 
         all_bids = ["116", "117", "118", "119"]
         # خريطة عكسية لمعرفة اسم المبنى وأيقونته ونوع طابوره
@@ -454,49 +514,71 @@ class TrainTask(BaseTask):
             b_icon = meta.get("icon", "🏛️")
             q_type = meta.get("queue_type", "")
 
+            q_state, _, qdata = self._get_barracks_queue_state(bid, q_type, now_ts)
+            if q_state == "active":
+                # الثكنة قيد التدريب حالياً في queueCtrl — يُحظر إرسال 1005/5 لمنع مسح الطابور النشط وحدوث 4002
+                continue
+
             is_ready = False
-            ready_info = {}
+            ready_info: Dict[str, Any] = {}
 
-            # 1. فحص trainArmy في بيانات التهيئة
-            if bid in train_army and train_army[bid]:
+            # 1. الفحص الرسمي الأساسي: armyCtrl.trainArmy[bid] (soldiersCampView.lua:405-408)
+            ta_entry = self._get_ready_train_army(bid)
+            if ta_entry:
                 is_ready = True
-                ready_info = train_army[bid]
+                ready_info = ta_entry
 
-            # 2. فحص طابور التدريب queueCtrl
-            if not is_ready:
-                qdata = self._find_barracks_queue(bid, q_type)
-                if isinstance(qdata, dict):
-                    st = float(qdata.get("starttime", 0) or 0)
-                    tt = float(qdata.get("totaltime", 0) or 0)
-                    end_f = float(qdata.get("endtime") or (st + tt))
-                    if end_f > 0 and now_ts >= end_f:
-                        is_ready = True
-                        q_inner = qdata.get("data") if isinstance(qdata.get("data"), dict) else {}
-                        ready_info = {
-                            str(q_inner.get("armyid", "")): str(q_inner.get("armycount", ""))
-                        }
+            # 2. احتياطي آمن: طابور queueCtrl منتهٍ بطابع epoch صالح + هامش 5ث (في حال فات إشعار NOTIFY_QUEUE)
+            elif q_state == "expired" and isinstance(qdata, dict):
+                is_ready = True
+                q_inner = qdata.get("data") if isinstance(qdata.get("data"), dict) else {}
+                ready_info = {
+                    str(q_inner.get("armyid", "")): str(q_inner.get("armycount", ""))
+                }
 
             if is_ready:
                 self.log.info(f"📦 وُجدت قوات جاهزة للاستلام في {b_icon} [{b_name}] (معلومات: {ready_info})! جاري الجمع...")
-                resp = await self.conn.query("1005", "5", {"bid": str(bid)}, timeout=6)
-                err = str(resp.get("err", "0")) if resp else "timeout"
+                resp = await self.conn.query("1005", "5", {"bid": str(bid)}, timeout=12)
+                err = str(resp.get("err", "-1")) if isinstance(resp, dict) else "timeout"
+                resp_data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
+                confirmed_harvest = bool(resp_data.get("armyInfo") or resp_data.get("bid"))
 
                 if err == "0":
-                    self.log.info(f"✅ تم بنجاح جمع واستلام القوات الجاهزة من {b_icon} [{b_name}]! 🎖️")
-                    harvested.append({
-                        "type": b_name,
-                        "bid": bid,
-                        "details": ready_info
-                    })
+                    if not confirmed_harvest:
+                        self.log.info(
+                            f"⏳ رد 1005/5 لـ {b_icon} [{b_name}] بدون تأكيد استلام (الثكنة لا تزال مشغولة بالسيرفر) — تأجيل التدريب لمنع كود 4002."
+                        )
+                        unconfirmed_busy_bids.add(bid)
+                    else:
+                        self.log.info(f"✅ تم بنجاح جمع واستلام القوات الجاهزة من {b_icon} [{b_name}]! 🎖️")
+                        harvested.append({
+                            "type": b_name,
+                            "bid": bid,
+                            "details": ready_info
+                        })
+                elif err in ("timeout", "16001"):
+                    self.log.warning(
+                        f"⚠️ تباطؤ السيرفر أثناء استلام {b_name} ({err}) — إيقاف بقية أوامر الجيش في هذه الدورة لمنع كود 16001/4002."
+                    )
+                    unconfirmed_busy_bids.update(all_bids)
+                    break
                 else:
-                    self.log.warning(f"⚠️ فشل استلام القوات من {b_name} (كود: {err})")
+                    self.log.warning(f"⚠️ فشل استلام القوات من {b_name} (كود: {err}) — تخطي التدريب لهذه الثكنة لمنع كود 4002.")
+                    unconfirmed_busy_bids.add(bid)
 
                 # تأخير بشري عشوائي بين استلام مبنى وآخر
                 await asyncio.sleep(round(random.uniform(1.0, 1.8), 2))
 
-        return harvested
+        return harvested, unconfirmed_busy_bids
 
     async def run(self) -> TaskResult:
+        # المادة (1) Zero-Query: التأكد من توفر بيانات المتحكمات الأساسية في الذاكرة الحية قبل أي إجراء
+        init_data = getattr(self.conn, "init_data", {}) or {}
+        if not isinstance(init_data, dict) or not all(k in init_data for k in ("cityCtrl", "queueCtrl", "armyCtrl")):
+            msg = "⏭️ بيانات الذاكرة الحية غير مكتملة بعد (cityCtrl/queueCtrl/armyCtrl) — تخطي تدريب الجيش بأمان في هذه الدورة."
+            self.log.info(msg)
+            return TaskResult.ok(msg, status="no_action", skipped=True, reason="INIT_DATA_INCOMPLETE")
+
         # الاعتماد الكامل على الذاكرة الحية armyCtrl & queueCtrl (Zero-Query)
         now_ts = int(self.get_server_now())
 
@@ -504,7 +586,7 @@ class TrainTask(BaseTask):
         # المرحلة 1: جمع واستلام كافة الجنود الجاهزين في جميع المباني إجبارياً
         # ════════════════════════════════════════════════════════════════
         self.log.info("🔍 فحص عام لكافة الثكنات لجمع أي جنود مكتمل تدريبهم...")
-        collected_summary = await self._harvest_all_ready_barracks(now_ts)
+        collected_summary, unconfirmed_busy_bids = await self._harvest_all_ready_barracks(now_ts)
         if collected_summary:
             self.log.info(f"🎉 تم جمع الجنود الجاهزين من {len(collected_summary)} مبنى بنجاح!")
             await asyncio.sleep(1.2)
@@ -540,27 +622,39 @@ class TrainTask(BaseTask):
                 })
                 continue
 
-            # فحص ما إذا كان المبنى قيد التدريب حالياً في queueCtrl
-            active_queue = self._find_barracks_queue(bid, q_type)
+            if bid in unconfirmed_busy_bids:
+                self.log.info(f"⏳ {b_icon} [{b_name}] لم يُؤكَّد استلام قواتها بعد — تم التخطي لمنع كود 4002.")
+                busy_summary.append({
+                    "type": b_name,
+                    "bid": bid,
+                    "remaining_seconds": 60
+                })
+                continue
 
-            if active_queue:
-                start_t = float(active_queue.get("starttime", 0) or 0)
-                total_t = float(active_queue.get("totaltime", 0) or 0)
-                end_t = int(float(active_queue.get("endtime") or (start_t + total_t)))
+            # فحص حالة الاستلام المعلقة (cityBuildBaseEntity.lua:1788 harvesting يمنع 1005/2)
+            if self._get_ready_train_army(bid):
+                self.log.info(f"⏳ {b_icon} [{b_name}] لا تزال تحتوي قوات غير مستلمة في trainArmy — تم التخطي لمنع كود 4002.")
+                busy_summary.append({
+                    "type": b_name,
+                    "bid": bid,
+                    "remaining_seconds": 60
+                })
+                continue
 
-                if now_ts < end_t:
-                    # ما زال قيد التدريب
-                    rem_s = max(1, end_t - now_ts)
-                    rem_m = max(1, rem_s // 60)
-                    self.log.info(f"⏳ {b_icon} [{b_name}] قيد التدريب حالياً (متبقي: {rem_m} دقيقة).")
-                    busy_summary.append({
-                        "type": b_name,
-                        "bid": bid,
-                        "remaining_seconds": rem_s
-                    })
-                    if earliest_finish_time is None or end_t < earliest_finish_time:
-                        earliest_finish_time = end_t
-                    continue
+            # فحص ما إذا كان المبنى قيد التدريب حالياً في queueCtrl (مع حماية الطابع الزمني وهامش الأمان)
+            q_state, end_t, _ = self._get_barracks_queue_state(bid, q_type, now_ts)
+            if q_state != "idle":
+                rem_s = max(1, (end_t - now_ts) if end_t else 60)
+                rem_m = max(1, rem_s // 60)
+                self.log.info(f"⏳ {b_icon} [{b_name}] قيد التدريب حالياً (متبقي: {rem_m} دقيقة).")
+                busy_summary.append({
+                    "type": b_name,
+                    "bid": bid,
+                    "remaining_seconds": rem_s
+                })
+                if end_t and (earliest_finish_time is None or end_t < earliest_finish_time):
+                    earliest_finish_time = end_t
+                continue
 
             # تحديد رتبة الجندي (armyid) بناءً على المستوى ومستوى المبنى
             target_level = self.target_levels.get(t_key, 10)
@@ -608,6 +702,8 @@ class TrainTask(BaseTask):
                 })
             else:
                 self.log.warning(f"⚠️ تعذر بدء تدريب {b_name} (السبب: {err_reason})")
+                if str(err_reason).startswith("ABORT_CONN_BUSY:"):
+                    break
 
             # تأخير بشري عشوائي بين تدريب ثكنة وأخرى
             await asyncio.sleep(round(random.uniform(1.4, 2.4), 2))

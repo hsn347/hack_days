@@ -449,10 +449,12 @@ class TransportTask(BaseTask):
 
         if my_aid and member_uids:
             target_uid = castle_info.get('uid') or castle_info.get('playerID')
-            if not target_uid and isinstance(target_id, str) and target_id.startswith("p-"):
-                tail = target_id.split("-")[-1].strip()
-                if tail.isdigit():
-                    target_uid = tail
+            if not target_uid and isinstance(target_id, str):
+                parts = target_id.split("-")
+                if target_id.startswith("p-") or (len(parts) >= 5 and parts[2] == "4"):
+                    tail = parts[-1].strip()
+                    if tail.isdigit():
+                        target_uid = tail
             if target_uid is not None and str(target_uid).strip() not in ("", "0") and str(target_uid).strip() not in member_uids:
                 self.log.warning(f"🛑 القلعة الهدف (UID={target_uid}) ليست ضمن أعضاء تحالفنا ({my_aid}) — إيقاف النقل لمنع كود 8019.")
                 return TaskResult.fail("القلعة الهدف ليست ضمن أعضاء نفس التحالف", data={"sent": 0, "reason": "DIFFERENT_ALLIANCE"})

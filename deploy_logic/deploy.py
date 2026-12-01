@@ -676,10 +676,14 @@ def restart_all():
     print("✅ تم إرسال أمر إعادة التشغيل التدريجي بنجاح!")
 
 
+def _hot_reload_rel_path(stem: str) -> str:
+    return "core/live_memory.py" if stem == "live_memory" else f"tasks/{stem}.py"
+
+
 def _resolve_local_task_files(targets=None):
     tasks_dir = os.path.join(LOCAL_DIR, "tasks")
     cleaned = [t.strip().replace("\\", "/") for t in (targets or []) if t and t.strip()]
-    if not cleaned or any(t.lower() == "all" for t in cleaned):
+    if not cleaned:
         return sorted(
             f[:-3]
             for f in os.listdir(tasks_dir)
@@ -687,26 +691,45 @@ def _resolve_local_task_files(targets=None):
         )
 
     stems = []
+    include_all_tasks = any(t.lower() == "all" for t in cleaned)
     for raw in cleaned:
         s = raw
+        if s.endswith(".py"):
+            s = s[:-3]
+        if s in ("live_memory", "core/live_memory", "core.live_memory"):
+            local_lm = os.path.join(LOCAL_DIR, "core", "live_memory.py")
+            if not os.path.isfile(local_lm):
+                raise FileNotFoundError("ملف الذاكرة الحية غير موجود محلياً: core/live_memory.py")
+            if "live_memory" not in stems:
+                stems.append("live_memory")
+            continue
+        if s.lower() == "all":
+            continue
         if s.startswith("tasks/"):
             s = s[len("tasks/"):]
         elif s.startswith("tasks."):
             s = s[len("tasks."):]
-        if s.endswith(".py"):
-            s = s[:-3]
         local_path = os.path.join(tasks_dir, f"{s}.py")
         if not os.path.isfile(local_path):
             raise FileNotFoundError(f"ملف المهمة غير موجود محلياً: tasks/{s}.py")
         if s not in stems:
             stems.append(s)
+
+    if include_all_tasks:
+        for t_stem in sorted(
+            f[:-3]
+            for f in os.listdir(tasks_dir)
+            if f.endswith(".py") and f not in ("__init__.py", "exclude_manager.py")
+        ):
+            if t_stem not in stems:
+                stems.append(t_stem)
     return stems
 
 
 def hot_reload_tasks(targets=None):
-    """رفع ملف مهمة واحد أو عدة ملفات مهام وتطبيقها فوراً على السيرفر بدون إيقاف أي قلعة (0% انقطاع)."""
+    """رفع وتفعيل التحديث الساخن لـ core/live_memory.py وملفات المهام فوراً بدون إيقاف أي قلعة (0% انقطاع)."""
     print("\n" + "=" * 65)
-    print("♻️  التحديث الساخن للمهام (Hot-Reload Tasks) - [0% انقطاع]")
+    print("♻️  التحديث الساخن للمهام والذاكرة الحية (Hot-Reload) - [0% انقطاع]")
     print("⚡ لن يتم إيقاف أو إعادة تشغيل أي قلعة شغالة!")
     print("=" * 65)
 
@@ -721,27 +744,29 @@ def hot_reload_tasks(targets=None):
         return
 
     # 1. فحص الصياغة محلياً قبل الرفع لحماية السيرفر
-    tasks_dir = os.path.join(LOCAL_DIR, "tasks")
     for stem in stems:
-        local_path = os.path.join(tasks_dir, f"{stem}.py")
+        rel_path = _hot_reload_rel_path(stem)
+        local_path = os.path.join(LOCAL_DIR, *rel_path.split("/"))
         try:
             with open(local_path, "r", encoding="utf-8") as fp:
                 compile(fp.read(), local_path, "exec")
         except Exception as syn_err:
-            print(f"❌ خطأ صياغة محلي في tasks/{stem}.py — تم إلغاء الرفع لحماية السيرفر:\n   {syn_err}")
+            print(f"❌ خطأ صياغة محلي في {rel_path} — تم إلغاء الرفع لحماية السيرفر:\n   {syn_err}")
             return
 
-    print(f"📦 الملفات المحددة للرفع ({len(stems)}): {', '.join(f'tasks/{s}.py' for s in stems)}")
+    print(f"📦 الملفات المحددة للرفع ({len(stems)}): {', '.join(_hot_reload_rel_path(s) for s in stems)}")
 
     client = get_ssh_client()
     try:
-        print("\n⬆️  [1/2] رفع ملفات المهام المحددة ذرياً عبر SFTP...")
+        print("\n⬆️  [1/2] رفع الملفات المحددة ذرياً عبر SFTP...")
         sftp = client.open_sftp()
         mv_cmds = []
         for stem in stems:
-            local_path = os.path.join(tasks_dir, f"{stem}.py")
-            remote_tmp = f"{REMOTE_DIR}/tasks/.{stem}.py.hot_tmp"
-            remote_dst = f"{REMOTE_DIR}/tasks/{stem}.py"
+            rel_path = _hot_reload_rel_path(stem)
+            rel_dir, rel_fname = rel_path.split("/", 1)
+            local_path = os.path.join(LOCAL_DIR, rel_dir, rel_fname)
+            remote_tmp = f"{REMOTE_DIR}/{rel_dir}/.{rel_fname}.hot_tmp"
+            remote_dst = f"{REMOTE_DIR}/{rel_dir}/{rel_fname}"
             sftp.put(local_path, remote_tmp)
             mv_cmds.append(f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_dst)}")
         sftp.close()

@@ -17,6 +17,12 @@ dumps/
 *.log.*
 sniffer_log.txt
 
+
+*.db
+*.db-wal
+*.db-shm
+database/*.bak
+
 # Sensitive keys and credentials
 firebase_service_account*.json
 session_cache.json

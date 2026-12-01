@@ -583,7 +583,7 @@ class GoldGatherTask(BaseTask):
 
                 try:
                     await asyncio.sleep(0.3) # مهلة أمان قصيرة جداً لمنع السيرفر من تجاهل طلباتنا
-                    r22 = await self.conn.query('1006', '22', {"x": tx, "y": ty, "id": str(cid)}, timeout=5.0)
+                    r22 = await self.conn.query('1006', '22', {"x": tx, "y": ty, "id": str(cid)}, timeout=10.0)
                     ret22 = r22.get('retData', {}) if (r22 and isinstance(r22, dict)) else {}
 
                     tags = self._extract_tags(
@@ -1009,7 +1009,7 @@ class GoldGatherTask(BaseTask):
 
         # 1. فحص 1006/22 الآني
         try:
-            r22 = await self.conn.query('1006', '22', {"x": tx, "y": ty, "id": str(target_id)}, timeout=2.5)
+            r22 = await self.conn.query('1006', '22', {"x": tx, "y": ty, "id": str(target_id)}, timeout=10.0)
             if r22 and isinstance(r22, dict):
                 ret22 = r22.get('retData', {})
                 c_num = int(ret22.get('currentCollectNum', 0))

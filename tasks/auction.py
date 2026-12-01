@@ -223,8 +223,35 @@ class AuctionTask(BaseTask):
             self.log.info(f"✅ {msg}")
             return TaskResult.ok(msg, skipped=True, reason="ALREADY_HIGHEST_BIDDER", current_price=curr_price)
 
-        # 4. مقارنة السعر بالحد الأقصى المسموح به
+        # 4. مقارنة السعر بالحد الأقصى المسموح به + فحص رصيد الذهب الحي لمنع كود 480003
         if min_bid <= max_gold:
+            init_data = getattr(self.conn, "init_data", {}) or {}
+            lord_base = (init_data.get("lordInfoCtrl") or {}).get("base") if isinstance(init_data, dict) else None
+            raw_gold = lord_base.get("gold") if isinstance(lord_base, dict) else None
+            current_gold = None
+            if raw_gold is not None:
+                try:
+                    current_gold = int(float(raw_gold))
+                except (TypeError, ValueError):
+                    current_gold = None
+
+            if current_gold is not None and current_gold < min_bid:
+                # إذا كان هناك ذهب مسترد في المزاد، نسحبه أولاً (2031/5) ثم نعيد الفحص
+                if not_receive_gold > 0:
+                    self.log.info(
+                        f"💰 رصيد الذهب ({current_gold:,}) أقل من المزايدة ({min_bid:,}) مع وجود {not_receive_gold:,} ذهب مسترد — جاري السحب أولاً..."
+                    )
+                    rec_ok, rec_msg = await self._reclaim_gold()
+                    if rec_ok:
+                        current_gold += not_receive_gold
+                if current_gold < min_bid:
+                    skip_msg = (
+                        f"⏭️ تخطي المزايدة على {item_name}: رصيد الذهب الحالي ({current_gold:,} ذهب) "
+                        f"أقل من أقل مزايدة مطلوبة ({min_bid:,} ذهب) — منع كود 480003."
+                    )
+                    self.log.info(skip_msg)
+                    return TaskResult.ok(skip_msg, skipped=True, reason="INSUFFICIENT_GOLD", current_gold=current_gold, min_bid=min_bid)
+
             self.log.info(f"🚀 أقل مزايدة ({min_bid:,}) <= الحد الأقصى ({max_gold:,}) — إرسال المزايدة...")
             bid_ok, bid_msg = await self._send_bid(shop_id, min_bid)
             if bid_ok:

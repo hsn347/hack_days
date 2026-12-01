@@ -1171,36 +1171,19 @@ class BaseTask(ABC):
         """
         available: Dict[int, int] = {}
 
-        # 1. القراءة من الذاكرة الحية (0ms)
+        # 1. القراءة الحصرية من الذاكرة الحية (0ms — المادة 1 Zero-Query)
         init_data = getattr(self.conn, 'init_data', {}) if hasattr(self, 'conn') and self.conn else {}
         if isinstance(init_data, dict):
-            army_ctrl = init_data.get('armyCtrl', {})
+            army_ctrl = init_data.get('armyCtrl')
             if isinstance(army_ctrl, dict):
-                for k, v in army_ctrl.get('totalArmy', {}).items():
-                    if str(k).isdigit() and str(v).isdigit():
-                        tid, cnt = int(k), int(v)
-                        # استبعاد فخاخ الجدار (800-899)
-                        if not (800 <= tid < 900) and cnt > 0:
-                            available[tid] = cnt
-
-        # 2. مسار احتياطي شبكي عبر استعلام 1005/1
-        if not available and allow_network and self.conn and getattr(self.conn, 'is_connected', False):
-            try:
-                r_army = await self.conn.query('1005', '1', {}, timeout=3.0)
-                if r_army and isinstance(r_army, dict):
-                    data = r_army.get('data', {})
-                    if isinstance(data, dict):
-                        raw_total = data.get('totalArmy', {})
-                        if isinstance(raw_total, dict):
-                            if isinstance(init_data, dict):
-                                init_data.setdefault('armyCtrl', {})['totalArmy'] = raw_total
-                            for k, v in raw_total.items():
-                                if str(k).isdigit() and str(v).isdigit():
-                                    tid, cnt = int(k), int(v)
-                                    if not (800 <= tid < 900) and cnt > 0:
-                                        available[tid] = cnt
-            except Exception as e:
-                self.log.debug(f"استعلام قوات القلعة 1005/1: {e}")
+                raw_total = army_ctrl.get('totalArmy', {})
+                if isinstance(raw_total, dict):
+                    for k, v in raw_total.items():
+                        if str(k).isdigit() and str(v).isdigit():
+                            tid, cnt = int(k), int(v)
+                            # استبعاد فخاخ الجدار (800-899)
+                            if not (800 <= tid < 900) and cnt > 0:
+                                available[tid] = cnt
 
         # 3. مسح الحجز المؤقت تلقائياً إذا تم تحديث totalArmy عبر NOTIFY_ARMY (15)
         if exclude_used is None and hasattr(self, '_used_army') and isinstance(self._used_army, dict) and self._used_army:
@@ -1772,7 +1755,7 @@ class BaseTask(ABC):
 
         # 1. فحص 1006/22 المباشر
         try:
-            r22 = await self.conn.query('1006', '22', {"x": tx, "y": ty, "id": str(target_id)}, timeout=3.0)
+            r22 = await self.conn.query('1006', '22', {"x": tx, "y": ty, "id": str(target_id)}, timeout=10.0)
             if r22 and isinstance(r22, dict):
                 ret22 = r22.get('retData', {})
                 if isinstance(ret22, dict):
@@ -1805,7 +1788,7 @@ class BaseTask(ABC):
                 'centerX': tx,
                 'centerY': ty,
                 'centerKid': target_kid
-            }, timeout=3.0)
+            }, timeout=10.0)
             await asyncio.sleep(0.7)
         except Exception as e:
             self.log.debug(f"استعلام 1006/1000 للهدف {target_id}: {e}")
@@ -2158,13 +2141,15 @@ class BaseTask(ABC):
             # تسجيل مستمع مؤقت لالتقاط إشعار NOTIFY_LOCAL_QUEUE_SYNC (202) الخاص بهذا الاستعلام حصراً
             # (GateClient._dispatch يحدّث LiveMemoryEngine و local_queues قبل استدعاء المستمعين)
             sync_202_event = asyncio.Event()
+            remove_all_event = asyncio.Event()
             has_listener_api = (
                 hasattr(conn, "add_packet_listener")
                 and hasattr(conn, "remove_packet_listener")
                 and callable(conn.add_packet_listener)
                 and callable(conn.remove_packet_listener)
             )
-            mutating_msg_types = {"1", "2", "3", "4", "5", "ADD", "REMOVE", "UPDATE", "ADD_ALL", "REMOVE_ALL"}
+            populate_msg_types = {"1", "2", "3", "4", "ADD", "REMOVE", "UPDATE", "ADD_ALL"}
+            remove_all_types = {"5", "REMOVE_ALL"}
 
             def _on_queue_sync_pkt(cmd: Any, sub: Any, content: Any) -> None:
                 if not isinstance(content, dict):
@@ -2188,8 +2173,12 @@ class BaseTask(ABC):
                 else:
                     entries = []
 
-                if not entries or any(str(e.get("msgType", "")).strip().upper() in mutating_msg_types for e in entries):
+                msg_types = {str(e.get("msgType", "")).strip().upper() for e in entries}
+                if not entries or (msg_types & populate_msg_types):
                     sync_202_event.set()
+                elif msg_types & remove_all_types:
+                    # REMOVE_ALL يسبق دفعات ADD_ALL؛ لا ننهي الانتظار فوراً قبل وصول الدفعات
+                    remove_all_event.set()
 
             before_len = len(cur_queues)
             if has_listener_api:
@@ -2206,12 +2195,16 @@ class BaseTask(ABC):
                     resp = None
 
                 if has_listener_api:
-                    # انتظار لحظي لوصول إشعار 202 الجديد (يستيقظ فوراً خلال مللي ثانية عند وصوله، وبحد أقصى 1.5ث)
+                    # انتظار وصول إشعار 202 الفعلي (مع مهلة قصيرة بعد REMOVE_ALL لاستقبال دفعات ADD_ALL التالية)
                     if resp is not None and not sync_202_event.is_set():
+                        wait_budget = 0.5 if remove_all_event.is_set() else 3.0
                         try:
-                            await asyncio.wait_for(sync_202_event.wait(), timeout=1.5)
+                            await asyncio.wait_for(sync_202_event.wait(), timeout=wait_budget)
                         except asyncio.TimeoutError:
                             pass
+                    if sync_202_event.is_set():
+                        # نافذة استقرار قصيرة (150ms) لالتقاط أي دفعة ADD_ALL تالية في نفس المزامنة
+                        await asyncio.sleep(0.15)
                     cur_queues = self._read_live_local_queues(conn)
                 else:
                     # بديل احتياطي لبيئات الاختبار التي لا تدعم add_packet_listener
@@ -2289,7 +2282,7 @@ class BaseTask(ABC):
             busy_pets.update(self.extract_queue_pet_ids(q, my_uid))
         return busy_pets
 
-    async def wait_for_march_sync_after_dispatch(self, prev_count: int, timeout: float = 0.4) -> int:
+    async def wait_for_march_sync_after_dispatch(self, prev_count: int, timeout: float = 1.5) -> int:
         """
         انتظار خفيف بدون أي طلب شبكي عقب نجاح إرسال مسيرة (1007/2) حتى يصل إشعار ADD (202)
         إلى الذاكرة الحية، لمنع سباق القراءة الفورية قبل استلام دفعة السوكيت.

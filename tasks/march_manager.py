@@ -189,29 +189,20 @@ class MarchManagerTask(BaseTask):
             return 0
 
     async def get_total_available_castle_army(self) -> int:
-        """حساب إجمالي الجنود المتاحين بالقلعة من الذاكرة الحية (RAM) بصفر طلبات شبكية."""
+        """حساب إجمالي الجنود المتاحين بالقلعة من الذاكرة الحية (RAM) بصفر طلبات شبكية (المادة 1 Zero-Query)."""
         total = 0
         try:
-            # 1. قراءة فورية من الذاكرة الحية (Zero-Request)
-            total_army = self.conn.init_data.get('armyCtrl', {}).get('totalArmy', {}) if hasattr(self.conn, 'init_data') else {}
-            if isinstance(total_army, dict) and total_army:
-                for k, v in total_army.items():
-                    if str(k).isdigit() and str(v).isdigit():
-                        tid = int(k)
-                        if not (800 <= tid < 900):  # استبعاد فخاخ الجدار
-                            total += int(v)
-                return total
-
-            # 2. استعلام احتياطي فقط في حال كانت الذاكرة غير محملة
-            r_army = await self.conn.query("1005", "1", {}, timeout=5)
-            if r_army and "data" in r_army:
-                t_data = r_army["data"].get("totalArmy", {})
-                if isinstance(t_data, dict):
-                    for k, v in t_data.items():
+            init_data = getattr(self.conn, 'init_data', None)
+            army_ctrl = init_data.get('armyCtrl') if isinstance(init_data, dict) else None
+            if isinstance(army_ctrl, dict):
+                total_army = army_ctrl.get('totalArmy', {})
+                if isinstance(total_army, dict):
+                    for k, v in total_army.items():
                         if str(k).isdigit() and str(v).isdigit():
                             tid = int(k)
-                            if not (800 <= tid < 900):
+                            if not (800 <= tid < 900):  # استبعاد فخاخ الجدار
                                 total += int(v)
+                return total
         except Exception as e:
             self.log.debug(f"خطأ أثناء حساب الجيش: {e}")
 

@@ -874,23 +874,16 @@ class GatherTask_2(BaseTask):
     # ── جلب قوات القلعة المتاحة ──────────────────────────────────
 
     async def _get_castle_army(self) -> Dict[int, int]:
-        """جلب قوات القلعة المتاحة من الذاكرة الحية (armyCtrl) أو عبر استعلام 1005/1 احتياطياً."""
+        """جلب قوات القلعة المتاحة حصرياً من الذاكرة الحية (armyCtrl — المادة 1 Zero-Query)."""
         available: Dict[int, int] = {}
-        army_ctrl = self.conn.init_data.get('armyCtrl', {}) if hasattr(self.conn, 'init_data') else {}
+        init_data = getattr(self.conn, 'init_data', None)
+        army_ctrl = init_data.get('armyCtrl') if isinstance(init_data, dict) else None
         if isinstance(army_ctrl, dict):
-            for k, v in army_ctrl.get('totalArmy', {}).items():
-                if str(k).isdigit() and str(v).isdigit():
-                    available[int(k)] = int(v)
-
-        if not available:
-            try:
-                r_army = await self.conn.query('1005', '1', {}, timeout=5)
-                if r_army and 'data' in r_army:
-                    for k, v in r_army['data'].get('totalArmy', {}).items():
-                        if str(k).isdigit() and str(v).isdigit():
-                            available[int(k)] = int(v)
-            except Exception as e:
-                self.log.debug(f"استعلام قوات القلعة 1005/1 لم يكتمل: {e}")
+            raw_total = army_ctrl.get('totalArmy', {})
+            if isinstance(raw_total, dict):
+                for k, v in raw_total.items():
+                    if str(k).isdigit() and str(v).isdigit():
+                        available[int(k)] = int(v)
 
         return available
 
@@ -1169,7 +1162,18 @@ class GatherTask_2(BaseTask):
             return "SUCCESS"
             
         elif err in ('8004', '9007004'):
-            self.log.info(f"   🛑 طوابير الفيالق ممتلئة بالكامل (كود {err})")
+            try:
+                _diag_cap = await self.get_max_marches_capacity(allow_network=False)
+                _diag_raw = self._read_live_local_queues(self.conn)
+                _diag_init = getattr(self.conn, 'init_data', {}) or {}
+                _diag_vip = (_diag_init.get('vipCtrl') or {}).get('vipLv') if isinstance(_diag_init, dict) else None
+                _diag_statuses = [q.get('status') for q in _diag_raw if isinstance(q, dict)]
+                self.log.info(
+                    f"   🛑 طوابير الفيالق ممتلئة بالكامل (كود {err}) | "
+                    f"[diag: active={prev_active}, max_cap={_diag_cap}, raw_q={len(_diag_raw)}, statuses={_diag_statuses}, vip_lv={_diag_vip}]"
+                )
+            except Exception:
+                self.log.info(f"   🛑 طوابير الفيالق ممتلئة بالكامل (كود {err})")
             # ❌ فشل — إزالة الحجز المؤقت
             await self._exclude_mgr.release(self.uid, target_id, kingdom_id=kingdom_id)
             return "QUEUES_FULL_SKIP"

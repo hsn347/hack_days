@@ -2167,7 +2167,7 @@ class LiveMemoryEngine:
                                 replaced_org_ids.add(org_id)
                 for org_id in replaced_org_ids:
                     new_map.pop(org_id, None)
-                self.local_queues_map.clear()
+                    self.local_queues_map.pop(org_id, None)
                 self.local_queues_map.update(new_map)
                 self.local_queues_synced = True
                 applied += 1
