@@ -1330,6 +1330,9 @@ class BotManager:
         self._last_kick_reason: str = ""
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._async_stop_event: Optional[asyncio.Event] = None
+        self.is_sealed: bool = False
+        self.is_credential_error: bool = False
+        self.last_auth_error: Optional[str] = None
 
         # ── خصائص التشغيل اللحظية الحية في الذاكرة (Direct Thread Monitoring) ──
         self.start_time: float = time.time()
@@ -1903,6 +1906,9 @@ class BotManager:
                 self._update_bot_conn_state("connected", "تمت إعادة الاتصال بالقلعة بنجاح")
                 return True
             else:
+                if getattr(self, "is_sealed", False) or getattr(self, "is_credential_error", False):
+                    self._log("🛑 إيقاف محاولات إعادة الاتصال بسبب حظر الحساب أو خطأ بيانات الدخول")
+                    return False
                 self._log(f"⚠️ تعذرت محاولة الدخول #{attempt}")
 
         self._log(f"❌ استنفدت محاولات إعادة الدخول ({self.max_reconnect_attempts})")
@@ -1929,10 +1935,13 @@ class BotManager:
             return False
 
         self.is_sealed = False
+        self.is_credential_error = False
         self.last_auth_error = None
+        SessionManager.clear_last_error(self.email)
         self.conn = GameConnection(self.account, on_disconnect=_on_disconnect)
         self.conn.log_callback = self._log_callback
         ok = await self.conn.connect()
+        first_conn_err = getattr(self.conn, "last_login_error", "") or ""
 
         if self._stop_event.is_set():
             if self.conn:
@@ -1997,11 +2006,31 @@ class BotManager:
         if not ok:
             from core.session_manager import get_last_auth_error
             auth_err = get_last_auth_error(self.email)
-            if not auth_err:
-                auth_err = "❌ فشل تسجيل الدخول أو الاتصال بسيرفر اللعبة (تحقق من البريد وكلمة المرور)"
-            self.last_auth_error = auth_err
-            self._log(f"❌ فشل الدخول: {auth_err}")
-            self._update_bot_conn_state("error", auth_err)
+            is_pwd_err = bool(
+                SessionManager.is_last_password_error(self.email)
+                or (auth_err and "لا توجد كلمة مرور مسجلة" in auth_err)
+            )
+            if is_pwd_err:
+                err_msg = auth_err or "❌ خطأ في البريد الإلكتروني أو كلمة المرور"
+                self.is_credential_error = True
+                self.last_auth_error = err_msg
+                self._log(f"❌ فشل الدخول: {err_msg}")
+                self._update_bot_conn_state("error", err_msg)
+                return False
+
+            conn_login_err = (getattr(self.conn, "last_login_error", "") if self.conn else "") or first_conn_err
+            if auth_err:
+                err_msg = auth_err
+            elif conn_login_err:
+                err_msg = f"❌ تعذر الاتصال بسيرفر اللعبة عبر البروكسي ({conn_login_err})"
+            else:
+                err_msg = "❌ تعذر الاتصال مؤقتاً عبر البروكسي أو سيرفر اللعبة"
+
+            self.is_credential_error = False
+            self.last_auth_error = err_msg
+            self._log(f"⚠️ تعذر الاتصال المؤقت (بروكسي/شبكة): {err_msg}")
+            if not getattr(self, "is_loop", False):
+                self._update_bot_conn_state("error", err_msg)
             return False
 
         if self._stop_event.is_set():
@@ -3464,10 +3493,10 @@ class BotManager:
 
             connected = await self.login_and_connect()
             if not connected or self._stop_event.is_set():
-                err = getattr(self, "last_auth_error", None) or "فشل الاتصال والمصادقة أو تم الإيقاف"
+                err = getattr(self, "last_auth_error", None) or "تعذر الاتصال بسيرفر اللعبة أو تم الإيقاف"
                 return {
                     "success": False,
-                    "is_auth_error": bool(getattr(self, "last_auth_error", None)),
+                    "is_auth_error": bool(getattr(self, "is_credential_error", False)),
                     "is_sealed": bool(getattr(self, "is_sealed", False)),
                     "error": err,
                 }
@@ -3501,6 +3530,15 @@ class BotManager:
                 self.sync_castle_resources()
             except Exception:
                 pass
+
+            if getattr(self, "is_sealed", False) or getattr(self, "is_credential_error", False):
+                err = getattr(self, "last_auth_error", None) or "توقف بسبب الحظر أو خطأ بيانات الدخول"
+                return {
+                    "success": False,
+                    "is_auth_error": bool(getattr(self, "is_credential_error", False)),
+                    "is_sealed": bool(getattr(self, "is_sealed", False)),
+                    "error": err,
+                }
 
             return {
                 "success": True,
@@ -3606,14 +3644,20 @@ class BotManager:
             next_run_str = (datetime.now() + timedelta(seconds=remaining)).strftime("%H:%M:%S")
             rem_mins = max(1, round(remaining / 60))
 
-            self._log(f"✅ انتهت الدورة #{iteration} ({elapsed:.0f}ث) — القادمة {next_run_str} (بعد {rem_mins}د)")
+            cycle_ok = bool(cycle_res and isinstance(cycle_res, dict) and cycle_res.get("success"))
+            if cycle_ok:
+                self._log(f"✅ انتهت الدورة #{iteration} ({elapsed:.0f}ث) — القادمة {next_run_str} (بعد {rem_mins}د)")
+            else:
+                fail_note = (cycle_res.get("error") if isinstance(cycle_res, dict) else "") or "تعذر الاتصال المؤقت"
+                self._log(f"⏳ تعذرت الدورة #{iteration} ({fail_note}) — إعادة المحاولة في الدورة القادمة {next_run_str} (بعد {rem_mins}د)")
 
             if remaining > 0:
-                waiting_msg = (
-                    f"بانتظار رأس الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
-                    if is_elf_cycle else
-                    f"بانتظار الدورة القادمة الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
-                )
+                if not cycle_ok:
+                    waiting_msg = f"تعذر الاتصال مؤقتاً (بروكسي/شبكة) — إعادة المحاولة الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
+                elif is_elf_cycle:
+                    waiting_msg = f"بانتظار رأس الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
+                else:
+                    waiting_msg = f"بانتظار الدورة القادمة الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
                 self._update_bot_conn_state(
                     "waiting",
                     waiting_msg,
