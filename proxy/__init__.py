@@ -21,6 +21,17 @@ from .proxy_manager import (
     unbind_all_castles,
     unbind_user_castles,
     get_bound_users_summary,
+    get_proxy_key_from_url,
+    classify_proxy_error,
+    report_proxy_failure,
+    disable_proxies,
+    enable_proxies,
+    register_eviction_listener,
+    sync_from_provider,
+    run_health_check,
+    run_maintenance_cycle,
+    start_proxy_monitor,
+    probe_proxy,
 )
 
 __all__ = [
@@ -42,4 +53,15 @@ __all__ = [
     "unbind_all_castles",
     "unbind_user_castles",
     "get_bound_users_summary",
+    "get_proxy_key_from_url",
+    "classify_proxy_error",
+    "report_proxy_failure",
+    "disable_proxies",
+    "enable_proxies",
+    "register_eviction_listener",
+    "sync_from_provider",
+    "run_health_check",
+    "run_maintenance_cycle",
+    "start_proxy_monitor",
+    "probe_proxy",
 ]

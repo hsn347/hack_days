@@ -1993,6 +1993,98 @@ def toggle_admin_network_mode(payload: Dict[str, Any], admin: Dict[str, Any] = D
 
 
 
+def _on_proxies_evicted(keys: List[str], emails: List[str], reason: str) -> None:
+    """مستمع إخلاء البروكسي: القلاع الشغالة عليه تتوقف وتنتظر دورتها القادمة."""
+    key_set = {str(k).strip() for k in (keys or []) if str(k).strip()}
+    targets = {str(e).strip().lower() for e in (emails or []) if e}
+    if not targets and not key_set:
+        return
+    try:
+        from proxy import get_proxy_key_from_url
+    except Exception:
+        get_proxy_key_from_url = lambda _u: ""
+    with _lock:
+        snapshot = [(cid, mgr, _castle_emails.get(cid, "")) for cid, mgr in _bot_managers.items()]
+    released = 0
+    for cid, mgr, em in snapshot:
+        live_url = getattr(getattr(mgr, "conn", None), "proxy_url", None)
+        live_key = get_proxy_key_from_url(live_url) if live_url else ""
+        if (str(em).strip().lower() in targets) or (live_key and live_key in key_set):
+            try:
+                mgr.release_for_proxy_eviction(reason)
+                released += 1
+            except Exception as ex:
+                log.debug(f"تعذر إخلاء القلعة {cid}: {ex}")
+    log.warning(f"🚫 [Proxy] إخلاء {keys}: تم إيقاف {released} قلعة شغالة وانتظارها للدورة القادمة")
+
+
+def _clean_proxy_keys(payload: Dict[str, Any]) -> List[str]:
+    keys = payload.get("keys") if isinstance(payload, dict) else None
+    if not isinstance(keys, list):
+        raise HTTPException(status_code=400, detail="يجب إرسال قائمة بروكسيات")
+    clean = [str(k).strip() for k in keys if str(k).strip()]
+    if not clean:
+        raise HTTPException(status_code=400, detail="لم يُحدد أي بروكسي")
+    return clean
+
+
+@app.post("/api/admin/proxies/disable")
+def disable_admin_proxies(payload: Dict[str, Any], admin: Dict[str, Any] = Depends(require_super_admin)):
+    """إخلاء بروكسي أو أكثر: تعطيل نهائي وتوزيع قلاعه على الصالحة في الدورة القادمة."""
+    from proxy import disable_proxies
+    keys = _clean_proxy_keys(payload)
+    res = disable_proxies(keys, reason="إخلاء يدوي من المشرف")
+    return {
+        "status": "success",
+        "disabled": res["disabled"],
+        "released_castles": res["released_castles"],
+        "message": f"تم إخلاء {len(res['disabled'])} بروكسي وتحرير {res['released_castles']} قلعة",
+    }
+
+
+@app.post("/api/admin/proxies/enable")
+def enable_admin_proxies(payload: Dict[str, Any], admin: Dict[str, Any] = Depends(require_super_admin)):
+    """إعادة بروكسي معطّل (قرار المشرف): يُفحص فوراً ويعود إن كان أقل من 3000ms."""
+    from proxy import enable_proxies
+    keys = _clean_proxy_keys(payload)
+    res = enable_proxies(keys)
+    ok_n = len(res["enabled"])
+    return {
+        "status": "success",
+        "enabled": res["enabled"],
+        "results": res["results"],
+        "message": f"أُعيد {ok_n} من {len(keys)} بروكسي",
+    }
+
+
+@app.post("/api/admin/proxies/sync")
+def sync_admin_proxies(admin: Dict[str, Any] = Depends(require_super_admin)):
+    """تحديث البروكسيات من المزود الآن: الجديدة تظهر وتُفحص وتدخل التوزيع في الدورة القادمة."""
+    from proxy import sync_from_provider
+    res = sync_from_provider()
+    if not res.get("ok"):
+        raise HTTPException(status_code=502, detail=res.get("reason") or "تعذر التحديث من المزود")
+    return {
+        "status": "success",
+        "added": res["added"],
+        "removed": res["removed"],
+        "message": f"جديد: {len(res['added'])} | محذوف من المزود: {len(res['removed'])}",
+    }
+
+
+@app.post("/api/admin/proxies/check-now")
+def check_now_admin_proxies(admin: Dict[str, Any] = Depends(require_super_admin)):
+    """فحص كل البروكسيات الآن وتعطيل ما بلغ 3000ms أو فشل."""
+    from proxy import run_health_check
+    res = run_health_check("manual")
+    s = res["summary"]
+    msg = (
+        "عطل نظامي محتمل — لم يُعطّل أي بروكسي"
+        if s["systemic"] else f"فُحص {s['tested']} بروكسي — عُطّل {s['disabled']}"
+    )
+    return {"status": "success", "summary": s, "message": msg}
+
+
 def _verify_merchant_access_to_user(admin: Dict[str, Any], target_user: Optional[Dict[str, Any]]):
     """التحقق من أن التاجر لا يدير إلا مستخدمي الدومين التابع له فقط."""
     if not target_user:
@@ -3491,6 +3583,7 @@ def admin_banned_castles(admin: Dict[str, Any] = Depends(require_super_admin)):
             "banned_at": c.get("last_updated") or c.get("created_at") or "",
             "created_at": c.get("created_at") or "",
             "proxy_index": c.get("proxy_index"),
+            "proxy_key": c.get("proxy_key") or "",
             "owner": {
                 "uid": c.get("user_id") or "",
                 "email": c.get("owner_email") or "",
@@ -3942,6 +4035,13 @@ def on_startup():
                 pass
 
     threading.Thread(target=_periodic_log_cleaner, daemon=True, name="sys-log-cleaner").start()
+
+    try:
+        from proxy import register_eviction_listener, start_proxy_monitor
+        register_eviction_listener(_on_proxies_evicted)
+        start_proxy_monitor()
+    except Exception as _pex:
+        log.warning(f"⚠️ تعذر تشغيل مراقب البروكسيات: {_pex}")
 
     _handle_auto_resume()
 

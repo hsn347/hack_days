@@ -1332,6 +1332,7 @@ class BotManager:
         self._async_stop_event: Optional[asyncio.Event] = None
         self.is_sealed: bool = False
         self.is_credential_error: bool = False
+        self._proxy_evicted: bool = False
         self.last_auth_error: Optional[str] = None
 
         # ── خصائص التشغيل اللحظية الحية في الذاكرة (Direct Thread Monitoring) ──
@@ -1708,6 +1709,36 @@ class BotManager:
         self._cycle_castle_level = castle_lv
         return castle_lv
 
+    def release_for_proxy_eviction(self, reason: str = "") -> None:
+        """إخلاء البروكسي: قطع الاتصال وإنهاء الدورة بهدوء ثم انتظار الدورة القادمة (بدون حالة خطأ)."""
+        if self._stop_event.is_set():
+            return
+        if getattr(self, "conn_state", "") == "waiting" and not (self.conn and getattr(self.conn, "is_connected", False)):
+            return
+        self._proxy_evicted = True
+        self._last_kick_reason = "proxy_evicted"
+        self._log(f"🚫 تم إخلاء البروكسي ({reason or 'تعطيل'}) — إيقاف الدورة والانتظار للدورة القادمة")
+
+        def _do():
+            try:
+                self._disconnected_event.set()
+            except Exception:
+                pass
+            if self.conn:
+                try:
+                    self.conn.abort()
+                except Exception:
+                    pass
+
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(_do)
+                return
+            except Exception:
+                pass
+        _do()
+
     def is_connection_alive(self) -> bool:
         """التحقق هل اتصال الحساب مع السيرفر نشط وما زال يعمل بصحة كاملة."""
         if self._disconnected_event.is_set():
@@ -1806,6 +1837,14 @@ class BotManager:
             return False
 
         display_reason = reason or self.get_disconnect_reason()
+        if getattr(self, "_proxy_evicted", False):
+            self._log("🛑 تم إخلاء البروكسي — إلغاء إعادة الاتصال حتى الدورة القادمة")
+            if self.conn:
+                try:
+                    await self.conn.close()
+                except Exception:
+                    pass
+            return False
         self._last_kick_reason = display_reason
         self._log(f"⚠️ انقطاع الاتصال ({display_reason}) — انتظار {self.reconnect_wait_seconds}ث...")
 
@@ -1930,6 +1969,12 @@ class BotManager:
             self._disconnected_event.set()
             self._last_kick_reason = reason or "other_device"
             self._log(f"⚠️ انقطع الاتصال ({self._last_kick_reason})")
+            if reason == "connection_lost" and not self._proxy_evicted:
+                try:
+                    from proxy import report_proxy_failure
+                    report_proxy_failure(getattr(self.conn, "proxy_url", None), "connection_lost", source=self.email)
+                except Exception:
+                    pass
 
         if self._stop_event.is_set():
             return False
@@ -1942,6 +1987,7 @@ class BotManager:
         self.conn.log_callback = self._log_callback
         ok = await self.conn.connect()
         first_conn_err = getattr(self.conn, "last_login_error", "") or ""
+        first_proxy_url = getattr(self.conn, "proxy_url", None)
 
         if self._stop_event.is_set():
             if self.conn:
@@ -2028,6 +2074,19 @@ class BotManager:
 
             self.is_credential_error = False
             self.last_auth_error = err_msg
+            try:
+                from proxy import report_proxy_failure
+                if first_proxy_url:
+                    report_proxy_failure(first_proxy_url, f"{first_conn_err}", source=self.email)
+                last_proxy_url = getattr(self.conn, "proxy_url", None) if self.conn else None
+                if last_proxy_url and last_proxy_url != first_proxy_url:
+                    report_proxy_failure(last_proxy_url, f"{auth_err or ''} {conn_login_err}", source=self.email)
+                elif last_proxy_url and (auth_err or conn_login_err) and conn_login_err != first_conn_err:
+                    report_proxy_failure(last_proxy_url, f"{auth_err or ''} {conn_login_err}", source=self.email)
+                elif first_proxy_url and auth_err:
+                    report_proxy_failure(first_proxy_url, f"{auth_err}", source=self.email)
+            except Exception as _pe:
+                log.debug(f"تعذر إبلاغ البروكسي: {_pe}")
             self._log(f"⚠️ تعذر الاتصال المؤقت (بروكسي/شبكة): {err_msg}")
             if not getattr(self, "is_loop", False):
                 self._update_bot_conn_state("error", err_msg)
@@ -3455,6 +3514,7 @@ class BotManager:
     # ─────────────────────────────────────────────────────────────────
     async def run_once(self) -> Dict[str, Any]:
         """تشغيل دورة واحدة كاملة."""
+        self._proxy_evicted = False
         self.reload_config_from_db()
 
         if self._stop_event.is_set():
@@ -3492,6 +3552,12 @@ class BotManager:
                 return {"success": False, "error": "تم طلب إيقاف البوت"}
 
             connected = await self.login_and_connect()
+            if getattr(self, "_proxy_evicted", False):
+                return {
+                    "success": False,
+                    "proxy_evicted": True,
+                    "error": "تم إخلاء البروكسي",
+                }
             if not connected or self._stop_event.is_set():
                 err = getattr(self, "last_auth_error", None) or "تعذر الاتصال بسيرفر اللعبة أو تم الإيقاف"
                 return {
@@ -3525,6 +3591,13 @@ class BotManager:
                 pipeline_results = await self.execute_task_pipeline()
             else:
                 pipeline_results = {"elf_boss": "تم تنفيذ وضع العفريت المستقل بنجاح وحظر المهام الأخرى"}
+
+            if getattr(self, "_proxy_evicted", False):
+                return {
+                    "success": False,
+                    "proxy_evicted": True,
+                    "error": "تم إخلاء البروكسي",
+                }
 
             try:
                 self.sync_castle_resources()
@@ -3653,7 +3726,10 @@ class BotManager:
 
             if remaining > 0:
                 if not cycle_ok:
-                    waiting_msg = f"تعذر الاتصال مؤقتاً (بروكسي/شبكة) — إعادة المحاولة الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
+                    if isinstance(cycle_res, dict) and cycle_res.get("proxy_evicted"):
+                        waiting_msg = f"تم إخلاء البروكسي — بانتظار الدورة القادمة الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
+                    else:
+                        waiting_msg = f"تعذر الاتصال مؤقتاً (بروكسي/شبكة) — إعادة المحاولة الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
                 elif is_elf_cycle:
                     waiting_msg = f"بانتظار رأس الساعة {next_run_str} (متبقي {rem_mins} دقيقة)"
                 else:

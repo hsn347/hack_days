@@ -223,8 +223,15 @@ class SessionManager:
         clean_email = email.strip().lower()
         proxy_url = None
         try:
-            from proxy import get_proxy_for_account
+            from proxy import get_proxy_for_account, is_proxy_enabled
             proxy_url = get_proxy_for_account(clean_email)
+            if proxy_url is None and is_proxy_enabled():
+                # منع تسرب IP السيرفر: لا بروكسي صالح ➜ لا تسجيل دخول مباشر
+                msg = "❌ NO_VALID_PROXY: لا يوجد بروكسي صالح حالياً — ستُعاد المحاولة في الدورة القادمة"
+                self._LAST_AUTH_ERRORS[clean_email] = msg
+                self._LAST_AUTH_IS_PASSWORD_ERROR[clean_email] = False
+                log.error(f"❌ فشل تسجيل الدخول لـ {email}: {msg}")
+                return None
         except Exception:
             pass
         res = onemt_auth.sdk_login(email, password, proxy_url=proxy_url)
@@ -233,6 +240,12 @@ class SessionManager:
             err_code_up = err_code.upper()
             raw_err  = str(res.get('error_msg', ''))
             is_pwd_err = False
+            if proxy_url and not err_code:
+                try:
+                    from proxy import report_proxy_failure
+                    report_proxy_failure(proxy_url, raw_err, source=clean_email)
+                except Exception:
+                    pass
 
             if err_code_up == 'BUSINESS_ACCOUNT_PASSWORD_LIMIT' or 'PASSWORD' in err_code_up or 'كلمة السر خاطئة' in raw_err:
                 msg = "❌ كلمة المرور غير صحيحة (تأكد من كتابتها بدقة)"

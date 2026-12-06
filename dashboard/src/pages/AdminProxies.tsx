@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { AdminLayout } from '../components/layout/AdminLayout'
 import {
   ShieldCheck, Globe, RefreshCw, Zap, CheckCircle2,
   XCircle, Server, ChevronDown, ChevronUp,
-  ArrowRightLeft, Check, Sparkles, Unlink, UserMinus, Search, X
+  ArrowRightLeft, Check, Sparkles, Unlink, UserMinus, Search, X,
+  Ban, RotateCcw, CloudDownload, Activity, AlertTriangle
 } from 'lucide-react'
 import { clsx } from 'clsx'
 import {
@@ -13,30 +14,59 @@ import {
   getAdminProxyBoundUsers,
   unbindAllAdminProxies,
   unbindUserAdminProxies,
+  disableAdminProxies,
+  enableAdminProxies,
+  syncAdminProxies,
+  checkNowAdminProxies,
   type ProxyCardInfo,
   type NetworkMode,
-  type BoundProxyUser
+  type BoundProxyUser,
+  type ProxiesStatusResponse
 } from '../lib/botApi'
 import toast from 'react-hot-toast'
+
+type StatusFilter = 'all' | 'active' | 'new' | 'disabled'
+
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return '—'
+  return d.toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' })
+}
 
 export function AdminProxiesPage() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [checkingAll, setCheckingAll] = useState(false)
+
   const [proxies, setProxies] = useState<ProxyCardInfo[]>([])
   const [totalCastles, setTotalCastles] = useState(0)
   const [totalUsers, setTotalUsers] = useState(0)
   const [residentialCount, setResidentialCount] = useState(0)
   const [freeCount, setFreeCount] = useState(0)
-  const [activePoolName, setActivePoolName] = useState('')
+  const [activeCount, setActiveCount] = useState(0)
+  const [newCount, setNewCount] = useState(0)
+  const [disabledCount, setDisabledCount] = useState(0)
+  const [systemicWarning, setSystemicWarning] = useState(false)
+  const [lastCheck, setLastCheck] = useState<ProxiesStatusResponse['last_check']>(undefined)
   const [networkMode, setNetworkMode] = useState<NetworkMode>('residential')
-  const [testingIp, setTestingIp] = useState<string | null>(null)
-  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; ping?: number; msg: string }>>({})
-  const [expandedIps, setExpandedIps] = useState<Set<string>>(new Set())
+  const [serverIp, setServerIp] = useState<string>('')
 
-  // Toggle Modal State
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
+  const [testingKey, setTestingKey] = useState<string | null>(null)
+  const [enablingKey, setEnablingKey] = useState<string | null>(null)
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; ping?: number; msg: string }>>({})
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set())
+
+  // Evict Modal State (single or bulk)
+  const [evictModalKeys, setEvictModalKeys] = useState<string[]>([])
+  const [isEvicting, setIsEvicting] = useState(false)
+
+  // Mode Switch Modal State
   const [showConfirmModal, setShowConfirmModal] = useState(false)
   const [targetMode, setTargetMode] = useState<NetworkMode | null>(null)
-  const [serverIp, setServerIp] = useState<string>('')
   const [isToggling, setIsToggling] = useState(false)
 
   // Unbind All & User Modals State
@@ -53,19 +83,35 @@ export function AdminProxiesPage() {
     if (isManual) setRefreshing(true)
     try {
       const data = await getAdminProxies()
-      setProxies(data.proxies_list || [])
+      const list = data.proxies_list || []
+      setProxies(list)
       setTotalCastles(data.total_bound_castles || 0)
       setTotalUsers(data.total_bound_users || 0)
       setResidentialCount(data.residential_count || 0)
       setFreeCount(data.free_count || 0)
-      if (data.active_pool_name) setActivePoolName(data.active_pool_name)
+      setActiveCount(data.active_count ?? list.filter(p => p.status === 'active').length)
+      setNewCount(data.new_count ?? list.filter(p => p.status === 'new').length)
+      setDisabledCount(data.disabled_count ?? list.filter(p => p.status === 'disabled').length)
+      setSystemicWarning(Boolean(data.systemic_warning))
+      setLastCheck(data.last_check)
       if (data.server_ip) setServerIp(data.server_ip)
+
+      // تنظيف التحديد من أي بروكسي أصبح معطّلاً أو اختفى
+      const selectableSet = new Set(
+        list.filter(p => p.status !== 'disabled').map(p => p.proxy_key || `${p.ip}:${p.port}`)
+      )
+      setSelectedKeys(prev => {
+        if (prev.size === 0) return prev
+        const next = new Set<string>()
+        prev.forEach(k => { if (selectableSet.has(k)) next.add(k) })
+        return next
+      })
 
       const rawMode = (data.network_mode || (data.enabled ? 'residential' : 'direct')) as NetworkMode
       const normalizedMode = rawMode === 'socks5' ? 'residential' : rawMode
       setNetworkMode(normalizedMode)
     } catch {
-      toast.error('تعذر جلب بيانات البروكسيات من السيرفر')
+      toast.error('تعذر جلب بيانات البروكسيات')
     } finally {
       setLoading(false)
       if (isManual) setRefreshing(false)
@@ -76,21 +122,126 @@ export function AdminProxiesPage() {
     fetchProxies()
   }, [])
 
-  const handleTestProxy = async (proxyUrl: string, ip: string) => {
-    setTestingIp(ip)
-    try {
-      const result = await testAdminProxy(proxyUrl)
-      setTestResults(prev => ({ ...prev, [ip]: result }))
-      if (result.ok) {
-        toast.success(`✓ الـ IP (${ip}) متصل بنجاح (${result.ping}ms)`)
+  const filteredProxies = useMemo(() => {
+    if (statusFilter === 'all') return proxies
+    return proxies.filter(p => (p.status || 'active') === statusFilter)
+  }, [proxies, statusFilter])
+
+  const visibleSelectableKeys = useMemo(
+    () => filteredProxies.filter(p => p.status !== 'disabled').map(p => p.proxy_key || `${p.ip}:${p.port}`),
+    [filteredProxies]
+  )
+
+  const allVisibleSelected = visibleSelectableKeys.length > 0 && visibleSelectableKeys.every(k => selectedKeys.has(k))
+
+  const toggleSelectKey = (key: string) => {
+    setSelectedKeys(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  const toggleSelectAllVisible = () => {
+    setSelectedKeys(prev => {
+      const next = new Set(prev)
+      if (allVisibleSelected) {
+        visibleSelectableKeys.forEach(k => next.delete(k))
       } else {
-        toast.error(`❌ تعذر الاتصال بالـ IP: ${result.msg}`)
+        visibleSelectableKeys.forEach(k => next.add(k))
+      }
+      return next
+    })
+  }
+
+  const handleTestProxy = async (p: ProxyCardInfo) => {
+    const key = p.proxy_key || `${p.ip}:${p.port}`
+    setTestingKey(key)
+    try {
+      const result = await testAdminProxy(p.full_url)
+      setTestResults(prev => ({ ...prev, [key]: result }))
+      if (result.ok) {
+        toast.success(`متصل (${result.ping}ms)`)
+      } else if (result.disabled_now) {
+        toast.error(`تعطّل البروكسي وتم إخلاؤه (${result.msg})`)
+        fetchProxies()
+      } else {
+        toast.error(`فشل: ${result.msg}`)
       }
     } catch {
-      setTestResults(prev => ({ ...prev, [ip]: { ok: false, msg: 'فشل الفحص' } }))
-      toast.error('حدث خطأ أثناء فحص البروكسي')
+      setTestResults(prev => ({ ...prev, [key]: { ok: false, msg: 'فشل الفحص' } }))
+      toast.error('تعذر فحص البروكسي')
     } finally {
-      setTestingIp(null)
+      setTestingKey(null)
+    }
+  }
+
+  const handleSyncProvider = async () => {
+    setSyncing(true)
+    try {
+      const res = await syncAdminProxies()
+      toast.success(res.message || 'تم التحديث من المزود')
+      fetchProxies()
+    } catch (err: any) {
+      toast.error(err.message || 'فشل التحديث من المزود')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  const handleCheckAll = async () => {
+    setCheckingAll(true)
+    try {
+      const res = await checkNowAdminProxies()
+      if (res.summary?.systemic) {
+        toast.error(res.message || 'عطل شبكة عام — لم يُعطّل أي بروكسي')
+      } else {
+        toast.success(res.message || 'اكتمل الفحص')
+      }
+      fetchProxies()
+    } catch (err: any) {
+      toast.error(err.message || 'فشل فحص البروكسيات')
+    } finally {
+      setCheckingAll(false)
+    }
+  }
+
+  const handleConfirmEvict = async () => {
+    if (evictModalKeys.length === 0) return
+    setIsEvicting(true)
+    try {
+      const res = await disableAdminProxies(evictModalKeys)
+      toast.success(res.message || 'تم الإخلاء بنجاح')
+      setEvictModalKeys([])
+      setSelectedKeys(prev => {
+        const next = new Set(prev)
+        evictModalKeys.forEach(k => next.delete(k))
+        return next
+      })
+      fetchProxies()
+    } catch (err: any) {
+      toast.error(err.message || 'فشل إخلاء البروكسي')
+    } finally {
+      setIsEvicting(false)
+    }
+  }
+
+  const handleEnableProxy = async (key: string) => {
+    setEnablingKey(key)
+    try {
+      const res = await enableAdminProxies([key])
+      const detail = res.results?.[key]
+      if (res.enabled?.includes(key)) {
+        toast.success(`تم التفعيل (${detail?.ping ?? 0}ms)`)
+      } else {
+        toast.error(detail ? `بقي معطّلاً: ${detail.msg}` : 'فشل الفحص — بقي معطّلاً')
+      }
+      fetchProxies()
+    } catch (err: any) {
+      toast.error(err.message || 'فشل إعادة التفعيل')
+    } finally {
+      setEnablingKey(null)
     }
   }
 
@@ -101,10 +252,10 @@ export function AdminProxiesPage() {
       const res = await toggleAdminNetworkMode(targetMode)
       setNetworkMode(targetMode)
       setShowConfirmModal(false)
-      toast.success(res.message || 'تم تحديث نمط الشبكة بنجاح')
+      toast.success(res.message || 'تم تحديث النمط')
       fetchProxies()
     } catch (err: any) {
-      toast.error(err.message || 'فشل تحديث نمط الشبكة')
+      toast.error(err.message || 'فشل تحديث النمط')
     } finally {
       setIsToggling(false)
     }
@@ -119,7 +270,7 @@ export function AdminProxiesPage() {
       const res = await getAdminProxyBoundUsers()
       setBoundUsers(res.users || [])
     } catch (err: any) {
-      toast.error(err.message || 'تعذر جلب المستخدمين المربوطين')
+      toast.error(err.message || 'تعذر جلب المستخدمين')
     } finally {
       setLoadingBoundUsers(false)
     }
@@ -130,7 +281,7 @@ export function AdminProxiesPage() {
     try {
       const res = await unbindAllAdminProxies()
       setShowUnbindAllModal(false)
-      toast.success(res.message || 'تم فك ربط جميع القلاع بنجاح')
+      toast.success(res.message || 'تم فك ربط جميع القلاع')
       fetchProxies()
     } catch (err: any) {
       toast.error(err.message || 'فشل فك ربط القلاع')
@@ -145,16 +296,16 @@ export function AdminProxiesPage() {
       const res = await unbindUserAdminProxies(user.uid)
       setBoundUsers(prev => prev.filter(u => u.uid !== user.uid))
       setConfirmingUid(null)
-      toast.success(res.message || `تم فك ربط قلاع ${user.username}`)
+      toast.success(res.message || `تم فك ربط ${user.username}`)
       fetchProxies()
     } catch (err: any) {
-      toast.error(err.message || 'فشل فك ربط قلاع المستخدم')
+      toast.error(err.message || 'فشل فك ربط المستخدم')
     } finally {
       setUnbindingUid(null)
     }
   }
 
-  const filteredBoundUsers = React.useMemo(() => {
+  const filteredBoundUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase()
     if (!q) return boundUsers
     return boundUsers.filter(u =>
@@ -165,29 +316,57 @@ export function AdminProxiesPage() {
     )
   }, [boundUsers, userSearch])
 
-  const toggleExpand = (ip: string) => {
-    setExpandedIps(prev => {
+  const evictAffectedCount = useMemo(() => {
+    if (evictModalKeys.length === 0) return 0
+    const keySet = new Set(evictModalKeys)
+    return proxies.reduce((acc, p) => {
+      const k = p.proxy_key || `${p.ip}:${p.port}`
+      return keySet.has(k) ? acc + (p.assigned_castles?.length || 0) : acc
+    }, 0)
+  }, [evictModalKeys, proxies])
+
+  const toggleExpand = (key: string) => {
+    setExpandedKeys(prev => {
       const next = new Set(prev)
-      if (next.has(ip)) next.delete(ip)
-      else next.add(ip)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
       return next
     })
   }
 
   const getModeLabel = (mode: NetworkMode) => {
-    if (mode === 'residential' || mode === 'socks5') return 'سكنية مدفوعة (Residential)'
-    if (mode === 'free') return 'مجانية احتياطية (Free)'
-    return serverIp ? `مباشر (${serverIp})` : 'سيرفر مباشر'
+    if (mode === 'residential' || mode === 'socks5') return 'سكنية مدفوعة'
+    if (mode === 'free') return 'مجانية'
+    return serverIp ? `مباشر (${serverIp})` : 'مباشر'
+  }
+
+  const getStatusMeta = (status: ProxyCardInfo['status']) => {
+    if (status === 'disabled') {
+      return {
+        label: 'معطّل',
+        badge: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/25',
+      }
+    }
+    if (status === 'new') {
+      return {
+        label: 'جديد',
+        badge: 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/25',
+      }
+    }
+    return {
+      label: 'نشط',
+      badge: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
+    }
   }
 
   return (
     <AdminLayout title="البروكسيات والشبكة">
       <div className="space-y-4 max-w-7xl mx-auto px-2 sm:px-4 py-4" dir="rtl">
         {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#0c140f] p-4 sm:p-5 rounded-2xl border border-slate-200/80 dark:border-emerald-500/20 shadow-xs">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white dark:bg-[#0c140f] p-4 rounded-2xl border border-slate-200/80 dark:border-emerald-500/20 shadow-xs">
           <div className="flex items-center gap-3">
             <div className={clsx(
-              "p-2.5 rounded-xl border shrink-0 transition-colors",
+              "p-2.5 rounded-xl border shrink-0",
               networkMode === 'residential' || networkMode === 'socks5'
                 ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400"
                 : networkMode === 'free'
@@ -195,36 +374,31 @@ export function AdminProxiesPage() {
                 : "bg-amber-500/10 border-amber-500/20 text-amber-600 dark:text-amber-400"
             )}>
               {networkMode === 'residential' || networkMode === 'socks5' ? (
-                <Sparkles size={22} />
+                <Sparkles size={20} />
               ) : networkMode === 'free' ? (
-                <ShieldCheck size={22} />
+                <ShieldCheck size={20} />
               ) : (
-                <Server size={22} />
+                <Server size={20} />
               )}
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
-                  البروكسيات والشبكة
-                </h1>
-                <span className={clsx(
-                  "text-[11px] px-2 py-0.5 rounded-md font-mono font-bold border",
-                  networkMode === 'residential' || networkMode === 'socks5'
-                    ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20"
-                    : networkMode === 'free'
-                    ? "bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20"
-                    : "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20"
-                )}>
-                  {getModeLabel(networkMode)}
-                </span>
-              </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-lg font-bold text-slate-900 dark:text-white">البروكسيات</h1>
+              <span className={clsx(
+                "text-[11px] px-2 py-0.5 rounded-md font-mono font-bold border",
+                networkMode === 'residential' || networkMode === 'socks5'
+                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20"
+                  : networkMode === 'free'
+                  ? "bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20"
+                  : "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20"
+              )}>
+                {getModeLabel(networkMode)}
+              </span>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 self-end sm:self-auto">
+          <div className="flex flex-wrap items-center gap-2">
             {/* 3-way Mode Switcher */}
             <div className="flex items-center p-1 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-200/80 dark:border-white/10 text-xs gap-1">
-              {/* Option 1: Static Residential (Paid - Default) */}
               <button
                 onClick={() => {
                   if (networkMode !== 'residential' && networkMode !== 'socks5') {
@@ -233,18 +407,16 @@ export function AdminProxiesPage() {
                   }
                 }}
                 className={clsx(
-                  "flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer",
+                  "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-bold cursor-pointer",
                   networkMode === 'residential' || networkMode === 'socks5'
                     ? "bg-white dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 shadow-xs border border-slate-200/60 dark:border-emerald-500/30"
                     : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
                 )}
-                title="البروكسيات السكنية المدفوعة المعتمدة"
               >
                 <Sparkles size={13} className="text-emerald-500" />
-                <span>سكنية مدفوعة</span>
+                <span>سكني</span>
               </button>
 
-              {/* Option 2: Free Tier (Backup) */}
               <button
                 onClick={() => {
                   if (networkMode !== 'free') {
@@ -253,18 +425,16 @@ export function AdminProxiesPage() {
                   }
                 }}
                 className={clsx(
-                  "flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer",
+                  "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-bold cursor-pointer",
                   networkMode === 'free'
                     ? "bg-white dark:bg-sky-500/20 text-sky-700 dark:text-sky-300 shadow-xs border border-slate-200/60 dark:border-sky-500/30"
                     : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
                 )}
-                title="البروكسيات المجانية كخيار احتياطي"
               >
                 <ShieldCheck size={13} className="text-sky-500" />
-                <span>مجانية احتياطية</span>
+                <span>مجاني</span>
               </button>
 
-              {/* Option 3: Direct Server IP */}
               <button
                 onClick={() => {
                   if (networkMode !== 'direct') {
@@ -273,12 +443,11 @@ export function AdminProxiesPage() {
                   }
                 }}
                 className={clsx(
-                  "flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer",
+                  "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-bold cursor-pointer",
                   networkMode === 'direct'
                     ? "bg-white dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 shadow-xs border border-slate-200/60 dark:border-amber-500/30"
                     : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
                 )}
-                title="الاتصال المباشر عبر IP السيرفر"
               >
                 <Globe size={13} className="text-amber-500" />
                 <span>مباشر</span>
@@ -286,27 +455,46 @@ export function AdminProxiesPage() {
             </div>
 
             <button
+              onClick={handleSyncProvider}
+              disabled={syncing}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-500/25 cursor-pointer disabled:opacity-50"
+            >
+              <CloudDownload size={13} className={syncing ? 'animate-pulse' : ''} />
+              <span>{syncing ? 'جاري التحديث...' : 'تحديث المزود'}</span>
+            </button>
+
+            <button
+              onClick={handleCheckAll}
+              disabled={checkingAll}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 cursor-pointer disabled:opacity-50"
+            >
+              <Activity size={13} className={checkingAll ? 'animate-spin' : ''} />
+              <span>{checkingAll ? 'جاري الفحص...' : 'فحص الكل'}</span>
+            </button>
+
+            <button
               onClick={openUnbindUserModal}
               disabled={totalCastles === 0}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <UserMinus size={13} />
-              <span>فك ربط مستخدم</span>
+              <span>فك مستخدم</span>
             </button>
 
             <button
               onClick={() => setShowUnbindAllModal(true)}
               disabled={totalCastles === 0}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 transition cursor-pointer shadow-xs disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Unlink size={13} />
-              <span>فك ربط الكل</span>
+              <span>فك الكل</span>
             </button>
 
             <button
               onClick={() => fetchProxies(true)}
               disabled={refreshing}
-              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition cursor-pointer shadow-xs"
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 cursor-pointer"
+              aria-label="تحديث"
             >
               <RefreshCw size={13} className={refreshing ? 'animate-spin text-emerald-500' : ''} />
               <span>تحديث</span>
@@ -314,70 +502,158 @@ export function AdminProxiesPage() {
           </div>
         </div>
 
+        {/* Alerts */}
+        {systemicWarning && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 flex items-center gap-2 text-xs font-semibold">
+            <AlertTriangle size={15} className="shrink-0" />
+            <span>عطل شبكة عام في آخر فحص — تم تجميد التعطيل التلقائي لحماية البروكسيات.</span>
+          </div>
+        )}
+
+        {!loading && activeCount === 0 && networkMode !== 'direct' && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-700 dark:text-rose-300 flex items-center gap-2 text-xs font-semibold">
+            <AlertTriangle size={15} className="shrink-0" />
+            <span>لا يوجد بروكسي نشط حالياً — الاتصال المباشر موقوف تلقائياً لحماية IP السيرفر.</span>
+          </div>
+        )}
+
         {/* Top Summary Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="p-4 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">عناوين IP النشطة</div>
-            <div className="mt-1 flex items-baseline gap-2">
-              <span className="text-xl font-bold text-slate-900 dark:text-white font-mono">{proxies.length}</span>
+          <div className="p-3.5 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">البروكسيات النشطة</div>
+            <div className="mt-1 flex items-baseline gap-2 flex-wrap">
+              <span className="text-xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">{activeCount}</span>
               <span className="text-[11px] text-slate-400">
-                ({residentialCount} سكني | {freeCount} مجاني)
+                {residentialCount} سكني · {freeCount} مجاني
               </span>
             </div>
           </div>
 
-          <div className="p-4 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">القلاع المربوطة</div>
-            <div className="mt-1 text-xl font-bold text-slate-900 dark:text-white font-mono">{totalCastles}</div>
+          <div className="p-3.5 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">معطّل / جديد</div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span className="text-xl font-bold text-rose-600 dark:text-rose-400 font-mono">{disabledCount}</span>
+              <span className="text-xs text-slate-400">/</span>
+              <span className="text-base font-bold text-sky-600 dark:text-sky-400 font-mono">{newCount}</span>
+            </div>
           </div>
 
-          <div className="p-4 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">المستخدمين</div>
-            <div className="mt-1 text-xl font-bold text-slate-900 dark:text-white font-mono">{totalUsers}</div>
+          <div className="p-3.5 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">القلاع / المستخدمون</div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span className="text-xl font-bold text-slate-900 dark:text-white font-mono">{totalCastles}</span>
+              <span className="text-[11px] text-slate-400">({totalUsers} مستخدم)</span>
+            </div>
           </div>
 
-          <div className="p-4 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">النمط الحالي</div>
-            <div className={clsx(
-              "mt-1 text-sm font-bold truncate",
-              networkMode === 'residential' || networkMode === 'socks5'
-                ? "text-emerald-600 dark:text-emerald-400"
-                : networkMode === 'free'
-                ? "text-sky-600 dark:text-sky-400"
-                : "text-amber-600 dark:text-amber-400"
-            )}>
-              {networkMode === 'residential' || networkMode === 'socks5'
-                ? '🌟 سكنية مدفوعة'
-                : networkMode === 'free'
-                ? '🛡️ مجانية احتياطية'
-                : '🌐 IP مباشر'}
+          <div className="p-3.5 rounded-xl bg-white dark:bg-[#0c140f] border border-slate-200/80 dark:border-white/10 shadow-xs">
+            <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">آخر فحص دوري</div>
+            <div className="mt-1 flex items-baseline gap-2 flex-wrap">
+              <span className="text-base font-bold text-slate-900 dark:text-white font-mono">
+                {formatShortTime(lastCheck?.at)}
+              </span>
+              {lastCheck?.tested !== undefined && (
+                <span className="text-[11px] text-slate-400">
+                  فحص {lastCheck.tested} · عطّل {lastCheck.disabled ?? 0}
+                </span>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Notices */}
-        {networkMode === 'residential' && (
-          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 flex items-center gap-2 text-xs font-medium">
-            <Sparkles size={16} className="shrink-0 text-emerald-500" />
-            <span>البوتات تعمل الآن عبر بروكسيات سكنية ثابتة (Static Residential) من مزودي خدمة حقيقيين (Comcast, Telmex, Orange, 1&1 Versatel...).</span>
+        {/* Filter & Multi-Evict Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-[#0c140f] p-2.5 rounded-xl border border-slate-200/80 dark:border-white/10">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: 'الكل', count: proxies.length },
+                { id: 'active', label: 'نشط', count: activeCount },
+                { id: 'new', label: 'جديد', count: newCount },
+                { id: 'disabled', label: 'معطّل', count: disabledCount },
+              ] as const
+            ).map(tab => (
+              <button
+                key={tab.id}
+                onClick={() => setStatusFilter(tab.id)}
+                className={clsx(
+                  "px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5 border",
+                  statusFilter === tab.id
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                    : "bg-transparent text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-100 dark:hover:bg-white/5"
+                )}
+              >
+                <span>{tab.label}</span>
+                <span className="font-mono text-[11px] opacity-80">{tab.count}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {visibleSelectableKeys.length > 0 && (
+              <button
+                onClick={toggleSelectAllVisible}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 border border-slate-200/80 dark:border-white/10 cursor-pointer"
+              >
+                {allVisibleSelected ? 'إلغاء التحديد' : 'تحديد الكل'}
+              </button>
+            )}
+
+            {selectedKeys.size > 0 && (
+              <button
+                onClick={() => setEvictModalKeys(Array.from(selectedKeys))}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+              >
+                <Ban size={13} />
+                <span>إخلاء المحدد ({selectedKeys.size})</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Evict Confirmation Modal */}
+        {evictModalKeys.length > 0 && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+            <div className="bg-white dark:bg-[#0c140f] border border-slate-200 dark:border-rose-500/30 rounded-2xl w-full max-w-md p-5 shadow-2xl space-y-4" dir="rtl">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-xl border shrink-0 bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400">
+                  <Ban size={20} />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-base">
+                    {evictModalKeys.length === 1 ? 'إخلاء وتعطيل بروكسي' : `إخلاء وتعطيل ${evictModalKeys.length} بروكسيات`}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    القلاع المتأثرة: <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{evictAffectedCount}</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                يُعطّل نهائياً ولا يعود إلا بقرار المشرف. القلاع الشغالة عليه تتوقف وتنتظر دورتها القادمة وتُوزّع تلقائياً على الصالحة.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  onClick={() => setEvictModalKeys([])}
+                  disabled={isEvicting}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  onClick={handleConfirmEvict}
+                  disabled={isEvicting}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isEvicting ? <RefreshCw size={13} className="animate-spin" /> : <Ban size={13} />}
+                  <span>تأكيد الإخلاء</span>
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
-        {networkMode === 'free' && (
-          <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/20 text-sky-700 dark:text-sky-300 flex items-center gap-2 text-xs font-medium">
-            <ShieldCheck size={16} className="shrink-0 text-sky-500" />
-            <span>البوتات تعمل بالبروكسيات المجانية الاحتياطية (Free Datacenter). بيانات البروكسيات المدفوعة محفوظة ويمكنك العودة إليها بنقرة واحدة.</span>
-          </div>
-        )}
-
-        {networkMode === 'direct' && (
-          <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center gap-2 text-xs font-medium">
-            <Globe size={16} className="shrink-0 text-amber-500" />
-            <span>اتصالات البوتات تخرج حالياً من IP السيرفر مباشرة. جميع بيانات البروكسيات محفوظة وجاهزة للعودة بأي وقت.</span>
-          </div>
-        )}
-
-        {/* Confirmation Modal */}
+        {/* Mode Confirmation Modal */}
         {showConfirmModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
             <div className="bg-white dark:bg-[#0c140f] border border-slate-200 dark:border-emerald-500/30 rounded-2xl w-full max-w-md p-5 shadow-2xl space-y-4" dir="rtl">
@@ -393,26 +669,18 @@ export function AdminProxiesPage() {
                   <ArrowRightLeft size={20} />
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-900 dark:text-white text-base">
-                    تأكيد تغيير نمط الاتصال
-                  </h3>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-base">تغيير نمط الاتصال</h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    التحويل إلى: <span className="font-bold text-slate-800 dark:text-white">
-                      {targetMode ? getModeLabel(targetMode) : ''}
-                    </span>
+                    إلى: <span className="font-bold text-slate-800 dark:text-white">{targetMode ? getModeLabel(targetMode) : ''}</span>
                   </p>
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {targetMode === 'residential'
-                  ? `سيتم تحويل اتصالات البوتات إلى البروكسيات السكنية المدفوعة (${residentialCount} بروكسي سكني). سيتم توزيع القلاع فور بدء دورتها القادمة.`
-                  : targetMode === 'free'
-                  ? `سيتم تحويل اتصالات البوتات إلى البروكسيات المجانية الاحتياطية (${freeCount} بروكسي). سيتم تطبيق التغيير مع الدورة القادمة.`
-                  : 'ستتصل البوتات عبر IP السيرفر مباشرة. سيتم تطبيق التغيير تلقائياً مع بدء الدورة القادمة لكل قلعة.'}
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300">
+                يُطبَّق التغيير على كل قلعة في دورتها القادمة دون مقاطعة الجلسات الجارية.
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2">
+              <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   onClick={() => setShowConfirmModal(false)}
                   disabled={isToggling}
@@ -426,7 +694,7 @@ export function AdminProxiesPage() {
                   className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs cursor-pointer disabled:opacity-50"
                 >
                   {isToggling ? <RefreshCw size={13} className="animate-spin" /> : <Check size={14} />}
-                  <span>تأكيد التبديل</span>
+                  <span>تأكيد</span>
                 </button>
               </div>
             </div>
@@ -442,17 +710,15 @@ export function AdminProxiesPage() {
                   <Unlink size={20} />
                 </div>
                 <div>
-                  <h3 className="font-bold text-slate-900 dark:text-white text-base">
-                    فك ربط كل القلاع
-                  </h3>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-base">فك ربط كل القلاع</h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    القلاع المربوطة: <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{totalCastles} قلعة</span>
+                    المربوطة: <span className="font-bold font-mono text-rose-600 dark:text-rose-400">{totalCastles} قلعة</span>
                   </p>
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                ستُوزّع تلقائياً في دورتها القادمة دون مقاطعة البوتات المتصلة حالياً.
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 text-xs text-slate-600 dark:text-slate-300">
+                تُعاد توزيعها تلقائياً في دورتها القادمة دون مقاطعة البوتات الجارية.
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-1">
@@ -485,9 +751,7 @@ export function AdminProxiesPage() {
                   <div className="p-2 rounded-xl border shrink-0 bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400">
                     <UserMinus size={18} />
                   </div>
-                  <h3 className="font-bold text-slate-900 dark:text-white text-base">
-                    فك ربط مستخدم
-                  </h3>
+                  <h3 className="font-bold text-slate-900 dark:text-white text-base">فك ربط مستخدم</h3>
                 </div>
                 <button
                   onClick={() => {
@@ -519,7 +783,7 @@ export function AdminProxiesPage() {
                   </div>
                 ) : filteredBoundUsers.length === 0 ? (
                   <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-                    {boundUsers.length === 0 ? 'لا يوجد مستخدمون بقلاع مربوطة' : 'لا توجد نتائج مطابقة'}
+                    {boundUsers.length === 0 ? 'لا يوجد مستخدمون بقلاع مربوطة' : 'لا توجد نتائج'}
                   </div>
                 ) : (
                   filteredBoundUsers.map((u) => {
@@ -532,9 +796,7 @@ export function AdminProxiesPage() {
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                              {u.username}
-                            </span>
+                            <span className="text-xs font-bold text-slate-900 dark:text-white truncate">{u.username}</span>
                             <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
                               {u.bound_castles_count} قلعة
                             </span>
@@ -570,7 +832,7 @@ export function AdminProxiesPage() {
                               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 cursor-pointer"
                             >
                               <Unlink size={12} />
-                              <span>فك الربط</span>
+                              <span>فك</span>
                             </button>
                           )}
                         </div>
@@ -591,29 +853,65 @@ export function AdminProxiesPage() {
           </div>
         )}
 
+        {/* Empty Filtered State */}
+        {!loading && filteredProxies.length === 0 && (
+          <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-[#0a110d] rounded-2xl border border-slate-200/80 dark:border-white/10">
+            لا توجد بروكسيات ضمن هذا التصنيف
+          </div>
+        )}
+
         {/* Proxy Cards Grid */}
-        {!loading && (
+        {!loading && filteredProxies.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            {proxies.map((p) => {
-              const test = testResults[p.ip]
-              const isTesting = testingIp === p.ip
-              const isExpanded = expandedIps.has(p.ip)
+            {filteredProxies.map((p) => {
+              const key = p.proxy_key || `${p.ip}:${p.port}`
+              const status = p.status || 'active'
+              const isDisabled = status === 'disabled'
+              const isSelected = selectedKeys.has(key)
+              const test = testResults[key]
+              const isTesting = testingKey === key
+              const isEnabling = enablingKey === key
+              const isExpanded = expandedKeys.has(key)
               const count = p.assigned_castles?.length || 0
               const isResidential = p.type === 'residential' || (!p.type && (networkMode === 'residential' || networkMode === 'socks5'))
+              const stMeta = getStatusMeta(status)
+              const ping = typeof p.last_ping_ms === 'number' && p.last_ping_ms >= 0 ? p.last_ping_ms : null
 
               return (
                 <div
-                  key={p.ip}
-                  className="rounded-2xl p-4 sm:p-5 bg-white dark:bg-[#0a110d] border border-slate-200/80 dark:border-white/10 hover:border-emerald-500/30 transition-all shadow-xs flex flex-col justify-between"
+                  key={key}
+                  className={clsx(
+                    "rounded-2xl p-4 bg-white dark:bg-[#0a110d] border shadow-xs flex flex-col justify-between",
+                    isSelected
+                      ? "border-rose-500/60 ring-1 ring-rose-500/30"
+                      : isDisabled
+                      ? "border-rose-500/25 opacity-85"
+                      : "border-slate-200/80 dark:border-white/10 hover:border-emerald-500/30"
+                  )}
                 >
                   <div>
-                    {/* Top IP Header */}
+                    {/* Top Row */}
                     <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-1.5 font-mono font-bold text-sm text-slate-900 dark:text-white truncate">
-                        <span>🌐 {p.ip}</span>
-                        <span className="text-xs text-slate-400 font-normal">:{p.port}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        {!isDisabled && (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectKey(key)}
+                            aria-label={`تحديد ${key}`}
+                            className="w-4 h-4 rounded accent-rose-600 cursor-pointer shrink-0"
+                          />
+                        )}
+                        <div className="flex items-center gap-1 font-mono font-bold text-sm text-slate-900 dark:text-white truncate">
+                          <span className="truncate">{p.ip}</span>
+                          <span className="text-xs text-slate-400 font-normal shrink-0">:{p.port}</span>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className={clsx("text-[10px] px-1.5 py-0.5 rounded font-bold border", stMeta.badge)}>
+                          {stMeta.label}
+                        </span>
                         <span className={clsx(
                           "text-[10px] px-1.5 py-0.5 rounded font-bold border",
                           isResidential
@@ -622,62 +920,79 @@ export function AdminProxiesPage() {
                         )}>
                           {isResidential ? 'سكني' : 'مجاني'}
                         </span>
-                        <span className="text-xs px-2 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-600 dark:text-slate-300">
-                          {p.country}
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/5 border border-slate-200/60 dark:border-white/10 text-slate-600 dark:text-slate-300 font-mono">
+                          {p.country || '??'}
                         </span>
                       </div>
                     </div>
 
-                    {/* ASN / Provider Details */}
-                    {p.asn && (
-                      <div className="mb-3 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-1 truncate">
-                        <span className="truncate font-medium">{p.asn}</span>
-                        {p.city && <span className="text-slate-400 shrink-0">({p.city})</span>}
+                    {/* Provider + Ping Row */}
+                    <div className="mb-2.5 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+                      <span className="truncate font-medium">
+                        {p.asn ? `${p.asn}${p.city ? ` (${p.city})` : ''}` : (p.city || '—')}
+                      </span>
+                      {ping !== null && (
+                        <span className={clsx(
+                          "shrink-0 font-mono font-bold px-1.5 py-0.5 rounded border text-[10px]",
+                          ping < 1500
+                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20"
+                            : ping < 3000
+                            ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20"
+                            : "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20"
+                        )}>
+                          {ping}ms
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Disabled Reason */}
+                    {isDisabled && p.disabled_reason && (
+                      <div className="mb-2.5 p-2 rounded-xl bg-rose-500/10 border border-rose-500/20 text-[11px] text-rose-600 dark:text-rose-400 leading-snug">
+                        <div className="line-clamp-2">{p.disabled_reason}</div>
                       </div>
                     )}
 
-                    {/* Castles count badge & progress bar */}
-                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 mb-3">
-                      <div className="flex items-center justify-between mb-1.5 text-xs">
-                        <span className="text-slate-500 dark:text-slate-400 font-medium">القلاع:</span>
-                        <span className="font-bold text-emerald-600 dark:text-emerald-400 font-mono">
-                          {count}
-                        </span>
+                    {/* Castles count bar */}
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200/60 dark:border-white/5 mb-2.5">
+                      <div className="flex items-center justify-between mb-1 text-xs">
+                        <span className="text-slate-500 dark:text-slate-400 font-medium">القلاع</span>
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400 font-mono">{count}</span>
                       </div>
                       <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
                         <div
-                          className="h-full bg-emerald-500 transition-all rounded-full"
+                          className={clsx("h-full rounded-full", isDisabled ? "bg-rose-500" : "bg-emerald-500")}
                           style={{ width: `${Math.min(100, (count / 50) * 100)}%` }}
                         />
                       </div>
                     </div>
 
-                    {/* Test Result Indicator */}
+                    {/* Test Result */}
                     {test && (
                       <div
-                        className={`p-2.5 rounded-xl text-xs mb-3 flex items-center gap-2 ${
+                        className={clsx(
+                          "p-2 rounded-xl text-xs mb-2.5 flex items-center gap-1.5 border",
                           test.ok
-                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
-                            : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20'
-                        }`}
+                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20"
+                            : "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20"
+                        )}
                       >
-                        {test.ok ? <CheckCircle2 size={15} className="shrink-0" /> : <XCircle size={15} className="shrink-0" />}
-                        <span className="truncate">{test.msg} {test.ping ? `(${test.ping}ms)` : ''}</span>
+                        {test.ok ? <CheckCircle2 size={14} className="shrink-0" /> : <XCircle size={14} className="shrink-0" />}
+                        <span className="truncate">{test.msg} {test.ping !== undefined && test.ping >= 0 ? `(${test.ping}ms)` : ''}</span>
                       </div>
                     )}
 
                     {/* Expandable Castles List */}
                     {count > 0 && (
-                      <div className="mb-3">
+                      <div className="mb-2.5">
                         <button
-                          onClick={() => toggleExpand(p.ip)}
-                          className="w-full flex items-center justify-between text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white py-1 cursor-pointer transition-colors"
+                          onClick={() => toggleExpand(key)}
+                          className="w-full flex items-center justify-between text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white py-1 cursor-pointer"
                         >
-                          <span>القلاع ({count})</span>
+                          <span>عرض القلاع ({count})</span>
                           {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                         </button>
                         {isExpanded && (
-                          <div className="mt-1.5 max-h-36 overflow-y-auto space-y-1 p-2 rounded-xl bg-slate-50 dark:bg-black/20 border border-slate-200/50 dark:border-white/5 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                          <div className="mt-1 max-h-36 overflow-y-auto space-y-1 p-2 rounded-xl bg-slate-50 dark:bg-black/20 border border-slate-200/50 dark:border-white/5 text-[11px] font-mono text-slate-600 dark:text-slate-300">
                             {p.assigned_castles.map((em, i) => (
                               <div key={i} className="truncate py-0.5 border-b border-slate-200/30 dark:border-white/5 last:border-none">
                                 • {em}
@@ -689,24 +1004,48 @@ export function AdminProxiesPage() {
                     )}
                   </div>
 
-                  {/* Card Action Button: Test IP */}
-                  <button
-                    onClick={() => handleTestProxy(p.full_url, p.ip)}
-                    disabled={isTesting}
-                    className="w-full flex items-center justify-center gap-1.5 py-2 text-xs font-bold rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-all cursor-pointer shadow-xs active:scale-98 disabled:opacity-50"
-                  >
-                    {isTesting ? (
+                  {/* Card Actions */}
+                  <div className="flex items-center gap-2 pt-1">
+                    {isDisabled ? (
                       <>
-                        <RefreshCw size={13} className="animate-spin text-emerald-500" />
-                        <span>جاري الفحص...</span>
+                        <button
+                          onClick={() => handleEnableProxy(key)}
+                          disabled={isEnabling || isTesting}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-bold rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 cursor-pointer disabled:opacity-50"
+                        >
+                          {isEnabling ? <RefreshCw size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+                          <span>{isEnabling ? 'فحص وتفعيل...' : 'إعادة تفعيل'}</span>
+                        </button>
+                        <button
+                          onClick={() => handleTestProxy(p)}
+                          disabled={isTesting || isEnabling}
+                          className="px-3 py-2 text-xs font-bold rounded-xl bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-white/10 cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                        >
+                          {isTesting ? <RefreshCw size={13} className="animate-spin" /> : <Zap size={13} />}
+                          <span>فحص</span>
+                        </button>
                       </>
                     ) : (
                       <>
-                        <Zap size={13} />
-                        <span>فحص الاتصال</span>
+                        <button
+                          onClick={() => handleTestProxy(p)}
+                          disabled={isTesting}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-bold rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 cursor-pointer disabled:opacity-50"
+                        >
+                          {isTesting ? <RefreshCw size={13} className="animate-spin" /> : <Zap size={13} />}
+                          <span>{isTesting ? 'فحص...' : 'فحص'}</span>
+                        </button>
+                        <button
+                          onClick={() => setEvictModalKeys([key])}
+                          disabled={isTesting}
+                          className="px-3 py-2 text-xs font-bold rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 border border-rose-500/25 cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                        >
+                          <Ban size={13} />
+                          <span>إخلاء</span>
+                        </button>
                       </>
                     )}
-                  </button>
+                  </div>
                 </div>
               )
             })}

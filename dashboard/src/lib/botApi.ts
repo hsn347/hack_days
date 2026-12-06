@@ -846,6 +846,12 @@ export async function cancelGradualStartAdmin(): Promise<{
 
 // ─── Proxies & Network Mode Management API ────────────────────────────────
 export interface ProxyCardInfo {
+  proxy_key: string
+  status: 'active' | 'new' | 'disabled'
+  disabled_reason?: string
+  disabled_at?: string | null
+  last_ping_ms?: number
+  last_check_at?: string | null
   ip: string
   port: number
   country: string
@@ -867,6 +873,11 @@ export interface ProxiesStatusResponse {
   residential_count?: number
   free_count?: number
   active_pool_name?: string
+  active_count?: number
+  new_count?: number
+  disabled_count?: number
+  systemic_warning?: boolean
+  last_check?: { at?: string; tested?: number; disabled?: number; systemic?: boolean }
   total_bound_castles: number
   total_bound_users: number
   proxies_list: ProxyCardInfo[]
@@ -882,7 +893,10 @@ export async function getAdminProxies(options?: RequestOptions): Promise<Proxies
   return res.json()
 }
 
-export async function testAdminProxy(proxyUrl: string, options?: RequestOptions): Promise<{ ok: boolean; ping?: number; msg: string }> {
+export async function testAdminProxy(
+  proxyUrl: string,
+  options?: RequestOptions
+): Promise<{ ok: boolean; ping?: number; msg: string; status?: string; disabled_now?: boolean }> {
   const authHeaders = await getAuthHeader()
   const res = await fetch(`${getApiBaseUrl()}/api/admin/proxies/test`, {
     method: 'POST',
@@ -892,6 +906,50 @@ export async function testAdminProxy(proxyUrl: string, options?: RequestOptions)
   })
   if (!res.ok) throw new Error('فشل اختبار البروكسي')
   return res.json()
+}
+
+async function postAdminProxyAction<T>(path: string, body: unknown, fallback: string, options?: RequestOptions): Promise<T> {
+  const authHeaders = await getAuthHeader()
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: options?.signal,
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || fallback)
+  }
+  return res.json()
+}
+
+export function disableAdminProxies(keys: string[], options?: RequestOptions) {
+  return postAdminProxyAction<{ status: string; disabled: string[]; released_castles: number; message: string }>(
+    '/api/admin/proxies/disable', { keys }, 'فشل إخلاء البروكسيات', options)
+}
+
+export function enableAdminProxies(keys: string[], options?: RequestOptions) {
+  return postAdminProxyAction<{
+    status: string
+    enabled: string[]
+    results?: Record<string, { ok: boolean; ping: number; msg: string }>
+    message: string
+  }>(
+    '/api/admin/proxies/enable', { keys }, 'فشل إعادة البروكسيات', options)
+}
+
+export function syncAdminProxies(options?: RequestOptions) {
+  return postAdminProxyAction<{ status: string; added: string[]; removed: string[]; message: string }>(
+    '/api/admin/proxies/sync', undefined, 'فشل التحديث من المزود', options)
+}
+
+export function checkNowAdminProxies(options?: RequestOptions) {
+  return postAdminProxyAction<{
+    status: string
+    summary?: { at?: string; tested?: number; disabled?: number; systemic?: boolean }
+    message: string
+  }>(
+    '/api/admin/proxies/check-now', undefined, 'فشل فحص البروكسيات', options)
 }
 
 export interface NetworkModeResponse {
@@ -1209,6 +1267,7 @@ export interface AdminBannedCastle {
   banned_at: string
   created_at: string
   proxy_index: number | null
+  proxy_key?: string
   owner: {
     uid: string
     email: string

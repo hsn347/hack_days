@@ -202,7 +202,7 @@ export function AdminBannedCastlesPage() {
                           </button>
                         </div>
                         <div className="mt-0.5 text-slate-500 text-xs">
-                          {c.lord_name || c.castle_name || '—'} • لفل {c.castle_level ?? '—'} • بروكسي {c.proxy_index ?? '—'}
+                          {c.lord_name || c.castle_name || '—'} • لفل {c.castle_level ?? '—'} • بروكسي {c.proxy_key || '—'}
                         </div>
                       </div>
                       <span className="bg-red-500/10 px-2 py-0.5 rounded-md font-bold text-[11px] text-red-600 dark:text-red-400">

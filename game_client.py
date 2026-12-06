@@ -500,6 +500,7 @@ class GateClient:
         self.log_callback: Optional[Callable[[str], Any]] = None
         self.memory_terminal_trace: bool = False
         self._connect_started_at: float = 0.0
+        self.last_connect_error: str = ""
         self._last_notify_at: float = 0.0
         self._last_idle_notify_log_at: float = 0.0
         self._notify_count: int = 0
@@ -531,6 +532,7 @@ class GateClient:
                 )
         except Exception as e:
             log.error(f"[Gate] 🛑 فشل الاتصال عبر البروكسي وتم إيقاف المحاولة لمنع تسريب الـ IP: {e}")
+            self.last_connect_error = f"{type(e).__name__}: {e}"
             return False
 
         # Gate Handshake
@@ -546,10 +548,12 @@ class GateClient:
             resp = await asyncio.wait_for(self._reader.readexactly(sz), timeout=15)
             if b'200' not in resp:
                 log.error(f"[Gate] Handshake failed: {resp[:40]!r}")
+                self.last_connect_error = "Gate handshake failed"
                 return False
             log.info(f"[Gate] ✓ {self.creds.gate_ip}:{self.creds.gate_port} uid={self.creds.uid}")
         except Exception as e:
             log.error(f"[Gate] Handshake error: {e}")
+            self.last_connect_error = f"Gate handshake error: {type(e).__name__}: {e}"
             return False
 
         self.active_connection_info: Dict[str, Any] = {}
@@ -1169,10 +1173,14 @@ class GameConnection:
     def __init__(self, account: AccountSession, on_disconnect: Optional[Callable[[str], Any]] = None, proxy_url: Optional[str] = None):
         self.account = account
         self.on_disconnect = on_disconnect
+        self.no_proxy_available: bool = False
         if proxy_url is None:
             try:
-                from proxy import get_proxy_for_account
+                from proxy import get_proxy_for_account, is_proxy_enabled
                 self.proxy_url = get_proxy_for_account(account.email or account.user_id)
+                # منع تسرب IP السيرفر: نمط بروكسي مفعّل لكن لا يوجد بروكسي صالح ➜ لا اتصال مباشر
+                if self.proxy_url is None and is_proxy_enabled():
+                    self.no_proxy_available = True
             except Exception:
                 self.proxy_url = None
         else:
@@ -1225,6 +1233,10 @@ class GameConnection:
     async def connect(self) -> bool:
         self.last_login_error = ""
         self.is_sealed = False
+        if self.no_proxy_available:
+            self.last_login_error = "NO_VALID_PROXY: لا يوجد بروكسي صالح حالياً (لن يتم الاتصال المباشر)"
+            log.error(f"[Login] {self.account.email}: {self.last_login_error}")
+            return False
         err_info: dict = {}
         self.creds = await async_login(self.account, proxy_url=self.proxy_url, error_out=err_info)
         if not self.creds:
@@ -1238,7 +1250,10 @@ class GameConnection:
         self._gate.spy_mode = self._spy_mode
         self._gate._packet_listeners = list(self._packet_listeners)
         self._gate.log_callback = self._log_callback
-        return await self._gate.connect()
+        gate_ok = await self._gate.connect()
+        if not gate_ok:
+            self.last_login_error = getattr(self._gate, "last_connect_error", "") or "Gate connect failed"
+        return gate_ok
 
     @property
     def kick_reason(self) -> Optional[str]:

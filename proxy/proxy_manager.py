@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-core/proxy_manager.py — مدير بروكسيات SOCKS5 الذكي
+proxy/proxy_manager.py — مدير بروكسيات SOCKS5 (سجل ثابت + تعطيل نهائي + فحص دوري)
 ══════════════════════════════════════════════════════════════════════════════════════
-- دعم البروكسيات السكنية المدفوعة (Static Residential) كخيار أساسي ومعتمد.
-- دعم البروكسيات المجانية (Free Datacenter) كخيار احتياطي (Fallback).
-- كاش محلي دائم لكل فئة (Permanent Caches): استهلاك صفر API أثناء التشغيل اليومي.
-- حظر التسريب الصارم (Strict Anti-Leak): لا يسمح بالاتصال المباشر إطلاقاً عند تفعيل أي نمط بروكسي.
-- توزيع كل قلعة بشكل مستقل دون تجميع قلاع نفس المستخدم في IP واحد.
-- توزيع متوازن ومتساوٍ للحمولة (Least-Loaded Balancing) على جميع الـ IPs.
-- دعم الفحص المباشر للبروكسي من لوحة التحكم (Live Proxy Health Test).
+- هوية البروكسي ثابتة (host:port) في جدول proxy_registry، وليست فهرساً داخل قائمة.
+- الحالات: new (ظهر من المزود وينتظر الفحص) | active (صالح للتوزيع) | disabled (معطّل نهائياً).
+- المعطّل لا يعود أبداً إلا بقرار المشرف (enable_proxies).
+- أي بروكسي يبلغ زمنه 3000ms أو يفشل ➜ يُعطَّل نهائياً.
+- فحص دوري كل ساعة + مزامنة المزود، وإخلاء فوري عند خطأ بروكسي في قلعة.
+- التوزيع على الأقل حمولة بين النشطة فقط؛ ولا تسرب لـ IP السيرفر عند نفاد البروكسيات.
+- كل تغيير يظهر على القلاع في دورتها القادمة (الربط يُحسم عند إنشاء الاتصال فقط).
 """
 
 from __future__ import annotations
@@ -21,40 +21,67 @@ import sqlite3
 import threading
 import time
 import urllib.request
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 log = logging.getLogger("proxy_manager")
 
 WEBSHARE_API_KEY = os.environ.get("WEBSHARE_API_KEY", "2jvvi0xryjubgg224ub15mrk7sdb1y9g5zp7x5mw")
-WEBSHARE_API_URL = "https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size=100"
+WEBSHARE_PAGE_SIZE = 100
+WEBSHARE_API_URL = f"https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size={WEBSHARE_PAGE_SIZE}"
+
+# ── ثوابت الفحص ──
+PING_LIMIT_MS = 3000                     # بلوغه = بروكسي معطّل
+PROBE_DEST = ("119.8.212.255", 10000)    # سيرفر الدخول للعبة
+CHECK_INTERVAL_SEC = 3600                # فحص دوري كل ساعة
+MONITOR_STARTUP_DELAY_SEC = 90
+CHECK_WORKERS = 8                        # حد التوازي لتقليل استهلاك الموارد
+SYSTEMIC_FAIL_RATIO = 0.5                # فشل نصف البروكسيات = عطل نظامي لا تعطيل
+SYSTEMIC_MIN_TESTED = 5
+RECENT_OK_PROBE_TTL = 60                 # لا نكرر فحص بروكسي سليم خلال هذه المدة
+
+STATUS_NEW = "new"
+STATUS_ACTIVE = "active"
+STATUS_DISABLED = "disabled"
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_DIR)
 
-# ملفات الكاش المنفصلة
+# ملفات كاش البذر الأولي فقط (تُقرأ مرة واحدة إذا كان السجل فارغاً) وتُستخدم لترحيل الفهارس القديمة
 _RESIDENTIAL_CACHE_FILE = os.path.join(_DIR, "static_residential_proxies.json")
 _FREE_CACHE_FILE = os.path.join(_DIR, "webshare_free_proxies.json")
 _CACHE_FILE = os.path.join(_DIR, "webshare_proxies.json")
-_USER_BINDINGS_FILE = os.path.join(_DIR, "user_proxy_bindings.json")
 _DB_PATH = os.path.join(_ROOT, "database", "castles.db")
 
-# الذاكرة الحية لمجموعات البروكسيات
-_residential_proxies: List[Dict[str, Any]] = []
-_free_proxies: List[Dict[str, Any]] = []
-_proxies: List[Dict[str, Any]] = []  # توافق عكسي للباقة النشطة
-
-# قواميس الارتباطات لكل فئة: {"residential": {...}, "free": {...}}
-_user_bindings: Dict[str, Dict[str, str]] = {"residential": {}, "free": {}}
-_castle_bindings: Dict[str, Dict[str, str]] = {"residential": {}, "free": {}}
-
-_manager_lock = threading.Lock()
+_manager_lock = threading.RLock()
 _lock = _manager_lock
 _proxy_enabled: bool = True
 _cached_server_ip: Optional[str] = None
+_seeded: bool = False
 
+_eviction_listeners: List[Callable[[List[str], List[str], str], None]] = []
+_recent_ok_probe: Dict[str, float] = {}
+_inflight_reports: set = set()
+_monitor_started = False
+_monitor_stop = threading.Event()
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _db():
+    import core.database as db
+    return db
+
+
+# ════════════════════════════════════════════════════════════════════
+#  نمط الشبكة
+# ════════════════════════════════════════════════════════════════════
 
 def get_server_public_ip() -> str:
-    """استرجاع IP السيرفر الحقيقي العام وتخزينه في الذاكرة لتجنب أي تأخير."""
+    """IP السيرفر الحقيقي (مخزن في الذاكرة)."""
     global _cached_server_ip
     if _cached_server_ip:
         return _cached_server_ip
@@ -68,12 +95,7 @@ def get_server_public_ip() -> str:
 
 
 def get_network_mode() -> str:
-    """
-    استرجاع نمط الاتصال:
-      - 'residential': بروكسيات سكنية ثابتة مدفوعة (Static Residential - أساسي افتراضي)
-      - 'free': بروكسيات مجانية (Free Datacenter - احتياطي)
-      - 'direct': IP السيرفر المباشر
-    """
+    """'residential' | 'free' | 'direct'."""
     try:
         from core.database import get_system_setting
         val = get_system_setting("network_mode", default="residential")
@@ -87,34 +109,18 @@ def get_network_mode() -> str:
 
 
 def set_network_mode(mode: str) -> str:
-    """تحديد نمط الاتصال وحفظه في قاعدة البيانات وتحميل الباقة المطلوبة."""
+    """تحديد نمط الاتصال وحفظه."""
     global _proxy_enabled
     target = str(mode or "").strip().lower()
     if target not in ("direct", "free", "residential"):
-        if target == "socks5":
-            target = "residential"
-        else:
-            target = "residential"
-
+        target = "residential"
     try:
         from core.database import set_system_setting
         set_system_setting("network_mode", target)
     except Exception as e:
-        log.warning(f"[ProxyMgr] فشل حفظ نمط الشبكة في قاعدة البيانات: {e}")
-
+        log.warning(f"[ProxyMgr] فشل حفظ نمط الشبكة: {e}")
     _proxy_enabled = (target != "direct")
-
-    # إعادة تحميل الباقة النشطة فوراً
-    with _manager_lock:
-        _ensure_loaded(force=False)
-        _sync_active_proxies_legacy()
-
-    if target == "direct":
-        log.warning("[ProxyMgr] 🌐 تم تفعيل نمط الاتصال المباشر (Direct Server IP) — البروكسيات معطلة.")
-    elif target == "free":
-        log.info("[ProxyMgr] 🛡️ تم تفعيل نمط البروكسيات المجانية الاحتياطية (Free Datacenter).")
-    else:
-        log.info("[ProxyMgr] 🌟 تم تفعيل نمط البروكسيات السكنية المدفوعة المعتمدة (Static Residential).")
+    log.info(f"[ProxyMgr] نمط الشبكة: {target}")
     return target
 
 
@@ -130,127 +136,15 @@ def enable_proxy():
     set_network_mode("residential")
 
 
-def _fetch_from_api() -> List[Dict[str, Any]]:
-    """جلب قائمة البروكسيات السكنية من Webshare API."""
-    if not WEBSHARE_API_KEY:
-        log.warning("[ProxyMgr] لم يتم تعيين مفتاح Webshare API!")
-        return []
-
-    try:
-        req = urllib.request.Request(
-            WEBSHARE_API_URL,
-            headers={
-                "Authorization": f"Token {WEBSHARE_API_KEY}",
-                "User-Agent": "EmpireBot-ProxyManager/1.0"
-            }
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results = data.get("results", [])
-            log.info(f"[ProxyMgr] ✓ تم جلب {len(results)} بروكسي بنجاح من Webshare API")
-            return results
-    except Exception as e:
-        log.warning(f"[ProxyMgr] فشل الاتصال بـ Webshare API: {e}")
-        return []
-
-
-def _load_pool(pool_name: str) -> List[Dict[str, Any]]:
-    """قراءة البروكسيات المخزنة لفئة محددة ('residential' أو 'free')."""
-    if pool_name == "free":
-        targets = [_FREE_CACHE_FILE, _CACHE_FILE]
-    else:
-        targets = [_RESIDENTIAL_CACHE_FILE, _CACHE_FILE]
-
-    for target in targets:
-        if os.path.exists(target):
-            try:
-                with open(target, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    proxies = data.get("proxies", [])
-                    if proxies:
-                        return proxies
-            except Exception as e:
-                log.debug(f"[ProxyMgr] تعذرت قراءة الكاش ({target}): {e}")
-    return []
-
-
-def _save_pool(pool_name: str, proxies: List[Dict[str, Any]]):
-    """حفظ قائمة البروكسيات لفئة محددة في ملف الكاش المخصص لها."""
-    target = _FREE_CACHE_FILE if pool_name == "free" else _RESIDENTIAL_CACHE_FILE
-    try:
-        payload = {
-            "saved_at": time.time(),
-            "count": len(proxies),
-            "type": "free_datacenter" if pool_name == "free" else "static_residential",
-            "proxies": proxies
-        }
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        log.warning(f"[ProxyMgr] فشل حفظ كاش البروكسي ({pool_name}): {e}")
-
-
-def _load_bindings():
-    """تحميل ارتباطات القلاع والمستخدمين مع دعم العزل بين المدفوع والمجاني."""
-    global _user_bindings, _castle_bindings
-    target = _USER_BINDINGS_FILE
-    if not os.path.exists(target):
-        fallback = os.path.join(_ROOT, "user_proxy_bindings.json")
-        if os.path.exists(fallback):
-            target = fallback
-
-    if os.path.exists(target):
-        try:
-            with open(target, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if "residential" in data and isinstance(data["residential"], dict):
-                    _user_bindings["residential"] = data["residential"].get("users", {}) or {}
-                    _castle_bindings["residential"] = data["residential"].get("castles", {}) or {}
-                    _user_bindings["free"] = data.get("free", {}).get("users", {}) or {}
-                    _castle_bindings["free"] = data.get("free", {}).get("castles", {}) or {}
-                else:
-                    # ترحيل البيانات السابقة: وضعها في المجاني وتفريغ السكني لبدء توزيع نقي
-                    old_users = data.get("users", {}) or {}
-                    old_castles = data.get("castles", {}) or {}
-                    _user_bindings["free"] = dict(old_users)
-                    _castle_bindings["free"] = dict(old_castles)
-                    _user_bindings["residential"] = {}
-                    _castle_bindings["residential"] = {}
-        except Exception as e:
-            log.warning(f"[ProxyMgr] فشل قراءة ملف الارتباطات: {e}")
-
-
-def _save_bindings():
-    """حفظ ارتباطات القلاع والمستخدمين بشكل معزول وآمن."""
-    try:
-        mode = get_network_mode()
-        pool_key = "free" if mode == "free" else "residential"
-        payload = {
-            "residential": {
-                "users": _user_bindings.get("residential", {}),
-                "castles": _castle_bindings.get("residential", {}),
-            },
-            "free": {
-                "users": _user_bindings.get("free", {}),
-                "castles": _castle_bindings.get("free", {}),
-            },
-            # توافق عكسي للبرامج التي تقرأ المفاتيح العامة
-            "users": _user_bindings.get(pool_key, {}),
-            "castles": _castle_bindings.get(pool_key, {}),
-            "active_mode": mode,
-            "updated_at": time.time()
-        }
-        with open(_USER_BINDINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        log.warning(f"[ProxyMgr] فشل حفظ الارتباطات: {e}")
-
+# ════════════════════════════════════════════════════════════════════
+#  أدوات الهوية والتنسيق
+# ════════════════════════════════════════════════════════════════════
 
 def _format_proxy_url(item: Dict[str, Any]) -> Optional[str]:
     host = item.get("proxy_address", "")
     port = item.get("socks5_port") or item.get("port", 0)
     user = item.get("username", "")
-    pwd  = item.get("password", "")
+    pwd = item.get("password", "")
     if not host or not port:
         return None
     if user and pwd:
@@ -258,257 +152,533 @@ def _format_proxy_url(item: Dict[str, Any]) -> Optional[str]:
     return f"socks5://{host}:{port}"
 
 
-def _ensure_loaded(force: bool = False):
-    """التأكد من تحميل كلا الكاشين (السكني المدفوع والمجاني الاحتياطي)."""
-    global _residential_proxies, _free_proxies
-
-    # 1. تحميل البروكسيات السكنية المدفوعة
-    if force or not _residential_proxies:
-        cached_res = _load_pool("residential")
-        if cached_res and not force:
-            _residential_proxies = cached_res
-        else:
-            api_res = _fetch_from_api()
-            if api_res:
-                _residential_proxies = api_res
-                _save_pool("residential", api_res)
-            elif cached_res:
-                _residential_proxies = cached_res
-
-    # 2. تحميل البروكسيات المجانية الاحتياطية
-    if force or not _free_proxies:
-        _free_proxies = _load_pool("free")
+def get_proxy_key_from_url(proxy_url: Optional[str]) -> str:
+    """host:port من رابط socks5."""
+    if not proxy_url:
+        return ""
+    s = str(proxy_url).split("://", 1)[-1]
+    s = s.split("@")[-1]
+    return s.strip().strip("/")
 
 
-def get_active_proxies() -> List[Dict[str, Any]]:
-    """استرجاع قائمة البروكسيات النشطة بحسب النمط المختار مع العودة للبديل إن لزم."""
-    _ensure_loaded()
-    mode = get_network_mode()
-    if mode == "free":
-        if _free_proxies:
-            return _free_proxies
-        return _residential_proxies
-    else:  # residential (الأساسي)
-        if _residential_proxies:
-            return _residential_proxies
-        return _free_proxies
-
-
-def _sync_active_proxies_legacy():
-    """مزامنة القائمة العامة _proxies للتوافق مع أي استدعاءات قديمة."""
-    global _proxies
-    _proxies = get_active_proxies()
-
-
-def _resolve_user_id_for_email(email: str) -> Optional[str]:
-    clean_email = (email or "").strip().lower()
-    if not clean_email or not os.path.exists(_DB_PATH):
+def _record_from_item(item: Dict[str, Any], pool: str, status: str) -> Optional[Dict[str, Any]]:
+    url = _format_proxy_url(item)
+    if not url:
         return None
+    host = item.get("proxy_address", "")
+    port = int(item.get("socks5_port") or item.get("port") or 0)
+    return {
+        "proxy_key": f"{host}:{port}",
+        "pool": pool,
+        "url": url,
+        "host": host,
+        "port": port,
+        "country": item.get("country_code", "") or "",
+        "city": item.get("city_name", "") or "",
+        "asn": item.get("asn_name", "") or "",
+        "status": status,
+    }
 
+
+def _load_pool(pool_name: str) -> List[Dict[str, Any]]:
+    """قراءة كاش ملف لفئة (للبذر الأولي وترحيل الفهارس القديمة فقط)."""
+    targets = [_FREE_CACHE_FILE, _CACHE_FILE] if pool_name == "free" else [_RESIDENTIAL_CACHE_FILE, _CACHE_FILE]
+    for target in targets:
+        if os.path.exists(target):
+            try:
+                with open(target, "r", encoding="utf-8") as f:
+                    proxies = json.load(f).get("proxies", [])
+                    if proxies:
+                        return proxies
+            except Exception as e:
+                log.debug(f"[ProxyMgr] تعذرت قراءة الكاش ({target}): {e}")
+    return []
+
+
+def _save_residential_cache(proxies: List[Dict[str, Any]]):
     try:
-        conn = sqlite3.connect(_DB_PATH, timeout=3.0)
-        cur = conn.cursor()
-        cur.execute("SELECT user_id FROM castle_states WHERE lower(email) = ? LIMIT 1", (clean_email,))
-        row = cur.fetchone()
-        conn.close()
-        if row and row[0]:
-            return str(row[0]).strip()
-    except Exception:
-        pass
-    return None
+        with open(_RESIDENTIAL_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"saved_at": time.time(), "count": len(proxies),
+                       "type": "static_residential", "proxies": proxies}, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log.warning(f"[ProxyMgr] فشل حفظ كاش البروكسي: {e}")
 
+
+def _fetch_from_api() -> List[Dict[str, Any]]:
+    """جلب القائمة من مزود Webshare. قائمة فارغة عند أي فشل."""
+    if not WEBSHARE_API_KEY:
+        return []
+    try:
+        req = urllib.request.Request(
+            WEBSHARE_API_URL,
+            headers={"Authorization": f"Token {WEBSHARE_API_KEY}", "User-Agent": "EmpireBot-ProxyManager/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            results = json.loads(resp.read().decode("utf-8")).get("results", [])
+            log.info(f"[ProxyMgr] ✓ جلب {len(results)} بروكسي من المزود")
+            return results
+    except Exception as e:
+        log.warning(f"[ProxyMgr] فشل الاتصال بالمزود: {e}")
+        return []
+
+
+def _ensure_registry():
+    """بذر السجل مرة واحدة من الكاش القديم إن كان فارغاً (بدون تغيير أي توزيع)."""
+    global _seeded
+    if _seeded:
+        return
+    with _manager_lock:
+        if _seeded:
+            return
+        db = _db()
+        if not db.proxy_registry_all():
+            for pool in ("residential", "free"):
+                for item in _load_pool(pool):
+                    rec = _record_from_item(item, pool, STATUS_ACTIVE)
+                    if rec:
+                        db.proxy_registry_insert_if_missing(rec)
+            if not db.proxy_registry_all():
+                api = _fetch_from_api()
+                for item in api:
+                    rec = _record_from_item(item, "residential", STATUS_ACTIVE)
+                    if rec:
+                        db.proxy_registry_insert_if_missing(rec)
+                if api:
+                    _save_residential_cache(api)
+        _seeded = True
+
+
+def _registry_map() -> Dict[str, Dict[str, Any]]:
+    _ensure_registry()
+    return {r["proxy_key"]: r for r in _db().proxy_registry_all()}
+
+
+def _candidates(recs: Dict[str, Dict[str, Any]], mode: str) -> Tuple[List[Dict[str, Any]], str, bool]:
+    """(المرشحون النشطون، الفئة المفضلة، هل في الفئة المفضلة بروكسي نشط)."""
+    pref = "free" if mode == "free" else "residential"
+    active = [r for r in recs.values() if r["status"] == STATUS_ACTIVE]
+    in_pref = [r for r in active if r["pool"] == pref]
+    return (in_pref or active), pref, bool(in_pref)
+
+
+def _legacy_key_for_index(idx: int, mode: str) -> str:
+    """ترحيل proxy_index القديم إلى مفتاح ثابت بنفس ترتيب القائمة القديمة."""
+    pref = "free" if mode == "free" else "residential"
+    items = _load_pool(pref) or _load_pool("residential" if pref == "free" else "free")
+    if not items or idx < 0:
+        return ""
+    rec = _record_from_item(items[idx % len(items)], pref, STATUS_ACTIVE)
+    return rec["proxy_key"] if rec else ""
+
+
+# ════════════════════════════════════════════════════════════════════
+#  التخصيص للقلاع (يُحسم عند إنشاء الاتصال فقط = الدورة القادمة)
+# ════════════════════════════════════════════════════════════════════
 
 def get_proxy_for_account(account_key: str, user_id: Optional[str] = None) -> Optional[str]:
     """
-    تخصيص بروكسي دائم ومستقر يعتمد فهرس البروكسي (proxy_index) المسجل في قاعدة البيانات،
-    مع توزيع مستقل لكل قلعة جديدة على البروكسي الأقل حمولة دون تجميع قلاع المستخدم الواحد في IP واحد.
+    رابط البروكسي الصالح للقلعة. يحافظ على الربط الحالي إن كان نشطاً،
+    وإلا يوزّع على الأقل حمولة بين النشطة. None = لا يوجد بروكسي صالح (لا اتصال مباشر).
     """
     if not is_proxy_enabled():
         return None
-
-    clean_email = (account_key or "").strip().lower()
-    if not clean_email:
+    email = (account_key or "").strip().lower()
+    if not email:
         return None
 
     with _manager_lock:
-        active_proxies = get_active_proxies()
-        if not active_proxies:
-            log.error("[ProxyMgr] 🛑 لا توجد أي بروكسيات متاحة في الباقة النشطة!")
-            return None
-
-        total_proxies = len(active_proxies)
-        _load_bindings()
+        db = _db()
+        recs = _registry_map()
         mode = get_network_mode()
-        pool_key = "free" if mode == "free" else "residential"
-
-        c_bindings = _castle_bindings.setdefault(pool_key, {})
-
-        # ── 1. فحص قاعدة البيانات: هل القلعة تمتلك proxy_index محفوظ مسبقاً؟ ──
-        db_proxy_idx: Optional[int] = None
-        try:
-            from core.database import get_castle_proxy_index
-            db_proxy_idx = get_castle_proxy_index(clean_email)
-        except Exception as e:
-            log.debug(f"[ProxyMgr] تعذرت قراءة proxy_index من قاعدة البيانات: {e}")
-
-        if db_proxy_idx is not None and db_proxy_idx >= 0:
-            safe_idx = db_proxy_idx % total_proxies
-            selected_url = _format_proxy_url(active_proxies[safe_idx])
-            if selected_url:
-                c_bindings[clean_email] = selected_url
-                return selected_url
-
-        # ── 2. التوافق العكسي: فحص الارتباط المسجل مسبقاً في ملف الـ JSON إن وجد وترقيته لقاعدة البيانات ──
-        proxy_urls = [_format_proxy_url(p) for p in active_proxies]
-        valid_urls = {u for u in proxy_urls if u}
-
-        if clean_email in c_bindings and c_bindings[clean_email] in valid_urls:
-            bound_url = c_bindings[clean_email]
-            try:
-                matched_idx = proxy_urls.index(bound_url)
-                from core.database import set_castle_proxy_index
-                set_castle_proxy_index(clean_email, matched_idx)
-            except Exception:
-                pass
-            return bound_url
-
-        # ── 3. تخصيص جديد ذكي: اختيار الفهرس الأقل حمولة وحفظه نهائياً للقلعة في قاعدة البيانات ──
-        counts: Dict[int, int] = {i: 0 for i in range(total_proxies)}
-        try:
-            from core.database import get_all_castle_proxy_counts
-            counts = get_all_castle_proxy_counts(total_proxies)
-        except Exception:
-            for bound_url in c_bindings.values():
-                for i, u in enumerate(proxy_urls):
-                    if u == bound_url:
-                        counts[i] = counts.get(i, 0) + 1
-
-        least_loaded_idx = min(range(total_proxies), key=lambda i: counts.get(i, 0))
-        selected_url = _format_proxy_url(active_proxies[least_loaded_idx])
-        if not selected_url:
+        cands, pref, has_pref = _candidates(recs, mode)
+        if not cands:
+            log.error("[ProxyMgr] 🛑 لا يوجد أي بروكسي نشط — لن يتم الاتصال المباشر")
             return None
 
-        try:
-            from core.database import set_castle_proxy_index
-            set_castle_proxy_index(clean_email, least_loaded_idx)
-        except Exception as e:
-            log.warning(f"[ProxyMgr] تعذر حفظ proxy_index للقلعة ({clean_email}): {e}")
+        cur_key = db.get_castle_proxy_key(email)
+        if not cur_key:
+            try:
+                idx = db.get_castle_proxy_index(email)
+                if idx is not None and idx >= 0:
+                    cur_key = _legacy_key_for_index(idx, mode)
+                    if cur_key:
+                        db.set_castle_proxy_key(email, cur_key)
+            except Exception:
+                cur_key = ""
 
-        c_bindings[clean_email] = selected_url
+        cur = recs.get(cur_key) if cur_key else None
+        if cur and cur["status"] == STATUS_ACTIVE and (cur["pool"] == pref or not has_pref):
+            return cur["url"]
 
-        _save_bindings()
-        new_count = counts.get(least_loaded_idx, 0) + 1
-        log.info(f"[ProxyMgr] ⚖️ [توزيع DB] ربط القلعة {clean_email} بالبروكسي رقم [{least_loaded_idx}] (الحمولة: {new_count} قلعة).")
-        return selected_url
+        counts = db.get_castle_proxy_key_counts()
+        order = {r["proxy_key"]: i for i, r in enumerate(recs.values())}
+        pick = min(cands, key=lambda r: (counts.get(r["proxy_key"], 0), order.get(r["proxy_key"], 0)))
+        db.set_castle_proxy_key(email, pick["proxy_key"])
+        log.info(f"[ProxyMgr] ⚖️ ربط {email} بالبروكسي {pick['proxy_key']} (حمولته: {counts.get(pick['proxy_key'], 0) + 1})")
+        return pick["url"]
 
 
 def get_proxy_ip_for_email(email: str) -> str:
-    """استرجاع عنوان الـ IP المخصص للقلعة في الباقة النشطة (أو IP السيرفر إذا كان النمط مباشر)."""
+    """IP البروكسي المربوط بالقلعة (أو IP السيرفر في النمط المباشر)."""
     if not is_proxy_enabled():
         return get_server_public_ip()
-    clean_email = (email or "").strip().lower()
-    if not clean_email:
+    clean = (email or "").strip().lower()
+    if not clean:
         return ""
-    with _manager_lock:
-        # فحص قاعدة البيانات أولاً
+    db = _db()
+    key = db.get_castle_proxy_key(clean)
+    if not key:
         try:
-            from core.database import get_castle_proxy_index
-            db_idx = get_castle_proxy_index(clean_email)
-            if db_idx is not None and db_idx >= 0:
-                active = get_active_proxies()
-                if active:
-                    p = active[db_idx % len(active)]
-                    ip = p.get("proxy_address", "")
-                    if ip:
-                        return ip
+            idx = db.get_castle_proxy_index(clean)
+            if idx is not None and idx >= 0:
+                key = _legacy_key_for_index(idx, get_network_mode())
         except Exception:
-            pass
-
-        _load_bindings()
-        mode = get_network_mode()
-        pool_key = "free" if mode == "free" else "residential"
-        url = _castle_bindings.get(pool_key, {}).get(clean_email, "")
-        if not url:
-            other_key = "residential" if pool_key == "free" else "free"
-            url = _castle_bindings.get(other_key, {}).get(clean_email, "")
-        if not url:
-            return ""
-        try:
-            return url.split("@")[-1].split(":")[0]
-        except Exception:
-            return ""
-
-
-def remove_castle_proxy(email: str) -> bool:
-    """إزالة ارتباط البروكسي للقلعة المحذوفة من كلا الباقتين وقاعدة البيانات."""
-    clean_email = (email or "").strip().lower()
-    if not clean_email:
-        return False
-    with _manager_lock:
-        try:
-            from core.database import set_castle_proxy_index
-            set_castle_proxy_index(clean_email, -1)
-        except Exception:
-            pass
-        _load_bindings()
-        changed = False
-        for pool in ("residential", "free"):
-            if clean_email in _castle_bindings.get(pool, {}):
-                del _castle_bindings[pool][clean_email]
-                changed = True
-        if changed:
-            _save_bindings()
-            log.info(f"[ProxyMgr] 🗑️ تم حذف ارتباط البروكسي للقلعة: {clean_email}")
-            return True
-    return False
-
-
-def set_castle_proxy(email: str, proxy_url: str) -> None:
-    """ربط قلعة ببروكسي محدد في الباقة النشطة وتحديث الارتباطات."""
-    clean_email = (email or "").strip().lower()
-    with _manager_lock:
-        _load_bindings()
-        mode = get_network_mode()
-        pool_key = "free" if mode == "free" else "residential"
-        _castle_bindings.setdefault(pool_key, {})[clean_email] = proxy_url
-        _save_bindings()
+            key = ""
+    return key.split(":")[0] if key else ""
 
 
 def get_castle_proxy(email: str) -> Optional[str]:
-    """استرجاع رابط البروكسي المرتبط بالقلعة في الباقة النشطة."""
-    clean_email = (email or "").strip().lower()
-    with _manager_lock:
-        _load_bindings()
-        mode = get_network_mode()
-        pool_key = "free" if mode == "free" else "residential"
-        return _castle_bindings.get(pool_key, {}).get(clean_email)
+    clean = (email or "").strip().lower()
+    key = _db().get_castle_proxy_key(clean)
+    rec = _registry_map().get(key) if key else None
+    return rec["url"] if rec else None
+
+
+def set_castle_proxy(email: str, proxy_url: str) -> None:
+    clean = (email or "").strip().lower()
+    key = get_proxy_key_from_url(proxy_url)
+    if clean and key:
+        _db().set_castle_proxy_key(clean, key)
+
+
+def remove_castle_proxy(email: str) -> bool:
+    clean = (email or "").strip().lower()
+    if not clean:
+        return False
+    db = _db()
+    had = bool(db.get_castle_proxy_key(clean))
+    db.set_castle_proxy_key(clean, "")
+    try:
+        db.set_castle_proxy_index(clean, -1)
+    except Exception:
+        pass
+    return had
 
 
 def remove_user_proxy_bindings(user_id: str, castle_emails: Optional[List[str]] = None) -> None:
-    """إزالة ارتباطات البروكسي لمستخدم وجميع قلاعه المحذوفة من كلا الباقتين."""
-    clean_uid = (user_id or "").strip()
-    with _manager_lock:
-        _load_bindings()
-        changed = False
-        for pool in ("residential", "free"):
-            u_b = _user_bindings.get(pool, {})
-            c_b = _castle_bindings.get(pool, {})
-            if clean_uid and clean_uid in u_b:
-                del u_b[clean_uid]
-                changed = True
-            if castle_emails:
-                for em in castle_emails:
-                    clean_em = (em or "").strip().lower()
-                    if clean_em in c_b:
-                        del c_b[clean_em]
-                        changed = True
-        if changed:
-            _save_bindings()
-            log.info(f"[ProxyMgr] 🗑️ تم حذف ارتباطات البروكسي للمستخدم {clean_uid}")
+    for em in (castle_emails or []):
+        remove_castle_proxy(em)
 
+
+# ════════════════════════════════════════════════════════════════════
+#  الفحص (3000ms) والتصنيف
+# ════════════════════════════════════════════════════════════════════
+
+def probe_proxy(proxy_url: str, timeout: float = PING_LIMIT_MS / 1000.0) -> Tuple[bool, int, str]:
+    """(نجح، ping_ms، رسالة). الفشل أو بلوغ 3000ms = غير صالح."""
+    if not proxy_url:
+        return False, -1, "عنوان البروكسي فارغ"
+    t0 = time.perf_counter()
+    try:
+        from python_socks.sync import Proxy
+        px = Proxy.from_url(proxy_url)
+        sock = px.connect(dest_host=PROBE_DEST[0], dest_port=PROBE_DEST[1], timeout=timeout)
+        try:
+            sock.close()
+        except Exception:
+            pass
+    except Exception as e:
+        ms = int((time.perf_counter() - t0) * 1000)
+        return False, ms, f"{type(e).__name__}: {e}"
+    ms = int((time.perf_counter() - t0) * 1000)
+    if ms >= PING_LIMIT_MS:
+        return False, ms, f"بطيء ({ms}ms ≥ {PING_LIMIT_MS}ms)"
+    return True, ms, "متصل"
+
+
+def _control_connect_ok(timeout: float = 3.0) -> bool:
+    """اتصال مباشر بسيرفر الدخول: للتأكد أن شبكة السيرفر نفسه سليمة."""
+    try:
+        s = socket.create_connection(PROBE_DEST, timeout=timeout)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+_NOT_PROXY_TOKENS = ("كلمة المرور", "كلمة السر", "sealed", "502 ", "password", "be sealed", "حظر", "البريد الإلكتروني غير")
+_EXPLICIT_TOKENS = (
+    "could not connect to proxy", "proxy connection timed out", "proxyerror", "proxyconnectionerror",
+    "proxytimeouterror", "general socks server failure", "socks5 error", "socks error",
+)
+_AMBIGUOUS_TOKENS = (
+    "timed out", "timeout", "connection reset", "reset by peer", "connection aborted", "handshake",
+    "sockshttps", "max retries exceeded", "connection_lost", "remote end closed", "انتهت مهلة", "انقطاع الاتصال",
+)
+
+
+def classify_proxy_error(error_text: str) -> str:
+    """'explicit' خطأ بروكسي صريح | 'ambiguous' يحتاج فحصاً | 'none' ليس من البروكسي."""
+    low = str(error_text or "").lower()
+    if not low:
+        return "none"
+    if any(t in low for t in _NOT_PROXY_TOKENS):
+        return "none"
+    if any(t in low for t in _EXPLICIT_TOKENS):
+        return "explicit"
+    if any(t in low for t in _AMBIGUOUS_TOKENS):
+        return "ambiguous"
+    return "none"
+
+
+# ════════════════════════════════════════════════════════════════════
+#  التعطيل النهائي والإخلاء
+# ════════════════════════════════════════════════════════════════════
+
+def register_eviction_listener(fn: Callable[[List[str], List[str], str], None]) -> None:
+    """fn(proxy_keys, castle_emails, reason) — تُستدعى بعد كل إخلاء لإيقاف القلاع الشغالة عليه."""
+    if fn not in _eviction_listeners:
+        _eviction_listeners.append(fn)
+
+
+def disable_proxies(keys: List[str], reason: str, ping_ms: Optional[int] = None) -> Dict[str, Any]:
+    """تعطيل نهائي + فك ربط قلاعه + إشعار القلاع الشغالة (تنتظر دورتها القادمة)."""
+    clean = [str(k).strip() for k in (keys or []) if str(k).strip()]
+    changed: List[str] = []
+    emails: List[str] = []
+    with _manager_lock:
+        db = _db()
+        recs = _registry_map()
+        for k in clean:
+            rec = recs.get(k)
+            if not rec or rec["status"] == STATUS_DISABLED:
+                continue
+            fields: Dict[str, Any] = {
+                "status": STATUS_DISABLED, "disabled_reason": reason, "disabled_at": _now_iso(),
+                "fail_count": int(rec.get("fail_count") or 0) + 1, "last_check_at": _now_iso(),
+            }
+            if ping_ms is not None:
+                fields["last_ping_ms"] = int(ping_ms)
+            db.proxy_registry_update(k, **fields)
+            changed.append(k)
+        if changed:
+            emails = db.clear_castles_proxy_key(changed)
+            log.warning(f"[ProxyMgr] 🚫 تعطيل نهائي: {changed} — السبب: {reason} — قلاع محررة: {len(emails)}")
+    if changed:
+        for fn in list(_eviction_listeners):
+            try:
+                fn(changed, emails, reason)
+            except Exception as e:
+                log.debug(f"[ProxyMgr] مستمع الإخلاء: {e}")
+    return {"disabled": changed, "released_castles": len(emails), "released_emails": emails}
+
+
+def _apply_probe_result(key: str, ok: bool, ms: int, msg: str) -> bool:
+    """يسجل نتيجة فحص: نجاح ➜ active (دون إحياء معطّل)، فشل ➜ disabled."""
+    if ok:
+        with _manager_lock:
+            db = _db()
+            rec = _registry_map().get(key)
+            if not rec or rec["status"] == STATUS_DISABLED:
+                return False
+            db.proxy_registry_update(key, status=STATUS_ACTIVE, last_ping_ms=ms, last_check_at=_now_iso(), disabled_reason="")
+            _recent_ok_probe[key] = time.time()
+        return True
+    disable_proxies([key], reason=msg, ping_ms=ms)
+    return False
+
+
+def enable_proxies(keys: List[str]) -> Dict[str, Any]:
+    """إعادة بروكسي معطّل (قرار المشرف فقط): يُفحص فوراً؛ ينجح ➜ active وإلا يبقى معطّلاً."""
+    results: Dict[str, Any] = {}
+    with _manager_lock:
+        db = _db()
+        recs = _registry_map()
+        targets = [(k, recs[k]) for k in (str(x).strip() for x in keys or []) if k in recs]
+        for k, rec in targets:
+            db.proxy_registry_update(k, status=STATUS_NEW, disabled_reason="", disabled_at=None, fail_count=0)
+    for k, rec in targets:
+        ok, ms, msg = probe_proxy(rec["url"])
+        if ok:
+            _apply_probe_result(k, True, ms, msg)
+        else:
+            _db().proxy_registry_update(
+                k, status=STATUS_DISABLED, disabled_reason=f"فشل الفحص عند الإعادة: {msg}",
+                disabled_at=_now_iso(), last_ping_ms=ms, last_check_at=_now_iso(),
+            )
+        results[k] = {"ok": ok, "ping": ms, "msg": msg}
+    return {"results": results, "enabled": [k for k, v in results.items() if v["ok"]]}
+
+
+def report_proxy_failure(proxy_url: Optional[str], error_text: str, source: str = "") -> bool:
+    """
+    إبلاغ عن خطأ في قلعة: صريح ➜ إخلاء فوري؛ غامض ➜ فحص سريع (≤3s) ثم إخلاء إن فشل.
+    يعمل في خيط مستقل ولا يحجب البوت. يعيد True إن بدأت المعالجة.
+    """
+    key = get_proxy_key_from_url(proxy_url)
+    kind = classify_proxy_error(error_text)
+    if not key or kind == "none":
+        return False
+    if kind == "ambiguous" and (time.time() - _recent_ok_probe.get(key, 0)) < RECENT_OK_PROBE_TTL:
+        return False
+    with _manager_lock:
+        if key in _inflight_reports:
+            return False
+        _inflight_reports.add(key)
+
+    def _handle():
+        try:
+            rec = _registry_map().get(key)
+            if not rec or rec["status"] == STATUS_DISABLED:
+                return
+            short = str(error_text)[:160]
+            if kind == "explicit":
+                if not _control_connect_ok():
+                    log.warning(f"[ProxyMgr] ⚠️ تعذر الوصول المباشر لسيرفر الدخول — تجاهل إخلاء {key} لتجنب تعطيل خاطئ")
+                    return
+                disable_proxies([key], reason=f"خطأ بروكسي من قلعة {source or '—'}: {short}")
+                return
+            ok, ms, msg = probe_proxy(rec["url"])
+            if ok:
+                _apply_probe_result(key, True, ms, msg)
+                log.info(f"[ProxyMgr] ✓ الفحص الفوري سليم ({ms}ms) — العطل ليس من البروكسي {key}")
+            else:
+                if not _control_connect_ok():
+                    log.warning(f"[ProxyMgr] ⚠️ تعذر الوصول المباشر لسيرفر الدخول — تجاهل إخلاء {key} لتجنب تعطيل خاطئ")
+                    return
+                disable_proxies([key], reason=f"فشل الفحص بعد خطأ قلعة {source or '—'}: {msg}", ping_ms=ms)
+        except Exception as e:
+            log.debug(f"[ProxyMgr] معالجة إبلاغ البروكسي: {e}")
+        finally:
+            with _manager_lock:
+                _inflight_reports.discard(key)
+
+    threading.Thread(target=_handle, daemon=True, name=f"proxy-report-{key}").start()
+    return True
+
+
+# ════════════════════════════════════════════════════════════════════
+#  الفحص الدوري ومزامنة المزود
+# ════════════════════════════════════════════════════════════════════
+
+def _check_keys(keys: List[str]) -> Dict[str, Any]:
+    """فحص مجموعة بروكسيات بتوازٍ محدود. نجاح ➜ active، فشل ➜ disabled."""
+    recs = _registry_map()
+    targets = [recs[k] for k in keys if k in recs and recs[k]["status"] in (STATUS_ACTIVE, STATUS_NEW)]
+    if not targets:
+        return {"tested": 0, "failed": [], "systemic": False}
+    control_ok = _control_connect_ok()
+    with ThreadPoolExecutor(max_workers=CHECK_WORKERS) as ex:
+        probes = list(ex.map(lambda r: (r, probe_proxy(r["url"])), targets))
+    failed = [(r, res) for r, res in probes if not res[0]]
+    systemic = (not control_ok) or (len(targets) >= SYSTEMIC_MIN_TESTED and len(failed) / len(targets) >= SYSTEMIC_FAIL_RATIO)
+
+    db = _db()
+    if systemic:
+        for r, (ok, ms, msg) in probes:
+            db.proxy_registry_update(r["proxy_key"], last_ping_ms=ms, last_check_at=_now_iso())
+        log.warning(f"[ProxyMgr] ⚠️ عطل نظامي محتمل (تحكم={control_ok}، فشل {len(failed)}/{len(targets)}) — لم يُعطَّل أي بروكسي")
+        return {"tested": len(targets), "failed": [r["proxy_key"] for r, _ in failed], "systemic": True, "disabled": []}
+
+    disabled: List[str] = []
+    for r, (ok, ms, msg) in probes:
+        if not _apply_probe_result(r["proxy_key"], ok, ms, msg):
+            disabled.append(r["proxy_key"])
+    return {"tested": len(targets), "failed": disabled, "systemic": False, "disabled": disabled}
+
+
+def sync_from_provider() -> Dict[str, Any]:
+    """مزامنة المزود: الجديد ➜ new ثم يُفحص، والمحذوف من المزود ➜ معطّل. لا شيء عند فشل الـ API."""
+    api = _fetch_from_api()
+    if not api:
+        return {"ok": False, "reason": "تعذر جلب قائمة المزود", "added": [], "removed": []}
+    db = _db()
+    _ensure_registry()
+    added: List[str] = []
+    seen: set = set()
+    with _manager_lock:
+        existing = {r["proxy_key"]: r for r in db.proxy_registry_all()}
+        for item in api:
+            rec = _record_from_item(item, "residential", STATUS_NEW)
+            if not rec:
+                continue
+            seen.add(rec["proxy_key"])
+            if rec["proxy_key"] in existing:
+                db.proxy_registry_update(rec["proxy_key"], url=rec["url"], last_seen_at=_now_iso(),
+                                         country=rec["country"], city=rec["city"], asn=rec["asn"])
+            elif db.proxy_registry_insert_if_missing(rec):
+                added.append(rec["proxy_key"])
+        _save_residential_cache(api)
+
+    removed: List[str] = []
+    if len(api) < WEBSHARE_PAGE_SIZE:  # صفحة ممتلئة = قائمة مبتورة، لا نحذف بناءً عليها
+        stale = [k for k, r in existing.items()
+                 if r["pool"] == "residential" and r["status"] != STATUS_DISABLED and k not in seen]
+        if stale:
+            removed = disable_proxies(stale, reason="حُذف من المزود")["disabled"]
+    if added:
+        _check_keys(added)
+    return {"ok": True, "added": added, "removed": removed, "provider_count": len(api)}
+
+
+def run_health_check(trigger: str = "scheduled") -> Dict[str, Any]:
+    """فحص كل البروكسيات (نشط/جديد) وتعطيل ما بلغ 3000ms أو فشل، مع حاجز العطل النظامي."""
+    _ensure_registry()
+    keys = [r["proxy_key"] for r in _db().proxy_registry_all() if r["status"] in (STATUS_ACTIVE, STATUS_NEW)]
+    res = _check_keys(keys)
+    summary = {
+        "at": _now_iso(), "trigger": trigger, "tested": res.get("tested", 0),
+        "disabled": len(res.get("disabled", [])), "systemic": bool(res.get("systemic")),
+    }
+    try:
+        _db().set_system_setting("proxy_last_check", json.dumps(summary, ensure_ascii=False))
+    except Exception:
+        pass
+    return {**res, "summary": summary}
+
+
+def run_maintenance_cycle(trigger: str = "scheduled") -> Dict[str, Any]:
+    """مزامنة المزود ثم الفحص الشامل."""
+    sync = sync_from_provider()
+    check = run_health_check(trigger)
+    return {"sync": sync, "check": check}
+
+
+def _monitor_loop():
+    if _monitor_stop.wait(MONITOR_STARTUP_DELAY_SEC):
+        return
+    while not _monitor_stop.is_set():
+        try:
+            if is_proxy_enabled():
+                run_maintenance_cycle("scheduled")
+        except Exception as e:
+            log.warning(f"[ProxyMgr] خطأ في دورة الصيانة: {e}")
+        if _monitor_stop.wait(CHECK_INTERVAL_SEC):
+            return
+
+
+def start_proxy_monitor() -> None:
+    """تشغيل خيط الفحص الدوري (مرة واحدة لكل عملية)."""
+    global _monitor_started
+    with _manager_lock:
+        if _monitor_started:
+            return
+        _monitor_started = True
+    threading.Thread(target=_monitor_loop, daemon=True, name="proxy-monitor").start()
+    log.info(f"[ProxyMgr] ⏱️ تشغيل مراقب البروكسيات (كل {CHECK_INTERVAL_SEC // 60} دقيقة)")
+
+
+def reload_proxies() -> int:
+    """مزامنة المزود الآن وإرجاع عدد النشطة."""
+    sync_from_provider()
+    return sum(1 for r in _registry_map().values() if r["status"] == STATUS_ACTIVE)
+
+
+# ════════════════════════════════════════════════════════════════════
+#  فك الربط (يدوي من المشرف) والملخصات
+# ════════════════════════════════════════════════════════════════════
 
 def _resolve_db_path() -> str:
-    """استرجاع مسار قاعدة البيانات الفعلي مع دعم CASTLES_DB_PATH والاحتياطي _DB_PATH."""
     try:
         from core.database import get_db_path
         return get_db_path()
@@ -517,276 +687,154 @@ def _resolve_db_path() -> str:
 
 
 def unbind_all_castles() -> Dict[str, Any]:
-    """فك ارتباط جميع القلاع ببروكسياتها في قاعدة البيانات وكلا الباقتين (السكنية والمجانية) دون قطع الاتصالات الحية."""
-    with _manager_lock:
-        _load_bindings()
-        unique_bound = set()
-        for pool in ("residential", "free"):
-            unique_bound.update(
-                (em or "").strip().lower()
-                for em in _castle_bindings.get(pool, {}).keys()
-                if em
-            )
-
-        db_path = _resolve_db_path()
-        try:
-            if os.path.exists(db_path):
-                conn = sqlite3.connect(db_path, timeout=2.0)
-                rows = conn.execute("SELECT lower(email) FROM castle_states WHERE proxy_index >= 0").fetchall()
-                for (em_row,) in rows:
-                    if em_row:
-                        unique_bound.add(em_row.strip().lower())
-                conn.close()
-        except Exception:
-            pass
-
-        db_reset_count = 0
-        try:
-            from core.database import reset_all_castles_proxy_index
-            db_reset_count = reset_all_castles_proxy_index()
-        except Exception as e:
-            log.warning(f"[ProxyMgr] تعذر تصفير proxy_index في قاعدة البيانات: {e}")
-
-        for pool in ("residential", "free"):
-            _user_bindings[pool] = {}
-            _castle_bindings[pool] = {}
-        _save_bindings()
-
-        count = max(len(unique_bound), db_reset_count)
-        log.info(f"[ProxyMgr] 🔓 تم فك ارتباط جميع القلاع ({count} قلعة) من البروكسيات لإعادة التوزيع التلقائي.")
-        return {"unbound_castles": count, "db_reset_count": db_reset_count}
+    """فك ربط كل القلاع لإعادة توزيعها عند الاتصال التالي."""
+    n = _db().reset_all_castles_proxy_index()
+    log.info(f"[ProxyMgr] 🔓 فك ربط {n} قلعة")
+    return {"unbound_castles": n, "db_reset_count": n}
 
 
 def unbind_user_castles(user_id: str) -> Dict[str, Any]:
-    """فك ارتباط قلاع مستخدم معين ببروكسياتها في قاعدة البيانات وكلا الباقتين (السكنية والمجانية)."""
     clean_uid = (user_id or "").strip()
     if not clean_uid:
         return {"user_id": "", "unbound_castles": 0, "total_user_castles": 0}
-
-    with _manager_lock:
-        _load_bindings()
-        db_reset_count = 0
-        all_castle_emails: List[str] = []
-        db_bound_emails: List[str] = []
-        try:
-            from core.database import reset_user_castles_proxy_index
-            db_reset_count, all_castle_emails, db_bound_emails = reset_user_castles_proxy_index(clean_uid)
-        except Exception as e:
-            log.warning(f"[ProxyMgr] تعذر تصفير قلاع المستخدم ({clean_uid}) في قاعدة البيانات: {e}")
-
-        bound_set = {em.strip().lower() for em in db_bound_emails if em}
-        all_set = {em.strip().lower() for em in all_castle_emails if em}
-
-        changed = False
-        for pool in ("residential", "free"):
-            u_b = _user_bindings.get(pool, {})
-            c_b = _castle_bindings.get(pool, {})
-            if clean_uid in u_b:
-                del u_b[clean_uid]
-                changed = True
-            for em in all_set:
-                if em in c_b:
-                    del c_b[em]
-                    bound_set.add(em)
-                    changed = True
-
-        if changed:
-            _save_bindings()
-
-        unbound_count = max(len(bound_set), db_reset_count)
-        log.info(f"[ProxyMgr] 🔓 تم فك ارتباط قلاع المستخدم {clean_uid} ({unbound_count} قلعة).")
-        return {
-            "user_id": clean_uid,
-            "unbound_castles": unbound_count,
-            "total_user_castles": len(all_set),
-        }
+    n, all_emails, bound = _db().reset_user_castles_proxy_index(clean_uid)
+    return {"user_id": clean_uid, "unbound_castles": max(n, len(bound)), "total_user_castles": len(all_emails)}
 
 
 def get_bound_users_summary() -> List[Dict[str, Any]]:
-    """استرجاع المستخدمين الذين لديهم قلاع مربوطة حالياً فقط (بما فيهم حسابات الإدارة) مع تفاصيل قلاعهم المربوطة."""
-    with _manager_lock:
-        _load_bindings()
-        json_bound_emails = set()
-        for pool in ("residential", "free"):
-            for em in _castle_bindings.get(pool, {}).keys():
-                if em:
-                    json_bound_emails.add(str(em).strip().lower())
+    """المستخدمون الذين لديهم قلاع مربوطة حالياً."""
+    users_map: Dict[str, Dict[str, Any]] = {}
+    db_path = _resolve_db_path()
+    try:
+        if os.path.exists(db_path):
+            conn = sqlite3.connect(db_path, timeout=2.0)
+            rows = conn.execute(
+                """
+                SELECT lower(cs.email), cs.user_id, cs.proxy_index, cs.proxy_key,
+                       u.uid, u.email, u.username, u.role
+                FROM castle_states cs
+                LEFT JOIN users u ON (cs.user_id = u.uid OR lower(cs.user_id) = lower(u.email))
+                WHERE cs.user_id IS NOT NULL AND trim(cs.user_id) != ''
+                """
+            ).fetchall()
+            conn.close()
+            for c_email, cs_uid, pidx, pkey, u_uid, u_email, u_name, u_role in rows:
+                uid = str(u_uid or cs_uid or "").strip()
+                if not uid:
+                    continue
+                u_em = str(u_email or "").strip().lower()
+                entry = users_map.setdefault(uid, {
+                    "uid": uid, "email": u_em or str(cs_uid or "").strip(),
+                    "username": str(u_name or "").strip() or (u_em.split("@")[0] if "@" in u_em else uid),
+                    "role": str(u_role or "user").strip(), "total_castles": 0, "bound_set": set(),
+                })
+                entry["total_castles"] += 1
+                bound = bool(str(pkey or "").strip()) or (pidx is not None and int(pidx) >= 0)
+                if bound and c_email:
+                    entry["bound_set"].add(str(c_email).strip().lower())
+    except Exception as e:
+        log.warning(f"[ProxyMgr] تعذر جلب ملخص المستخدمين المربوطين: {e}")
 
-        users_map: Dict[str, Dict[str, Any]] = {}
-        db_path = _resolve_db_path()
-        try:
-            if os.path.exists(db_path):
-                conn = sqlite3.connect(db_path, timeout=2.0)
-                cur = conn.cursor()
-                rows = cur.execute(
-                    """
-                    SELECT cs.castle_id, lower(cs.email), cs.user_id, cs.proxy_index,
-                           u.uid, u.email, u.username, u.role
-                    FROM castle_states cs
-                    LEFT JOIN users u ON (cs.user_id = u.uid OR lower(cs.user_id) = lower(u.email))
-                    WHERE cs.user_id IS NOT NULL AND trim(cs.user_id) != ''
-                    """
-                ).fetchall()
-                conn.close()
-
-                for cid, c_email, cs_uid, pidx, u_uid, u_email, u_name, u_role in rows:
-                    canonical_uid = str(u_uid or cs_uid or "").strip()
-                    if not canonical_uid:
-                        continue
-                    c_em = str(c_email or "").strip().lower()
-                    u_em = str(u_email or "").strip().lower()
-                    display_name = str(u_name or "").strip() or (u_em.split("@")[0] if "@" in u_em else canonical_uid)
-                    role = str(u_role or "user").strip()
-
-                    entry = users_map.setdefault(canonical_uid, {
-                        "uid": canonical_uid,
-                        "email": u_em or str(cs_uid or "").strip(),
-                        "username": display_name,
-                        "role": role,
-                        "total_castles": 0,
-                        "bound_set": set(),
-                    })
-                    entry["total_castles"] += 1
-                    is_bound = (pidx is not None and int(pidx) >= 0) or (c_em in json_bound_emails)
-                    if is_bound and c_em:
-                        entry["bound_set"].add(c_em)
-        except Exception as e:
-            log.warning(f"[ProxyMgr] تعذر جلب ملخص المستخدمين المربوطين: {e}")
-
-        result: List[Dict[str, Any]] = []
-        for entry in users_map.values():
-            bound_list = sorted(entry["bound_set"])
-            if not bound_list:
-                continue
-            result.append({
-                "uid": entry["uid"],
-                "email": entry["email"],
-                "username": entry["username"],
-                "role": entry["role"],
-                "bound_castles_count": len(bound_list),
-                "total_castles": entry["total_castles"],
-                "bound_castles": bound_list,
-            })
-
-        result.sort(key=lambda item: (-item["bound_castles_count"], item["email"] or item["uid"]))
-        return result
+    result = []
+    for e in users_map.values():
+        bl = sorted(e["bound_set"])
+        if bl:
+            result.append({"uid": e["uid"], "email": e["email"], "username": e["username"], "role": e["role"],
+                           "bound_castles_count": len(bl), "total_castles": e["total_castles"], "bound_castles": bl})
+    result.sort(key=lambda i: (-i["bound_castles_count"], i["email"] or i["uid"]))
+    return result
 
 
 async def test_single_proxy(proxy_url: str) -> Dict[str, Any]:
-    """فحص نفق SOCKS5 لعنوان معين وحساب الـ Ping والتأكد من نجاح الاتصال."""
-    if not proxy_url:
-        return {"ok": False, "msg": "عنوان البروكسي فارغ"}
+    """فحص يدوي: الفشل أو بلوغ 3000ms = غير صالح (يعطّل النشط/الجديد، ولا يفعّل المعطّل)."""
+    import asyncio
+    loop = asyncio.get_event_loop()
+    ok, ms, msg = await loop.run_in_executor(None, probe_proxy, proxy_url)
+    key = get_proxy_key_from_url(proxy_url)
+    status_after = ""
+    disabled_now = False
+    if key:
+        try:
+            rec = _registry_map().get(key)
+            if rec:
+                if rec["status"] == STATUS_DISABLED:
+                    _db().proxy_registry_update(key, last_ping_ms=ms, last_check_at=_now_iso())
+                    status_after = STATUS_DISABLED
+                elif ok:
+                    _apply_probe_result(key, True, ms, msg)
+                    status_after = STATUS_ACTIVE
+                else:
+                    disable_proxies([key], reason=f"فشل الفحص اليدوي: {msg}", ping_ms=ms)
+                    status_after = STATUS_DISABLED
+                    disabled_now = True
+        except Exception as e:
+            log.debug(f"[ProxyMgr] تحديث نتيجة الفحص اليدوي لـ {key}: {e}")
+    return {"ok": ok, "ping": ms, "msg": msg, "status": status_after, "disabled_now": disabled_now}
 
-    t0 = time.time()
+
+def _last_check_summary() -> Dict[str, Any]:
     try:
-        from python_socks.async_.asyncio import Proxy
-        import asyncio
-        proxy = Proxy.from_url(proxy_url)
-        # محاولة فتح اتصال نفق باتجاه سيرفر الدخول للعبة
-        sock = await asyncio.wait_for(
-            proxy.connect(dest_host="119.8.212.255", dest_port=10000),
-            timeout=8
-        )
-        sock.close()
-        ping_ms = int((time.time() - t0) * 1000)
-        return {"ok": True, "ping": ping_ms, "msg": "متصل ومؤمن بنجاح"}
-    except Exception as e:
-        return {"ok": False, "msg": str(e)}
-
-
-def reload_proxies() -> int:
-    """إعادة جلب وتحديث قائمة البروكسيات السكنية من Webshare API."""
-    with _manager_lock:
-        _ensure_loaded(force=True)
-        _sync_active_proxies_legacy()
-        active = get_active_proxies()
-        return len(active)
+        raw = _db().get_system_setting("proxy_last_check", default="")
+        return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
 
 
 def proxy_status() -> Dict[str, Any]:
-    """تقرير شفاف يُظهر تفاصيل الـ IPs والقلاع المربوطة وفق قاعدة البيانات لعرضها في صفحة AdminProxies.tsx."""
+    """تقرير لوحة المشرف: كل البروكسيات بحالتها وسببها وقلاعها."""
     with _manager_lock:
-        _ensure_loaded()
-        _load_bindings()
-        _sync_active_proxies_legacy()
-
-        mode = get_network_mode()
-        pool_key = "free" if mode == "free" else "residential"
-        active_proxies = get_active_proxies()
-        total_p = len(active_proxies)
-        c_bindings = _castle_bindings.get(pool_key, {})
-        u_bindings = _user_bindings.get(pool_key, {})
-
-        # جلب قلاع قاعدة البيانات وتصنيفها حسب فهرس البروكسي (proxy_index)
-        db_castle_map: Dict[int, List[str]] = {}
-        db_user_map: Dict[int, List[str]] = {}
+        db = _db()
+        recs = list(_registry_map().values())
+        castles_by_key = db.get_castles_by_proxy_key()
+        users_by_key: Dict[str, List[str]] = {}
         try:
-            try:
-                from core.database import get_db_path
-                db_path = get_db_path()
-            except Exception:
-                db_path = _DB_PATH
+            db_path = _resolve_db_path()
             if os.path.exists(db_path):
                 conn = sqlite3.connect(db_path, timeout=2.0)
-                cur = conn.cursor()
-                cur.execute("SELECT lower(email), proxy_index, user_id FROM castle_states WHERE proxy_index >= 0")
-                for em_row, idx_row, uid_row in cur.fetchall():
-                    if idx_row is not None and total_p > 0:
-                        safe_i = int(idx_row) % total_p
-                        if em_row:
-                            db_castle_map.setdefault(safe_i, []).append(em_row)
-                        if uid_row:
-                            uid_clean = str(uid_row).strip()
-                            if uid_clean:
-                                db_user_map.setdefault(safe_i, []).append(uid_clean)
+                for k, uid in conn.execute(
+                    "SELECT proxy_key, user_id FROM castle_states WHERE proxy_key IS NOT NULL AND proxy_key != ''"
+                ).fetchall():
+                    if uid and str(uid).strip() not in users_by_key.setdefault(k, []):
+                        users_by_key[k].append(str(uid).strip())
                 conn.close()
         except Exception:
             pass
 
+        mode = get_network_mode()
+        _st_order = {STATUS_NEW: 0, STATUS_ACTIVE: 1, STATUS_DISABLED: 2}
+        _pool_order = {"residential": 0, "free": 1}
+        recs.sort(key=lambda r: (_st_order.get(r["status"], 9), _pool_order.get(r["pool"], 9), r["proxy_key"]))
         proxies_list = []
-        for idx, p in enumerate(active_proxies):
-            url = _format_proxy_url(p)
-            if url:
-                host = p.get("proxy_address", "")
-                port = p.get("socks5_port") or p.get("port")
-                assigned = [em for em, u in c_bindings.items() if u == url]
-                for db_em in db_castle_map.get(idx, []):
-                    if db_em not in assigned:
-                        assigned.append(db_em)
-                users = [uid for uid, u in u_bindings.items() if u == url]
-                for db_uid in db_user_map.get(idx, []):
-                    if db_uid not in users:
-                        users.append(db_uid)
-                proxies_list.append({
-                    "ip": host,
-                    "port": port,
-                    "country": p.get("country_code", "??"),
-                    "city": p.get("city_name", ""),
-                    "asn": p.get("asn_name", ""),
-                    "type": pool_key,
-                    "assigned_castles": assigned,
-                    "assigned_users": users,
-                    "full_url": url
-                })
+        for r in recs:
+            k = r["proxy_key"]
+            proxies_list.append({
+                "proxy_key": k, "ip": r["host"], "port": r["port"], "country": r["country"] or "??",
+                "city": r["city"], "asn": r["asn"], "type": r["pool"], "status": r["status"],
+                "disabled_reason": r["disabled_reason"] or "", "disabled_at": r["disabled_at"],
+                "last_ping_ms": r["last_ping_ms"], "last_check_at": r["last_check_at"],
+                "assigned_castles": castles_by_key.get(k, []), "assigned_users": users_by_key.get(k, []),
+                "full_url": r["url"],
+            })
 
-        all_bound_castles = set(c_bindings.keys())
-        for ems in db_castle_map.values():
-            all_bound_castles.update(ems)
-
-        all_bound_users = set(u_bindings.keys())
-        for uids in db_user_map.values():
-            all_bound_users.update(uids)
-
+        active = [r for r in recs if r["status"] == STATUS_ACTIVE]
+        all_castles = {e for ems in castles_by_key.values() for e in ems}
+        all_users = {u for us in users_by_key.values() for u in us}
+        last = _last_check_summary()
         return {
             "enabled": is_proxy_enabled(),
             "network_mode": mode,
             "server_ip": get_server_public_ip(),
-            "total_proxies": len(active_proxies),
-            "residential_count": len(_residential_proxies),
-            "free_count": len(_free_proxies),
-            "active_pool_name": "سكنية مدفوعة (Static Residential)" if mode == "residential" else ("مجانية (Free Datacenter)" if mode == "free" else "IP السيرفر المباشر"),
-            "total_bound_castles": len(all_bound_castles),
-            "total_bound_users": len(all_bound_users),
-            "proxies_list": proxies_list
+            "total_proxies": len(active),
+            "residential_count": sum(1 for r in active if r["pool"] == "residential"),
+            "free_count": sum(1 for r in active if r["pool"] == "free"),
+            "active_count": len(active),
+            "new_count": sum(1 for r in recs if r["status"] == STATUS_NEW),
+            "disabled_count": sum(1 for r in recs if r["status"] == STATUS_DISABLED),
+            "last_check": last,
+            "systemic_warning": bool(last.get("systemic")),
+            "active_pool_name": "سكنية مدفوعة (Static Residential)" if mode == "residential"
+                                else ("مجانية (Free Datacenter)" if mode == "free" else "IP السيرفر المباشر"),
+            "total_bound_castles": len(all_castles),
+            "total_bound_users": len(all_users),
+            "proxies_list": proxies_list,
         }
-

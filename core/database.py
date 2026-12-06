@@ -257,6 +257,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                     "image_id": "INTEGER DEFAULT 0",
                     "loop_interval": "INTEGER DEFAULT 40",
                     "proxy_index": "INTEGER DEFAULT -1",
+                    "proxy_key": "TEXT DEFAULT ''",
                     "castle_level_synced": "INTEGER DEFAULT 0",
                 }
                 for col_name, col_def in new_cols.items():
@@ -292,6 +293,30 @@ def init_db(db_path: Optional[str] = None) -> None:
                 );
                 """)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_created_at ON subscription_audit_log(created_at DESC);")
+
+                # ── سجل البروكسيات الثابت (الهوية host:port) ──
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS proxy_registry (
+                    proxy_key TEXT PRIMARY KEY,
+                    pool TEXT DEFAULT 'residential',
+                    url TEXT NOT NULL,
+                    host TEXT DEFAULT '',
+                    port INTEGER DEFAULT 0,
+                    country TEXT DEFAULT '',
+                    city TEXT DEFAULT '',
+                    asn TEXT DEFAULT '',
+                    status TEXT DEFAULT 'new',
+                    disabled_reason TEXT DEFAULT '',
+                    disabled_at TEXT,
+                    last_ping_ms INTEGER DEFAULT -1,
+                    last_check_at TEXT,
+                    fail_count INTEGER DEFAULT 0,
+                    first_seen_at TEXT,
+                    last_seen_at TEXT
+                );
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_proxy_registry_status ON proxy_registry(status);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_castle_states_proxy_key ON castle_states(proxy_key);")
 
                 # إسقاط جدول التنبيهات الحرجة القديم تلقائياً لتنظيف قاعدة البيانات
                 conn.execute("DROP TABLE IF EXISTS critical_alerts;")
@@ -1153,7 +1178,7 @@ def reset_all_castles_proxy_index(db_path: Optional[str] = None) -> int:
     _ensure_init(db_path)
     try:
         with get_connection(db_path) as conn:
-            cur = conn.execute("UPDATE castle_states SET proxy_index = -1 WHERE proxy_index >= 0")
+            cur = conn.execute("UPDATE castle_states SET proxy_index = -1, proxy_key = '' WHERE proxy_index >= 0 OR (proxy_key IS NOT NULL AND proxy_key != '')")
             conn.commit()
             return int(cur.rowcount or 0)
     except Exception as e:
@@ -1178,7 +1203,7 @@ def reset_user_castles_proxy_index(user_id: str, db_path: Optional[str] = None) 
 
             rows = conn.execute(
                 """
-                SELECT castle_id, lower(email) as em, proxy_index
+                SELECT castle_id, lower(email) as em, proxy_index, proxy_key
                 FROM castle_states
                 WHERE user_id = ?
                    OR lower(user_id) = ?
@@ -1198,7 +1223,7 @@ def reset_user_castles_proxy_index(user_id: str, db_path: Optional[str] = None) 
                     castle_ids.append(cid)
                 if em and em not in all_emails:
                     all_emails.append(em)
-                if em and pidx is not None and int(pidx) >= 0 and em not in db_bound_emails:
+                if em and ((pidx is not None and int(pidx) >= 0) or str(r["proxy_key"] or "").strip()) and em not in db_bound_emails:
                     db_bound_emails.append(em)
 
             if not castle_ids:
@@ -1206,7 +1231,7 @@ def reset_user_castles_proxy_index(user_id: str, db_path: Optional[str] = None) 
 
             placeholders = ",".join("?" for _ in castle_ids)
             cur = conn.execute(
-                f"UPDATE castle_states SET proxy_index = -1 WHERE castle_id IN ({placeholders}) AND proxy_index >= 0",
+                f"UPDATE castle_states SET proxy_index = -1, proxy_key = '' WHERE castle_id IN ({placeholders}) AND (proxy_index >= 0 OR (proxy_key IS NOT NULL AND proxy_key != ''))",
                 castle_ids
             )
             conn.commit()
@@ -1214,6 +1239,172 @@ def reset_user_castles_proxy_index(user_id: str, db_path: Optional[str] = None) 
     except Exception as e:
         log.warning(f"⚠️ تعذر تصفير proxy_index لقلاع المستخدم ({clean_uid}): {e}")
         return 0, [], []
+
+
+# ── سجل البروكسيات الثابت ──
+
+_PROXY_REG_FIELDS = {
+    "pool", "url", "host", "port", "country", "city", "asn", "status",
+    "disabled_reason", "disabled_at", "last_ping_ms", "last_check_at",
+    "fail_count", "last_seen_at",
+}
+
+
+def proxy_registry_all(db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """كل البروكسيات المسجلة (بترتيب أول ظهور ثم المفتاح)."""
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            rows = conn.execute("SELECT * FROM proxy_registry ORDER BY first_seen_at, proxy_key").fetchall()
+            return [dict(r) for r in rows]
+    except Exception as e:
+        log.warning(f"⚠️ تعذر قراءة سجل البروكسيات: {e}")
+        return []
+
+
+def proxy_registry_insert_if_missing(item: Dict[str, Any], db_path: Optional[str] = None) -> bool:
+    """إدراج بروكسي جديد إن لم يكن مسجلاً. تعيد True عند الإدراج الفعلي."""
+    key = str(item.get("proxy_key") or "").strip()
+    if not key:
+        return False
+    _ensure_init(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        with get_connection(db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO proxy_registry
+                    (proxy_key, pool, url, host, port, country, city, asn, status,
+                     disabled_reason, last_ping_ms, fail_count, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', -1, 0, ?, ?)
+                """,
+                (
+                    key, item.get("pool", "residential"), item.get("url", ""),
+                    item.get("host", ""), int(item.get("port") or 0),
+                    item.get("country", "") or "", item.get("city", "") or "", item.get("asn", "") or "",
+                    item.get("status", "new"), now, now,
+                ),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+    except Exception as e:
+        log.warning(f"⚠️ تعذر إدراج البروكسي ({key}): {e}")
+        return False
+
+
+def proxy_registry_update(proxy_key: str, db_path: Optional[str] = None, **fields: Any) -> bool:
+    """تحديث حقول مسموحة لبروكسي."""
+    key = str(proxy_key or "").strip()
+    data = {k: v for k, v in fields.items() if k in _PROXY_REG_FIELDS}
+    if not key or not data:
+        return False
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            sets = ", ".join(f"{k} = ?" for k in data)
+            cur = conn.execute(f"UPDATE proxy_registry SET {sets} WHERE proxy_key = ?", (*data.values(), key))
+            conn.commit()
+            return cur.rowcount > 0
+    except Exception as e:
+        log.warning(f"⚠️ تعذر تحديث البروكسي ({key}): {e}")
+        return False
+
+
+def get_castle_proxy_key(email: str, db_path: Optional[str] = None) -> str:
+    """مفتاح البروكسي المربوط بالقلعة ('' إن لم تُربط)."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return ""
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            row = conn.execute(
+                "SELECT proxy_key FROM castle_states WHERE lower(email) = ? LIMIT 1", (clean_email,)
+            ).fetchone()
+            return str(row[0] or "").strip() if row else ""
+    except Exception as e:
+        log.warning(f"⚠️ تعذر قراءة proxy_key للقلعة ({clean_email}): {e}")
+        return ""
+
+
+def set_castle_proxy_key(email: str, proxy_key: str, db_path: Optional[str] = None) -> bool:
+    """ربط قلعة ببروكسي (proxy_key) وتصفير الفهرس القديم."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return False
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            cur = conn.execute(
+                "UPDATE castle_states SET proxy_key = ?, proxy_index = -1 WHERE lower(email) = ?",
+                (str(proxy_key or ""), clean_email),
+            )
+            if cur.rowcount == 0 and proxy_key:
+                conn.execute(
+                    """
+                    INSERT INTO castle_states (castle_id, email, proxy_key, created_at)
+                    VALUES (?, ?, ?, datetime('now'))
+                    ON CONFLICT(castle_id) DO UPDATE SET proxy_key = excluded.proxy_key
+                    """,
+                    (clean_email, clean_email, str(proxy_key)),
+                )
+            conn.commit()
+            return True
+    except Exception as e:
+        log.warning(f"⚠️ تعذر حفظ proxy_key للقلعة ({clean_email}): {e}")
+        return False
+
+
+def get_castle_proxy_key_counts(db_path: Optional[str] = None) -> Dict[str, int]:
+    """عدد القلاع لكل proxy_key."""
+    _ensure_init(db_path)
+    try:
+        with get_connection(db_path) as conn:
+            rows = conn.execute(
+                "SELECT proxy_key, count(*) FROM castle_states WHERE proxy_key IS NOT NULL AND proxy_key != '' GROUP BY proxy_key"
+            ).fetchall()
+            return {str(r[0]): int(r[1]) for r in rows}
+    except Exception as e:
+        log.warning(f"⚠️ تعذر حساب حمولة البروكسيات: {e}")
+        return {}
+
+
+def get_castles_by_proxy_key(db_path: Optional[str] = None) -> Dict[str, List[str]]:
+    """إيميلات القلاع لكل proxy_key."""
+    _ensure_init(db_path)
+    out: Dict[str, List[str]] = {}
+    try:
+        with get_connection(db_path) as conn:
+            rows = conn.execute(
+                "SELECT proxy_key, lower(email) FROM castle_states WHERE proxy_key IS NOT NULL AND proxy_key != ''"
+            ).fetchall()
+            for k, em in rows:
+                if em:
+                    out.setdefault(str(k), []).append(str(em))
+    except Exception as e:
+        log.warning(f"⚠️ تعذر قراءة قلاع البروكسيات: {e}")
+    return out
+
+
+def clear_castles_proxy_key(proxy_keys: List[str], db_path: Optional[str] = None) -> List[str]:
+    """فك ربط كل القلاع المربوطة بالمفاتيح المعطاة وإرجاع إيميلاتها."""
+    keys = [str(k).strip() for k in (proxy_keys or []) if str(k).strip()]
+    if not keys:
+        return []
+    _ensure_init(db_path)
+    ph = ",".join("?" for _ in keys)
+    try:
+        with get_connection(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT lower(email) FROM castle_states WHERE proxy_key IN ({ph})", keys
+            ).fetchall()
+            emails = [str(r[0]) for r in rows if r[0]]
+            conn.execute(f"UPDATE castle_states SET proxy_key = '', proxy_index = -1 WHERE proxy_key IN ({ph})", keys)
+            conn.commit()
+            return emails
+    except Exception as e:
+        log.warning(f"⚠️ تعذر فك ربط قلاع البروكسيات: {e}")
+        return []
 
 
 def get_user_castles(user_id: str, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -2522,7 +2713,7 @@ def get_banned_castles() -> List[Dict[str, Any]]:
                 SELECT c.castle_id, c.user_id, c.email, c.castle_name, c.is_active,
                        c.lord_name, c.castle_level, c.lord_power, c.server_id, c.alliance_name,
                        c.state, c.conn_state, c.conn_message,
-                       c.proxy_index, c.last_updated, c.created_at,
+                       c.proxy_index, c.proxy_key, c.last_updated, c.created_at,
                        u.email AS owner_email, u.username AS owner_username,
                        u.phone AS owner_phone, u.tenant_domain AS owner_tenant,
                        u.is_banned AS owner_banned, u.subscription_expires_at AS owner_subscription_end
